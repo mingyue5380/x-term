@@ -278,7 +278,7 @@ onMounted(load);
             v-model="form.value"
             type="textarea"
             :autosize="{ minRows: 4, maxRows: 14 }"
-            :placeholder="form.kind === 'private_key_text' ? '粘贴 PEM/OpenSSH 私钥文本（【私钥PEM头部示意】）' : '输入密码'"
+            :placeholder="form.kind === 'private_key_text' ? '粘贴 PEM/OpenSSH 私钥文本' : '输入密码'"
           />
         </el-form-item>
         <el-form-item v-if="form.kind === 'private_key_text'" label="Passphrase">

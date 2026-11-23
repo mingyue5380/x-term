@@ -462,7 +462,7 @@ async function handleSave() {
             v-model="form.keyText"
             type="textarea"
             :rows="5"
-            :placeholder="isEdit && !authChanged ? '留空表示不修改' : '【私钥PEM文本占位】\n...'"
+            :placeholder="isEdit && !authChanged ? '留空表示不修改' : '粘贴 PEM/OpenSSH 私钥文本'"
           />
         </el-form-item>
         <el-form-item label="口令">
