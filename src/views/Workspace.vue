@@ -9,6 +9,7 @@ import AiPanel from "@/components/AiPanel.vue";
 import TabBar, { type TabBarItem } from "@/components/TabBar.vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { eventToCombo, isModifierOnly, matchesCombo } from "@/utils/shortcut";
+import { useMenuKeyboard } from "@/composables/useMenuKeyboard";
 import type { ShortcutCommand } from "@/api/types";
 import type { SplitDirection } from "@/utils/splitLayout";
 
@@ -109,6 +110,77 @@ const tabItems = computed<TabBarItem[]>(() =>
   })),
 );
 
+// --- 页签关闭（连接中的页签先确认） ------------------------------------------
+
+/** 页签是否仍处于连接状态（至少一个窗格持有已建立且未断开的后端实例）。
+ *  监控页签与连接中/已断开/认证失败的占位页签不算——无可断开的活跃连接。 */
+function isTabConnected(t: TerminalTab): boolean {
+  return t.kind === "terminal" && t.panes.some((p) => p.instanceId && !p.disconnected);
+}
+
+/** 确认框互斥标记：MessageBox 打开期间 Ctrl+W 等快捷键仍会触发关闭请求，
+ *  避免确认框上再叠一个确认框（重复请求视为取消）。 */
+let closeConfirmOpen = false;
+
+/** 连接中的页签关闭前弹确认；返回是否确认关闭。 */
+async function confirmCloseConnected(message: string): Promise<boolean> {
+  if (closeConfirmOpen) return false;
+  closeConfirmOpen = true;
+  try {
+    await ElMessageBox.confirm(message, "确认关闭", {
+      type: "warning",
+      confirmButtonText: "确认关闭",
+      cancelButtonText: "取消",
+    });
+    return true;
+  } catch {
+    return false; /* 用户取消 */
+  } finally {
+    closeConfirmOpen = false;
+  }
+}
+
+/**
+ * 关闭单个页签（用户关闭操作的统一入口）：仍处于连接状态的页签先弹确认，
+ * 确认后才关闭；未连接/已断开/监控页签直接关闭。用户取消时不关。
+ */
+async function requestCloseTab(tabId: string): Promise<boolean> {
+  const t = terminals.tabs.find((x) => x.id === tabId);
+  if (!t) return false;
+  if (isTabConnected(t)) {
+    const ok = await confirmCloseConnected(
+      `「${t.displayTitle}」仍处于连接状态，关闭将断开连接。`,
+    );
+    if (!ok) return false;
+  }
+  return terminals.close(tabId);
+}
+
+/** 关闭一批页签（「关闭其他」/「关闭全部」）：任一目标仍连接则弹一次确认。 */
+async function requestCloseTabs(targets: TerminalTab[]): Promise<void> {
+  const connected = targets.filter(isTabConnected);
+  if (connected.length > 0) {
+    const who =
+      connected.length === 1
+        ? `「${connected[0].displayTitle}」`
+        : `${connected.length} 个页签`;
+    const ok = await confirmCloseConnected(`${who}仍处于连接状态，关闭将断开连接。`);
+    if (!ok) return;
+  }
+  for (const x of targets) {
+    void terminals.close(x.id);
+  }
+}
+
+/** TerminalPaneItem 经 inject 调用：请求关闭窗格。最后一个窗格的关闭等于
+ *  关闭整个页签，走 requestCloseTab 的确认流程（连接中先确认）；多窗格时
+ *  直接关窗格。与 xterm:registerPaneRef 同款注入模式，确认逻辑集中在
+ *  Workspace 一处。 */
+provide("xterm:requestClosePane", (tab: TerminalTab, paneId: string) => {
+  if (tab.panes.length <= 1) void requestCloseTab(tab.id);
+  else void terminals.closePane(tab, paneId);
+});
+
 /**
  * TabBar 右键菜单命令（作用于对应 tab）。
  *
@@ -145,19 +217,13 @@ function onTabMenuCommand(cmd: string, key: string) {
       void promptRename(t);
       break;
     case "close":
-      void terminals.close(t.id);
+      void requestCloseTab(t.id);
       break;
     case "closeOthers":
-      for (const x of [...terminals.tabs]) {
-        if (x !== t) {
-          void terminals.close(x.id);
-        }
-      }
+      void requestCloseTabs(terminals.tabs.filter((x) => x !== t));
       break;
     case "closeAll":
-      for (const x of [...terminals.tabs]) {
-        void terminals.close(x.id);
-      }
+      void requestCloseTabs([...terminals.tabs]);
       break;
     case "reconnect":
       if (isTerminal && t.instanceId) void terminals.reconnect(t.instanceId);
@@ -336,6 +402,92 @@ async function saveNewShortcut() {
   ElMessage.success(`已添加快捷命令「${finalLabel}」`);
 }
 
+// --- 快捷命令栏：右键编辑 ---------------------------------------------------
+
+/** 右键菜单浮层的估算尺寸（钳制坐标用）。 */
+const SC_MENU_W = 96;
+const SC_MENU_H = 44;
+
+/** 右键菜单状态（命令按钮上右键弹出「编辑」，结构对齐 TabBar 的菜单）。 */
+const scMenu = ref<{ x: number; y: number; sc: ShortcutCommand | null }>({
+  x: 0,
+  y: 0,
+  sc: null,
+});
+/** 菜单根元素（键盘导航用）。 */
+const scMenuEl = ref<HTMLElement | null>(null);
+
+function onScContextMenu(sc: ShortcutCommand, e: MouseEvent) {
+  // 窗口右/下边缘右键时钳制坐标，避免菜单超出视口被裁掉。
+  scMenu.value = {
+    x: Math.min(e.clientX, window.innerWidth - SC_MENU_W - 8),
+    y: Math.min(e.clientY, window.innerHeight - SC_MENU_H - 8),
+    sc,
+  };
+  void focusScFirst();
+}
+function closeScMenu() {
+  scMenu.value.sc = null;
+}
+
+const {
+  focusFirst: focusScFirst,
+  onKeydown: onScMenuKeydown,
+  onItemKeydown: onScMenuItemKeydown,
+} = useMenuKeyboard(scMenuEl, closeScMenu);
+
+/** 点击菜单外任意处 / Esc 关闭（随页面激活注册，见 onActivated）。 */
+function onScMenuWindowClick() {
+  closeScMenu();
+}
+function onScMenuWindowKeydown(e: KeyboardEvent) {
+  if (e.key === "Escape") closeScMenu();
+}
+
+/** 编辑弹窗状态（右键菜单「编辑」打开）。 */
+const editVisible = ref(false);
+const editId = ref("");
+const editCommand = ref("");
+const editLabel = ref("");
+const editGroup = ref("");
+
+function onScMenuEdit() {
+  const sc = scMenu.value.sc;
+  closeScMenu();
+  if (sc) openEditSc(sc);
+}
+
+/** 打开编辑弹窗：预填现有值（shortcut 按键绑定不在表单中，保持原值）。 */
+function openEditSc(sc: ShortcutCommand) {
+  editId.value = sc.id;
+  editCommand.value = sc.command;
+  editLabel.value = sc.label;
+  editGroup.value = sc.group ?? "";
+  editVisible.value = true;
+}
+
+/** 保存编辑：更新命令/名称/分组（校验与回退规则与添加一致），持久化。 */
+async function saveEditSc() {
+  const command = editCommand.value.trim();
+  const label = editLabel.value.trim();
+  if (!label && !command) {
+    ElMessage.warning("名称和命令不能同时为空");
+    return;
+  }
+  const group = editGroup.value.trim();
+  if (group && !settings.shortcutGroups.includes(group)) {
+    settings.addShortcutGroup(group);
+  }
+  settings.updateShortcut(editId.value, {
+    label: label || command || "新命令",
+    command,
+    group: group || null,
+  });
+  editVisible.value = false;
+  await settings.save();
+  ElMessage.success("快捷命令已更新");
+}
+
 /** 用于全局快捷键监听（自定义快捷命令）。 */
 function onGlobalKeydown(e: KeyboardEvent) {
   // 长按连发（e.repeat）只响应首次按键，避免自定义命令被连续执行。
@@ -360,7 +512,7 @@ function onGlobalKeydown(e: KeyboardEvent) {
     if (!active.value) return;
     e.preventDefault();
     e.stopPropagation();
-    void terminals.close(active.value.id);
+    void requestCloseTab(active.value.id);
     return;
   }
   // --- 分屏窗格快捷键（固定 Alt+Shift 组合，参考 Windows Terminal） ---
@@ -375,7 +527,10 @@ function onGlobalKeydown(e: KeyboardEvent) {
       } else if (e.key === "-" || e.key === "_") {
         void terminals.splitPane(t, "col");
       } else if (e.key === "w" || e.key === "W") {
-        void terminals.closePane(t, t.activePaneId);
+        // 关闭活动窗格：最后一个窗格 = 关闭整个页签，走确认流程
+        // （连接中的页签先弹确认，见 requestClosePane 注入说明）。
+        if (t.panes.length <= 1) void requestCloseTab(t.id);
+        else void terminals.closePane(t, t.activePaneId);
       } else if (e.key === "Enter") {
         terminals.toggleZoomPane(t, t.activePaneId);
       } else if (e.key === "b" || e.key === "B") {
@@ -428,9 +583,16 @@ function onGlobalKeydown(e: KeyboardEvent) {
 // 已发往远端，关标签变成"关标签 + 删远端一个词"）。
 onActivated(() => {
   window.addEventListener("keydown", onGlobalKeydown, true);
+  // 快捷命令右键菜单：点击任意处 / Esc 关闭（菜单浮层用）。
+  window.addEventListener("click", onScMenuWindowClick);
+  window.addEventListener("keydown", onScMenuWindowKeydown);
 });
 onDeactivated(() => {
   window.removeEventListener("keydown", onGlobalKeydown, true);
+  window.removeEventListener("click", onScMenuWindowClick);
+  window.removeEventListener("keydown", onScMenuWindowKeydown);
+  // 切页时关闭菜单：KeepAlive 缓存的 DOM 会原样带回来，避免残留打开状态。
+  closeScMenu();
 });
 // 兜底：组件真正销毁（如应用退出）时确保清理。
 onBeforeUnmount(() => {
@@ -457,7 +619,7 @@ onBeforeUnmount(() => {
             void nextTick(() => activePaneRef?.refit());
           }
         "
-        @close="(k) => void terminals.close(k)"
+        @close="(k) => void requestCloseTab(k)"
         @move="(from, to, before) => terminals.moveTab(from, to, before)"
         @command="onTabMenuCommand"
       />
@@ -536,106 +698,174 @@ onBeforeUnmount(() => {
       <!-- 终端助手面板：仅在终端页显示，与 DB 助手完全隔离 -->
       <AiPanel domain="ssh" />
     </div>
-    <!-- 终端底部快捷命令栏（仅终端页签；监控页签无终端可发命令） -->
-    <div v-if="activeTerminal" class="shortcut-bar">
-      <!-- 分组标签行：分组在左，右侧为「添加快捷命令」按钮 -->
-      <div class="sc-tabs">
-        <template v-if="hasGroups">
-          <button
-            class="sc-tab"
-            :class="{ active: activeGroup === '__all__' }"
-            @click="activeGroup = '__all__'"
-          >
-            全部
-          </button>
-          <button
-            v-for="g in settings.shortcutGroups"
-            :key="g"
-            class="sc-tab"
-            :class="{ active: activeGroup === g }"
-            @click="activeGroup = g"
-          >
-            {{ g }}
-          </button>
-        </template>
-        <span class="sc-tabs-spacer" />
-        <!-- 添加命令弹窗：预填当前终端输入的命令 -->
-        <el-popover v-model:visible="addVisible" placement="top-start" :width="320" trigger="click">
-          <div class="sc-add-form">
-            <div class="sc-add-field">
-              <span class="sc-add-label">命令</span>
-              <el-input
-                v-model="newScCommand"
-                size="small"
-                placeholder="要发送的命令"
-                spellcheck="false"
-              />
-            </div>
-            <div class="sc-add-field">
-              <span class="sc-add-label">名称</span>
-              <el-input
-                v-model="newScLabel"
-                size="small"
-                placeholder="按钮显示名称（默认取命令首词）"
-              />
-            </div>
-            <div class="sc-add-field">
-              <span class="sc-add-label">分组</span>
-              <el-select
-                v-model="newScGroup"
-                size="small"
-                filterable
-                allow-create
-                default-first-option
-                clearable
-                placeholder="未分组"
-                style="flex: 1"
-              >
-                <el-option v-for="g in settings.shortcutGroups" :key="g" :label="g" :value="g" />
-              </el-select>
-            </div>
-            <div class="sc-add-actions">
-              <el-button size="small" @click="addVisible = false">取消</el-button>
-              <el-button size="small" type="primary" @click="saveNewShortcut">添加</el-button>
-            </div>
-          </div>
-          <template #reference>
-            <button class="sc-add" title="添加快捷命令">
-              <el-icon><Plus /></el-icon>
-            </button>
-          </template>
-        </el-popover>
-      </div>
-      <!-- 命令按钮行：折叠时超出宽度隐藏；展开时自动往下换行显示全部 -->
-      <div class="sc-row">
-        <div class="sc-buttons" :class="{ expanded: scExpanded }">
-          <el-tooltip
-            v-for="sc in visibleShortcuts"
-            :key="sc.id"
-            :content="sc.shortcut ? `${sc.command}  (${sc.shortcut})` : sc.command"
-            placement="top"
-            :show-after="400"
-          >
-            <button class="sc-btn" @click="runShortcut(sc)">
-              <span class="sc-label">{{ sc.label }}</span>
-              <span v-if="sc.shortcut" class="sc-key">{{ sc.shortcut }}</span>
-            </button>
-          </el-tooltip>
-          <span v-if="visibleShortcuts.length === 0" class="sc-empty">
-            {{ settings.shortcuts.length === 0 ? "暂无快捷命令，点击上方 + 添加" : "该分组暂无命令" }}
-          </span>
-        </div>
+    <!-- 终端底部快捷命令栏（仅终端页签；监控页签无终端可发命令）。
+         收起时单行：分组标签 | 命令按钮（超出隐藏）| ＋ | 展开；
+         展开时两行：首行 = 分组标签 + ＋ + 收起，命令按钮独占下方整行换行。 -->
+    <div v-if="activeTerminal" class="shortcut-bar" :class="{ expanded: scExpanded }">
+      <!-- 分组标签（无分组时不占位，命令按钮顶到最左） -->
+      <div v-if="hasGroups" class="sc-tabs">
         <button
-          v-if="settings.shortcuts.length > 0"
-          class="sc-toggle"
-          :title="scExpanded ? '收起（单行显示）' : '展开（多行换行）'"
-          @click="toggleScExpand"
+          class="sc-tab"
+          :class="{ active: activeGroup === '__all__' }"
+          @click="activeGroup = '__all__'"
         >
-          <el-icon><component :is="scExpanded ? 'ArrowUp' : 'ArrowDown'" /></el-icon>
-          <span>{{ scExpanded ? "收起" : "展开" }}</span>
+          全部
+        </button>
+        <button
+          v-for="g in settings.shortcutGroups"
+          :key="g"
+          class="sc-tab"
+          :class="{ active: activeGroup === g }"
+          @click="activeGroup = g"
+        >
+          {{ g }}
         </button>
       </div>
+      <!-- 命令按钮：收起时占满分组右侧剩余宽度、单行超出隐藏；展开时
+           （order 后移到 ＋ / 收起 之后）独占一整行换行显示全部 -->
+      <div class="sc-buttons">
+        <el-tooltip
+          v-for="sc in visibleShortcuts"
+          :key="sc.id"
+          :content="sc.shortcut ? `${sc.command}  (${sc.shortcut})` : sc.command"
+          placement="top"
+          :show-after="400"
+        >
+          <button
+            class="sc-btn"
+            title="右键编辑"
+            @click="runShortcut(sc)"
+            @contextmenu.prevent="(e: MouseEvent) => onScContextMenu(sc, e)"
+          >
+            <span class="sc-label">{{ sc.label }}</span>
+            <span v-if="sc.shortcut" class="sc-key">{{ sc.shortcut }}</span>
+          </button>
+        </el-tooltip>
+        <span v-if="visibleShortcuts.length === 0" class="sc-empty">
+          {{ settings.shortcuts.length === 0 ? "暂无快捷命令，点击右侧 + 添加" : "该分组暂无命令" }}
+        </span>
+      </div>
+      <!-- 添加命令弹窗：预填当前终端输入的命令（margin-left:auto 靠到行尾） -->
+      <el-popover v-model:visible="addVisible" placement="top-start" :width="320" trigger="click">
+        <div class="sc-add-form">
+          <div class="sc-add-field">
+            <span class="sc-add-label">命令</span>
+            <el-input
+              v-model="newScCommand"
+              size="small"
+              placeholder="要发送的命令"
+              spellcheck="false"
+            />
+          </div>
+          <div class="sc-add-field">
+            <span class="sc-add-label">名称</span>
+            <el-input
+              v-model="newScLabel"
+              size="small"
+              placeholder="按钮显示名称（默认取命令首词）"
+            />
+          </div>
+          <div class="sc-add-field">
+            <span class="sc-add-label">分组</span>
+            <el-select
+              v-model="newScGroup"
+              size="small"
+              filterable
+              allow-create
+              default-first-option
+              clearable
+              placeholder="未分组"
+              style="flex: 1"
+            >
+              <el-option v-for="g in settings.shortcutGroups" :key="g" :label="g" :value="g" />
+            </el-select>
+          </div>
+          <div class="sc-add-actions">
+            <el-button size="small" @click="addVisible = false">取消</el-button>
+            <el-button size="small" type="primary" @click="saveNewShortcut">添加</el-button>
+          </div>
+        </div>
+        <template #reference>
+          <button class="sc-add" title="添加快捷命令">
+            <el-icon><Plus /></el-icon>
+          </button>
+        </template>
+      </el-popover>
+      <!-- 展开/收起：添加按钮右侧 -->
+      <button
+        v-if="settings.shortcuts.length > 0"
+        class="sc-toggle"
+        :title="scExpanded ? '收起（单行显示）' : '展开（多行换行显示全部）'"
+        @click="toggleScExpand"
+      >
+        <el-icon><component :is="scExpanded ? 'ArrowUp' : 'ArrowDown'" /></el-icon>
+        <span>{{ scExpanded ? "收起" : "展开" }}</span>
+      </button>
     </div>
+
+    <!-- 快捷命令右键菜单（fixed 浮层，结构/样式对齐 TabBar 菜单） -->
+    <div
+      v-if="scMenu.sc"
+      ref="scMenuEl"
+      class="sc-menu"
+      role="menu"
+      tabindex="-1"
+      :style="{ left: scMenu.x + 'px', top: scMenu.y + 'px' }"
+      @keydown="onScMenuKeydown"
+      @click.stop
+    >
+      <div
+        class="sc-menu-item"
+        role="menuitem"
+        tabindex="-1"
+        @keydown="onScMenuItemKeydown"
+        @click="onScMenuEdit"
+      >
+        编辑
+      </div>
+    </div>
+
+    <!-- 编辑快捷命令弹窗（右键菜单「编辑」）：字段与添加表单一致 -->
+    <el-dialog v-model="editVisible" title="编辑快捷命令" width="360" append-to-body>
+      <div class="sc-add-form">
+        <div class="sc-add-field">
+          <span class="sc-add-label">命令</span>
+          <el-input
+            v-model="editCommand"
+            size="small"
+            placeholder="要发送的命令"
+            spellcheck="false"
+          />
+        </div>
+        <div class="sc-add-field">
+          <span class="sc-add-label">名称</span>
+          <el-input
+            v-model="editLabel"
+            size="small"
+            placeholder="按钮显示名称（默认取命令首词）"
+          />
+        </div>
+        <div class="sc-add-field">
+          <span class="sc-add-label">分组</span>
+          <el-select
+            v-model="editGroup"
+            size="small"
+            filterable
+            allow-create
+            default-first-option
+            clearable
+            placeholder="未分组"
+            style="flex: 1"
+          >
+            <el-option v-for="g in settings.shortcutGroups" :key="g" :label="g" :value="g" />
+          </el-select>
+        </div>
+      </div>
+      <template #footer>
+        <el-button size="small" @click="editVisible = false">取消</el-button>
+        <el-button size="small" type="primary" @click="saveEditSc">保存</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -739,33 +969,41 @@ onBeforeUnmount(() => {
   box-sizing: border-box;
 }
 
-/* --- 终端底部快捷命令栏 --- */
+/* --- 终端底部快捷命令栏：收起时单行 = 分组标签 | 命令按钮 | ＋ | 展开 --- */
 .shortcut-bar {
   display: flex;
-  flex-direction: column;
+  align-items: center;
   background: var(--el-bg-color-overlay);
   border-top: 1px solid var(--el-border-color-lighter);
   flex-shrink: 0;
+}
+/* 展开：允许换行——命令按钮（flex-basis 100%）移到 ＋ / 收起 之后独占整行 */
+.shortcut-bar.expanded {
+  flex-wrap: wrap;
 }
 .sc-tabs {
   display: flex;
   align-items: center;
   gap: 2px;
-  padding: 4px 10px 0;
-  border-bottom: 1px solid var(--el-border-color-lighter);
-  flex-shrink: 0;
+  padding-left: 10px;
+  /* 与命令按钮同行：空间紧张时收缩并在内部横向滚动（不显示滚动条） */
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
-.sc-tabs-spacer {
-  flex: 1;
+.sc-tabs::-webkit-scrollbar {
+  display: none;
 }
-/* 「添加快捷命令」按钮（分组右侧） */
+/* 「添加快捷命令」按钮：margin-left:auto 靠到行尾——收起时命令按钮占满
+   剩余空间无空隙，展开时与「收起」一起停靠首行右侧 */
 .sc-add {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 22px;
   height: 22px;
-  margin-left: 6px;
+  margin-left: auto;
   border: 1px dashed var(--el-border-color);
   border-radius: var(--app-radius-sm);
   background: transparent;
@@ -773,6 +1011,7 @@ onBeforeUnmount(() => {
   font-size: 14px;
   line-height: 1;
   cursor: pointer;
+  flex-shrink: 0;
   transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
 }
 .sc-add:hover {
@@ -789,6 +1028,7 @@ onBeforeUnmount(() => {
   font-size: 12px;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
   transition: color 0.15s ease, border-bottom-color 0.15s ease;
 }
 .sc-tab:hover {
@@ -799,27 +1039,25 @@ onBeforeUnmount(() => {
   border-bottom-color: var(--el-color-primary);
   font-weight: 500;
 }
-/* 命令按钮行：按钮区（可折叠/展开）+ 展开收起按钮 */
-.sc-row {
-  display: flex;
-  align-items: center;
-  min-width: 0;
-}
+/* 命令按钮区：收起时占满分组标签右侧的剩余宽度，单行超出隐藏 */
 .sc-buttons {
   display: flex;
   align-items: center;
   gap: 6px;
   padding: 6px 10px;
-  flex: 1;
+  flex: 1 1 0;
   min-width: 0;
-  /* 折叠：单行，超出宽度直接隐藏（不出现滚动条） */
   flex-wrap: nowrap;
   overflow: hidden;
 }
-.sc-buttons.expanded {
-  /* 展开：自动往下换行显示全部命令 */
+/* 展开：order 后移（排到 ＋ / 收起 之后）+ 占满整行 → 换到第二行，
+   与首行之间用上边线分隔（对应旧版分组行的 border-bottom 位置） */
+.shortcut-bar.expanded .sc-buttons {
+  order: 5;
+  flex: 0 0 100%;
   flex-wrap: wrap;
   overflow: visible;
+  border-top: 1px solid var(--el-border-color-lighter);
 }
 .sc-toggle {
   display: inline-flex;
@@ -902,5 +1140,31 @@ onBeforeUnmount(() => {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 2px;
+}
+
+/* --- 快捷命令右键菜单（fixed 浮层，视觉对齐 TabBar 的 .tab-menu） --- */
+.sc-menu {
+  position: fixed;
+  min-width: 96px;
+  background: var(--el-bg-color-overlay);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: var(--app-radius-md);
+  box-shadow: var(--app-shadow-2);
+  padding: 4px;
+  /* 与 TabBar 菜单同层级（高于 el-dialog 遮罩，低于确认弹窗场景不存在——
+     菜单在弹窗打开前已关闭）。 */
+  z-index: 3000;
+}
+.sc-menu-item {
+  padding: 6px 10px;
+  border-radius: var(--app-radius-xs);
+  font-size: 13px;
+  color: var(--el-text-color-primary);
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+.sc-menu-item:hover {
+  background: var(--el-color-primary-light-9);
+  color: var(--el-color-primary);
 }
 </style>

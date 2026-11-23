@@ -319,11 +319,11 @@ useAppShortcuts({
     if (activeNav.value !== "terminals") return;
     void openRecentTab();
   },
-  closeTab: () => {
-    if (activeNav.value !== "terminals") return;
-    const id = terminalsStore.activeTabId;
-    if (id) void terminalsStore.close(id);
-  },
+  // closeTab（Ctrl+W）不在此注册：Workspace.onGlobalKeydown 已统一处理——
+  // 它须在捕获阶段抢在 xterm 的隐藏 textarea 之前拦截（否则 Ctrl+W 被当作
+  // 删词发给远端），且连接中的页签要先弹关闭确认。本分发器与它同为 window
+  // 捕获监听，若这里再直关 terminalsStore.close 会绕过确认框（两条监听都
+  // 触发，本分发器先注册先执行）。
   nextTab: () => switchTab(1),
   prevTab: () => switchTab(-1),
   toggleAi: () => ui.toggleAi(),

@@ -30,6 +30,12 @@ const registerPaneRef = inject<
   ((tabId: string, paneId: string, el: unknown) => void) | null
 >("xterm:registerPaneRef", null);
 
+/** Workspace 注入的关闭请求：最后一个窗格的关闭等于关闭整个页签，
+ *  由 Workspace 统一走"连接中先确认"流程（未注入时回退直关）。 */
+const requestClosePane = inject<
+  ((tab: TerminalTab, paneId: string) => void) | null
+>("xterm:requestClosePane", null);
+
 function onRef(el: unknown) {
   registerPaneRef?.(props.tab.id, props.pane.id, el);
 }
@@ -52,7 +58,8 @@ function split(dir: SplitDirection) {
   void terminals.splitPane(props.tab, dir);
 }
 function close() {
-  void terminals.closePane(props.tab, props.pane.id);
+  if (requestClosePane) requestClosePane(props.tab, props.pane.id);
+  else void terminals.closePane(props.tab, props.pane.id);
 }
 function toggleZoom() {
   terminals.toggleZoomPane(props.tab, props.pane.id);
