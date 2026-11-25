@@ -61,6 +61,13 @@ const SSE_CHANNEL_CAPACITY: usize = 256;
 /// `call_slots` 并发许可——许可被无限期占住会让整个服务永久"繁忙"。超时即
 /// 丢弃响应（客户端已不读，重发无意义）并释放许可。
 const SSE_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Streamable HTTP 会话的空闲保留时长。
+///
+/// 会话表只用于诊断日志和「请求来自哪个客户端」的标注，过期只影响标注（未知
+/// 会话本来就宽松放行），所以给得比较长：客户端可能闲置几小时才调一次工具。
+const STREAMABLE_SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+/// Streamable HTTP 会话表上限：超过后淘汰最久未活动的会话。
+const STREAMABLE_SESSION_MAX: usize = 4096;
 
 // ===========================================================================
 // 全局服务端句柄（按 kind 管理：SSH MCP / DB MCP 各一个实例）
@@ -334,7 +341,7 @@ pub async fn start_mcp_server(
     let cors = tower_http::cors::CorsLayer::very_permissive();
 
     let app_router = Router::new()
-        .route("/mcp", post(mcp_handler))
+        .route("/mcp", post(mcp_handler).delete(mcp_delete_handler))
         .route("/sse", get(sse_handler))
         .route("/messages", post(messages_handler))
         .layer(cors)
@@ -562,8 +569,12 @@ struct SharedState {
     /// 用于确认卡片与执行日志标注来源客户端（Cursor / Claude Desktop 等）；
     /// SSE 断开时随 [`SseCleanupGuard`] 清理。
     client_names: Arc<Mutex<HashMap<String, String>>>,
-    /// Streamable HTTP 会话表：session_id -> ()（仅记录存在性，spec 2025-03-26）。
-    streamable_sessions: Arc<Mutex<HashMap<String, ()>>>,
+    /// Streamable HTTP 会话表：session_id -> 最近一次活动时间（spec 2025-03-26）。
+    ///
+    /// 生命周期（11-10 #31）：客户端带会话头的每次请求都刷新活动时间；空闲超过
+    /// [`STREAMABLE_SESSION_TTL`] 的条目在下次登记时被清掉；客户端按规范发
+    /// `DELETE /mcp` 时立即移除。
+    streamable_sessions: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     /// 服务停止信号：`stop_mcp_server` 通知后所有 SSE 流结束（关闭长连接）。
     sse_shutdown: Arc<tokio::sync::Notify>,
     /// 并发工具调用信号量：有界任务数（见 [`MAX_CONCURRENT_CALLS`]）。
@@ -794,6 +805,17 @@ async fn messages_handler(
             .unwrap_or_else(|| "unknown-client".into())
     };
 
+    // 4.6 通知（无 id）：JSON-RPC 规定不得回应。此前通知会走到 dispatch 的「未知
+    // 方法」分支，被回一条 id 为 null 的 -32601 错误，还白占一个并发许可。
+    if is_notification(&req) {
+        log::debug!(
+            "[mcp] SSE 会话 {} 收到通知: {}（不回应）",
+            session_id,
+            req.method
+        );
+        return StatusCode::ACCEPTED.into_response();
+    }
+
     // 5. 异步执行并推送响应（不阻塞 POST 响应）。
     // 并发信号量：每个调用最长可阻塞 5 分钟（等人工确认），无界 spawn 会被
     // 恶意客户端低成本打爆任务数；满时直接回 busy 错误。
@@ -820,7 +842,10 @@ async fn messages_handler(
                 return;
             }
         };
-        let response = dispatch(&shared_clone, &req_clone, &client_name).await;
+        let Some(response) = dispatch(&shared_clone, &req_clone, &client_name).await else {
+            // 通知已在入口处挡掉，正常到不了这里；到了也不回应。
+            return;
+        };
         let json_str = match serde_json::to_string(&response) {
             Ok(s) => s,
             Err(e) => {
@@ -900,6 +925,72 @@ fn token_eq(a: &str, b: &str) -> bool {
 /// MCP Streamable HTTP 会话头名（spec 定义）。
 const MCP_SESSION_ID: &str = "mcp-session-id";
 
+/// Streamable HTTP 会话表条目的清理（纯函数，便于测试）。
+///
+/// 去掉空闲超过 `ttl` 的条目；仍超过 `max` 时按最久未活动依次淘汰。返回被移除的
+/// session id，调用方据此同步清掉它们的客户端名。
+///
+/// 历史缺陷（11-10 #31）：会话只在 `initialize` 时登记、从不移除，攒到 1024 个就
+/// 整张清空——连同仍在使用的会话的客户端名，确认卡片上的来源标注随之丢失。
+fn prune_streamable_sessions(
+    sessions: &mut HashMap<String, std::time::Instant>,
+    now: std::time::Instant,
+    ttl: std::time::Duration,
+    max: usize,
+) -> Vec<String> {
+    // 按最久未活动在前排序：HashMap 的迭代顺序不确定，排序后结果可复现。
+    let mut idle: Vec<(String, std::time::Instant)> = sessions
+        .iter()
+        .filter(|(_, last)| now.duration_since(**last) > ttl)
+        .map(|(id, last)| (id.clone(), *last))
+        .collect();
+    idle.sort_by_key(|(_, last)| *last);
+    let mut removed = Vec::with_capacity(idle.len());
+    for (id, _) in idle {
+        if sessions.remove(&id).is_some() {
+            removed.push(id);
+        }
+    }
+    while sessions.len() > max {
+        let oldest = sessions
+            .iter()
+            .min_by_key(|(_, last)| **last)
+            .map(|(id, _)| id.clone());
+        match oldest {
+            Some(id) if sessions.remove(&id).is_some() => removed.push(id),
+            _ => break,
+        }
+    }
+    removed
+}
+
+/// 记一次 Streamable HTTP 会话活动：新会话登记、已有会话刷新时间，并顺带清理
+/// 过期与超额的旧会话（它们的客户端名一并清掉）。
+fn touch_streamable_session(shared: &SharedState, session_id: &str) {
+    let now = std::time::Instant::now();
+    let expired = {
+        let mut sessions = shared.streamable_sessions.lock();
+        sessions.insert(session_id.to_string(), now);
+        prune_streamable_sessions(
+            &mut sessions,
+            now,
+            STREAMABLE_SESSION_TTL,
+            STREAMABLE_SESSION_MAX,
+        )
+    };
+    // 不在持有会话表锁时去拿 client_names 的锁，避免和别处形成相反的加锁顺序。
+    if !expired.is_empty() {
+        let mut names = shared.client_names.lock();
+        for id in &expired {
+            names.remove(id);
+        }
+        log::info!(
+            "[mcp] 清理了 {} 个过期/闲置的 Streamable HTTP 会话",
+            expired.len()
+        );
+    }
+}
+
 /// Streamable HTTP 传输处理器（当前主流 MCP 客户端：Cursor、Claude Desktop 新版、ZCode）。
 ///
 /// 协议要点（spec 2025-03-26）：
@@ -908,6 +999,7 @@ const MCP_SESSION_ID: &str = "mcp-session-id";
 /// - 后续请求：客户端应携带 `mcp-session-id` 头（宽松处理：缺失也放行）。
 /// - 通知（无 id 字段，如 `notifications/initialized`）：返回 202，无 body。
 /// - 普通请求：返回 `application/json`，body 为 JSON-RPC 响应。
+/// - `DELETE /mcp`（带 `mcp-session-id`）：结束会话，见 [`mcp_delete_handler`]。
 async fn mcp_handler(
     State(shared): State<Arc<SharedState>>,
     headers: HeaderMap,
@@ -934,16 +1026,8 @@ async fn mcp_handler(
     // 3. initialize：生成 session，响应头带 mcp-session-id；登记 clientInfo.name。
     if req.method == "initialize" {
         let session_id = uuid::Uuid::new_v4().to_string();
-        {
-            let mut sessions = shared.streamable_sessions.lock();
-            // 防止长期运行后 map 无限增长：超过上限时清空重建。
-            // 该 map 仅用于诊断日志（宽松放行），清空不影响功能。
-            if sessions.len() >= 1024 {
-                sessions.clear();
-                shared.client_names.lock().clear();
-            }
-            sessions.insert(session_id.clone(), ());
-        }
+        // 登记会话（顺带清理过期与超额的旧会话），再记客户端名。
+        touch_streamable_session(&shared, &session_id);
         let client_name = client_name_from_initialize(&req.params);
         shared
             .client_names
@@ -968,6 +1052,10 @@ async fn mcp_handler(
         };
         let response = dispatch(&shared, &req, &client_name).await;
         drop(permit);
+        let Some(response) = response else {
+            // 没有 id 的 initialize 是通知，不得回应。
+            return accepted_no_body(Some(&session_id));
+        };
         let json_body = serde_json::to_string(&response).unwrap_or_else(|_| "{}".into());
         let mut resp = (StatusCode::OK, json_body).into_response();
         resp.headers_mut().insert(
@@ -981,10 +1069,10 @@ async fn mcp_handler(
         return resp;
     }
 
-    // 4. 通知（无 id 字段，如 notifications/initialized）：处理后返回 202。
-    if req.id.is_null() {
-        log::debug!("[mcp] 收到通知: {}", req.method);
-        return StatusCode::ACCEPTED.into_response();
+    // 4. 通知（无 id 字段，如 notifications/initialized）：不回应，返回 202、无 body。
+    if is_notification(&req) {
+        log::debug!("[mcp] 收到通知: {}（不回应）", req.method);
+        return accepted_no_body(None);
     }
 
     // 5. 普通请求：宽松校验 mcp-session-id（缺失/未知也放行，兼容不规范客户端）。
@@ -992,9 +1080,13 @@ async fn mcp_handler(
     let mut client_name = "unknown-client".to_string();
     if let Some(sid) = headers.get(MCP_SESSION_ID) {
         if let Ok(s) = sid.to_str() {
-            let sessions = shared.streamable_sessions.lock();
-            if !sessions.contains_key(s) {
+            let known = shared.streamable_sessions.lock().contains_key(s);
+            if !known {
                 log::warn!("[mcp] 未知 mcp-session-id: {}（宽松放行）", s);
+            }
+            // 带会话头的请求是一次活动：刷新保留时间。
+            if known {
+                touch_streamable_session(&shared, s);
             }
             if let Some(name) = shared.client_names.lock().get(s).cloned() {
                 client_name = name;
@@ -1015,7 +1107,10 @@ async fn mcp_handler(
                 .into_response();
         }
     };
-    let response = dispatch(&shared, &req, &client_name).await;
+    let Some(response) = dispatch(&shared, &req, &client_name).await else {
+        drop(permit);
+        return accepted_no_body(None);
+    };
     drop(permit);
     let json_body = serde_json::to_string(&response).unwrap_or_else(|_| "{}".into());
     let mut resp = (StatusCode::OK, json_body).into_response();
@@ -1026,21 +1121,87 @@ async fn mcp_handler(
     resp
 }
 
+/// `DELETE /mcp`：客户端按 Streamable HTTP 规范结束会话。立即移除会话表条目和
+/// 客户端名，返回 200（不带 `mcp-session-id` 头时按规范回 400）。
+async fn mcp_delete_handler(State(shared): State<Arc<SharedState>>, headers: HeaderMap) -> Response {
+    if !check_token(&shared, None, &headers) {
+        log::warn!("[mcp] DELETE /mcp token 校验失败");
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(session_id) = headers
+        .get(MCP_SESSION_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let was_known = shared.streamable_sessions.lock().remove(&session_id).is_some();
+    shared.client_names.lock().remove(&session_id);
+    log::info!(
+        "[mcp] Streamable HTTP 会话结束: session={}（{}）",
+        session_id,
+        if was_known { "已登记" } else { "未知会话" }
+    );
+    StatusCode::OK.into_response()
+}
+
+/// 纯通知的应答：202 Accepted、无响应体（Streamable HTTP 传输规范）。
+/// `session_id` 给出时带上 `mcp-session-id` 头。
+fn accepted_no_body(session_id: Option<&str>) -> Response {
+    let mut resp = StatusCode::ACCEPTED.into_response();
+    if let Some(sid) = session_id {
+        if let Ok(value) = sid.parse() {
+            resp.headers_mut()
+                .insert(axum::http::HeaderName::from_static(MCP_SESSION_ID), value);
+        }
+    }
+    resp
+}
+
 // ===========================================================================
 // JSON-RPC 分派
 // ===========================================================================
 
+/// 这条消息是不是通知（没有 id，或 id 为 null）。
+///
+/// JSON-RPC 规定通知一律不得回应——包括未知方法的通知。两种传输在入口处和
+/// [`dispatch`] 里各判一次：入口处挡掉可以不占并发许可。
+fn is_notification(req: &JsonRpcRequest) -> bool {
+    req.id.is_null()
+}
+
+/// 分派入口：通知返回 [`None`]（调用方不得回应），请求交给 [`dispatch_request`]。
+async fn dispatch(
+    shared: &Arc<SharedState>,
+    req: &JsonRpcRequest,
+    client_name: &str,
+) -> Option<JsonRpcResponse> {
+    if is_notification(req) {
+        log::debug!("[mcp] 收到通知，不回应: {}", req.method);
+        return None;
+    }
+    Some(dispatch_request(shared, req, client_name).await)
+}
+
 /// 分派 JSON-RPC 请求到对应方法，构造响应。
 ///
 /// - `initialize`：返回协议版本、capabilities、serverInfo。
+/// - `ping`：返回空结果（MCP 规定的存活探测）。
 /// - `tools/list`：返回该实例的工具定义。
 /// - `tools/call`：执行工具（list_* 直接；exec_* 经人工确认）。
 /// - 其它方法：返回 method not found 错误。
 ///
+/// 只处理请求（带 id）；通知由 [`dispatch`] 拦下。
+///
 /// `client_name` 是发起请求的 MCP 客户端名（initialize 的 clientInfo.name，
 /// 由传输层按会话解析），用于确认卡片与执行日志标注来源。
-async fn dispatch(shared: &Arc<SharedState>, req: &JsonRpcRequest, client_name: &str) -> JsonRpcResponse {
+async fn dispatch_request(
+    shared: &Arc<SharedState>,
+    req: &JsonRpcRequest,
+    client_name: &str,
+) -> JsonRpcResponse {
     match req.method.as_str() {
+        "ping" => JsonRpcResponse::success(req.id.clone(), json!({})),
         "initialize" => {
             let result = json!({
                 "protocolVersion": PROTOCOL_VERSION,
@@ -1186,13 +1347,33 @@ async fn handle_tool_call(
                 exec::multi_machines_lenient(&shared.state, &shared.bound_resource_ids.lock(), false)
                     .map(|(ms, _)| ms);
             let res = machines.map(|ms| tools::format_machines(&ms));
-            log_execution(shared, name, "[只读] 列出授权机器清单", &res, 0);
+            log_execution(
+                shared,
+                client_name,
+                name,
+                crate::audit::approval::AUTO,
+                "多机模式",
+                "[只读] 列出授权机器清单",
+                arguments,
+                &res,
+                0,
+            );
             return tool_text_result(res);
         }
         // bastion_list_sessions（堡垒机模式专用）：直接返回活跃会话清单。
         if name == "bastion_list_sessions" {
             let res: AppResult<String> = Ok(bastion::list_sessions().await);
-            log_execution(shared, name, "[只读] 列出堡垒机会话", &res, 0);
+            log_execution(
+                shared,
+                client_name,
+                name,
+                crate::audit::approval::AUTO,
+                "堡垒机",
+                "[只读] 列出堡垒机会话",
+                arguments,
+                &res,
+                0,
+            );
             return tool_text_result(res);
         }
         log::info!(
@@ -1210,12 +1391,16 @@ async fn handle_tool_call(
         let elapsed_ms = started.elapsed().as_millis() as u64;
         log_execution(
             shared,
+            client_name,
             name,
+            crate::audit::approval::AUTO,
+            &target.display_name(),
             &format!(
                 "[只读] {} | {}",
                 target.display_name(),
                 tools::readonly_detail(name, arguments)
             ),
+            arguments,
             &res,
             elapsed_ms,
         );
@@ -1267,8 +1452,12 @@ async fn handle_tool_call(
         let elapsed_ms = started.elapsed().as_millis() as u64;
         log_execution(
             shared,
+            client_name,
             name,
+            crate::audit::approval::AUTO,
+            &resource_name,
             &format!("[{}] {} | {}", tag, resource_name, exec_detail),
+            arguments,
             &res,
             elapsed_ms,
         );
@@ -1300,8 +1489,12 @@ async fn handle_tool_call(
             let elapsed_ms = started.elapsed().as_millis() as u64;
             log_execution(
                 shared,
+                client_name,
                 name,
+                crate::audit::approval::MANUAL,
+                &resource_name,
                 &format!("[已确认] {} | {}", resource_name, exec_detail),
+                arguments,
                 &res,
                 elapsed_ms,
             );
@@ -1318,9 +1511,30 @@ async fn handle_tool_call(
                     exec_detail,
                 ),
             );
+            audit_mcp_not_executed(
+                shared,
+                client_name,
+                name,
+                &resource_name,
+                &format!("[用户拒绝] {name} | {resource_name} | {exec_detail}"),
+                arguments,
+                crate::audit::approval::REJECTED,
+            );
             tool_text_result(Err(AppError::Auth("用户拒绝了执行请求".into())))
         }
-        Err(e) => tool_text_result(Err(e)),
+        Err(e) => {
+            // 审批请求没能发给前端（极少见）：调用没有执行，同样留痕。
+            audit_mcp_not_executed(
+                shared,
+                client_name,
+                name,
+                &resource_name,
+                &format!("[未执行] {name} | {resource_name} | {e}"),
+                arguments,
+                crate::audit::approval::CANCELLED,
+            );
+            tool_text_result(Err(e))
+        }
     }
 }
 
@@ -1873,17 +2087,35 @@ fn append_log(log_path: &Option<PathBuf>, line: &str) {
     }
 }
 
-/// 记录一次工具执行到日志。
+/// MCP 实例类型的短标识（审计来源用：`mcp:ssh` / `mcp:db` / `mcp:file`）。
+fn kind_key(kind: &McpKind) -> &'static str {
+    match kind {
+        McpKind::Ssh => "ssh",
+        McpKind::Db => "db",
+        McpKind::File => "file",
+    }
+}
+
+/// 记录一次工具执行到日志，并写入审计。
+///
+/// 执行日志文件可以关（`enableLog`），审计不受影响、只受设置里的分类开关控制。
+/// `approval`：`manual`（人工确认后执行）| `auto`（自动 / 白名单放行 / 只读工具）。
+/// `arguments` 会经 [`redact_arguments`] 去掉密码后再进审计。
+#[allow(clippy::too_many_arguments)]
 fn log_execution(
     shared: &SharedState,
+    client: &str,
     tool_name: &str,
+    approval: &'static str,
+    target: &str,
     description: &str,
+    arguments: &Value,
     res: &AppResult<String>,
     elapsed_ms: u64,
 ) {
     let status = match res {
         Ok(_) => "OK".to_string(),
-        Err(e) => format!("ERR: {}", e),
+        Err(e) => format!("ERR: {e}"),
     };
     let line = format!(
         "[{}] {} | {} | {} ({}ms)",
@@ -1894,6 +2126,55 @@ fn log_execution(
         elapsed_ms,
     );
     append_log(&shared.log_path, &line);
+    crate::audit::record(
+        &shared.state,
+        crate::audit::Event {
+            category: crate::audit::category::MCP,
+            source: format!("mcp:{}", kind_key(&shared.kind)),
+            action: tool_name.into(),
+            target: target.into(),
+            summary: format!("{description}｜{status}"),
+            detail: serde_json::json!({
+                "client": client,
+                "arguments": redact_arguments(shared, arguments),
+                "status": status,
+                "output": res.as_ref().ok(),
+            }),
+            result: if res.is_ok() { "ok" } else { "error" },
+            approval: Some(approval),
+            duration_ms: Some(elapsed_ms),
+        },
+    );
+}
+
+/// 审计：没有执行就结束的调用（用户拒绝 / 审批请求没能发出）。
+#[allow(clippy::too_many_arguments)]
+fn audit_mcp_not_executed(
+    shared: &SharedState,
+    client: &str,
+    tool_name: &str,
+    target: &str,
+    description: &str,
+    arguments: &Value,
+    approval: &'static str,
+) {
+    crate::audit::record(
+        &shared.state,
+        crate::audit::Event {
+            category: crate::audit::category::MCP,
+            source: format!("mcp:{}", kind_key(&shared.kind)),
+            action: tool_name.into(),
+            target: target.into(),
+            summary: description.into(),
+            detail: serde_json::json!({
+                "client": client,
+                "arguments": redact_arguments(shared, arguments),
+            }),
+            result: "rejected",
+            approval: Some(approval),
+            duration_ms: None,
+        },
+    );
 }
 
 /// 只读工具执行前预先解析目标展示名（用于日志，失败时回退占位）。
@@ -1993,5 +2274,94 @@ mod tests {
             .unwrap();
         let q = Query::<MessagesQuery>::from_request(req, &()).await.unwrap();
         assert_eq!(q.session_id.as_deref(), Some("xyz"));
+    }
+
+    /// #30：没有 id（或 id 为 null）的消息是通知，JSON-RPC 规定不得回应——包括
+    /// 未知方法的通知。此前 SSE 路径会给它回一条 id 为 null 的 -32601 错误。
+    #[test]
+    fn message_without_id_is_a_notification() {
+        let parse = |s: &str| serde_json::from_str::<JsonRpcRequest>(s).unwrap();
+        assert!(is_notification(&parse(
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        )));
+        assert!(is_notification(&parse(
+            r#"{"jsonrpc":"2.0","id":null,"method":"notifications/cancelled"}"#
+        )));
+        assert!(is_notification(&parse(
+            r#"{"jsonrpc":"2.0","method":"some/unknown/notification"}"#
+        )));
+
+        for id in [r#""abc""#, "7"] {
+            assert!(!is_notification(&parse(&format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"ping"}}"#
+            ))));
+        }
+    }
+
+    /// 纯通知的应答：202、无响应体；给了会话 id 才带 `mcp-session-id` 头。
+    #[test]
+    fn accepted_no_body_has_status_202_and_optional_session_header() {
+        let resp = accepted_no_body(None);
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        assert!(!resp.headers().contains_key(MCP_SESSION_ID));
+
+        let resp = accepted_no_body(Some("sid-1"));
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        assert_eq!(resp.headers().get(MCP_SESSION_ID).unwrap(), "sid-1");
+    }
+
+    /// 合成的「当前时刻」与一张会话表，`idle_secs[i]` 是会话 `s{i}` 的空闲秒数。
+    ///
+    /// 时刻往后推 60 小时再减：`Instant` 在 Windows 上从开机起算，直接用 `now()` 减
+    /// 一两天会在刚开机的机器上下溢。
+    fn clock(idle_secs: &[u64]) -> (std::time::Instant, HashMap<String, std::time::Instant>) {
+        let now = std::time::Instant::now() + std::time::Duration::from_secs(60 * 3600);
+        let sessions = idle_secs
+            .iter()
+            .enumerate()
+            .map(|(i, secs)| (format!("s{i}"), now - std::time::Duration::from_secs(*secs)))
+            .collect();
+        (now, sessions)
+    }
+
+    /// 剩余会话的 id（排序后比较，HashMap 的迭代顺序不确定）。
+    fn sorted(mut ids: Vec<String>) -> Vec<String> {
+        ids.sort();
+        ids
+    }
+
+    /// #31：空闲超过保留时长的会话被清掉（最空闲的先清，结果可复现），其余保留。
+    #[test]
+    fn prune_drops_only_idle_sessions() {
+        let (now, mut sessions) = clock(&[0, 60, 3600, 24 * 3600 + 1, 48 * 3600]);
+
+        let removed = prune_streamable_sessions(
+            &mut sessions,
+            now,
+            STREAMABLE_SESSION_TTL,
+            STREAMABLE_SESSION_MAX,
+        );
+
+        assert_eq!(removed, ["s4", "s3"]);
+        assert_eq!(sorted(sessions.keys().cloned().collect()), ["s0", "s1", "s2"]);
+    }
+
+    /// #31：超过上限时只淘汰最久未活动的几个，不再整张清空。
+    #[test]
+    fn prune_evicts_oldest_when_over_limit() {
+        let (now, mut sessions) = clock(&[900, 100, 700, 300, 500]);
+
+        let removed = prune_streamable_sessions(&mut sessions, now, STREAMABLE_SESSION_TTL, 3);
+
+        assert_eq!(removed, ["s0", "s2"]);
+        assert_eq!(sorted(sessions.keys().cloned().collect()), ["s1", "s3", "s4"]);
+    }
+
+    /// #31：都没超限时什么都不动。
+    #[test]
+    fn prune_is_a_noop_under_limit_and_within_ttl() {
+        let (now, mut sessions) = clock(&[1, 2, 3]);
+        assert!(prune_streamable_sessions(&mut sessions, now, STREAMABLE_SESSION_TTL, 3).is_empty());
+        assert_eq!(sessions.len(), 3);
     }
 }

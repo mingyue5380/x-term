@@ -8,6 +8,7 @@
 //! - 注册所有命令。
 
 pub mod ai;
+pub mod audit;
 pub mod backup;
 pub mod commands;
 pub mod config;
@@ -31,6 +32,7 @@ pub mod tray;
 pub mod updater;
 pub mod utils;
 pub mod vnc;
+pub mod windows;
 
 use state::AppState;
 use storage::db;
@@ -81,6 +83,8 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_os::init())
         .plugin(navigation_guard())
+        // 多窗口（标签拖出为独立窗口）：跟踪焦点窗口与窗口销毁。
+        .on_window_event(crate::windows::on_window_event)
         .plugin(
             tauri_plugin_log::Builder::new()
                 // 开发态全量 Debug 便于排障；发布态只留 Info（桥接生命周期/错误）。
@@ -111,6 +115,8 @@ pub fn run() {
             // 4. 注入状态。
             let state = AppState::new(data_dir, pool, settings_path, app.handle().clone());
             app.manage(state);
+            // 多窗口协调状态（焦点窗口路由、标签交接快照、拖拽跟踪会话）。
+            app.manage(crate::windows::MultiWindow::new());
 
             // 5. 托盘：按已保存设置决定是否常驻（关闭到托盘）。读取失败按默认
             //    值（开启）创建——托盘只是恢复窗口的入口，多一个入口无害；反之

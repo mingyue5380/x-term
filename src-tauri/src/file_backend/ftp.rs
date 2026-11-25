@@ -23,7 +23,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
 use super::{
-    format_modified, is_root_path, join_absolute, FileBackend, FileEntry, FileMeta, ProgressCb,
+    format_modified, is_root_path, join_absolute, Downloaded, FileBackend, FileEntry, FileMeta,
+    ProgressCb, ReadChunker, download_to_temp, ensure_local_writable, never_cancel,
 };
 use crate::error::{AppError, AppResult};
 
@@ -227,33 +228,23 @@ impl FileBackend for FtpBackend {
         let mut stream = self.stream.lock().await;
         let total = stream.size(remote).await.map(|n| n as u64).unwrap_or(0);
 
-        let result: AppResult<()> = async {
-            let mut data = stream.retr_as_stream(remote).await.map_err(ftp_err)?;
-            let mut file = tokio::fs::File::create(local_path).await?;
-            let mut buf = vec![0u8; 64 * 1024];
-            let mut transferred = 0u64;
-            loop {
-                let n = data.read(&mut buf).await.map_err(|e| {
-                    AppError::Storage(format!("FTP 下载读取失败（{}）: {}", remote, e))
-                })?;
-                if n == 0 {
-                    break;
-                }
-                file.write_all(&buf[..n]).await?;
-                transferred += n as u64;
-                progress(transferred, total);
-            }
-            data.finish().await.map_err(ftp_err)?;
-            file.flush().await?;
-            Ok(())
-        }
-        .await;
-
-        if result.is_err() {
-            // 半成品本地文件不保留（与 SFTP/S3 下载失败行为一致）。
-            let _ = tokio::fs::remove_file(local_path).await;
-        }
-        result
+        // 先确认目标可写，再开始传。
+        ensure_local_writable(local_path).await?;
+        let mut data = stream.retr_as_stream(remote).await.map_err(ftp_err)?;
+        // 落盘走各后端共用的「临时文件 → 改名」：传输期间目标原封不动，出错时不再
+        // 留下半截文件、也不会删掉原来那份（#23）。收尾应答（226）读成功后才提交。
+        let remote_name = remote.to_string();
+        let mut source = ReadChunker::new(&mut data, move |e| {
+            AppError::Storage(format!("FTP 下载读取失败（{}）: {}", remote_name, e))
+        });
+        let staged = match download_to_temp(local_path, total, &progress, &never_cancel(), &mut source)
+            .await?
+        {
+            Downloaded::Cancelled => return Ok(()),
+            Downloaded::Staged(staged) => staged,
+        };
+        data.finish().await.map_err(ftp_err)?;
+        staged.commit().await
     }
 
     async fn upload(&self, local_path: &Path, remote: &str, progress: ProgressCb) -> AppResult<()> {

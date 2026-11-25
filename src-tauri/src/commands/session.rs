@@ -32,25 +32,29 @@ pub async fn list_groups(state: State<'_, AppState>) -> AppResult<Vec<Group>> {
 #[tauri::command]
 pub async fn save_group(group: Group, state: State<'_, AppState>) -> AppResult<()> {
     let app = state.app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let saved = tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let conn = state.conn()?;
         crate::storage::sessions_repo::upsert_group(&conn, &group)
     })
     .await
-    .map_err(|e| AppError::Storage(format!("保存分组任务失败: {}", e)))?
+    .map_err(|e| AppError::Storage(format!("保存分组任务失败: {}", e)))?;
+    crate::windows::notify_sessions_changed(&state.app, None);
+    saved
 }
 
 #[tauri::command]
 pub async fn delete_group(id: String, state: State<'_, AppState>) -> AppResult<()> {
     let app = state.app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let deleted = tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let conn = state.conn()?;
         crate::storage::sessions_repo::delete_group(&conn, &id)
     })
     .await
-    .map_err(|e| AppError::Storage(format!("删除分组任务失败: {}", e)))?
+    .map_err(|e| AppError::Storage(format!("删除分组任务失败: {}", e)))?;
+    crate::windows::notify_sessions_changed(&state.app, None);
+    deleted
 }
 
 // ---------------------------------------------------------------------------
@@ -84,25 +88,31 @@ pub async fn get_session(id: String, state: State<'_, AppState>) -> AppResult<Op
 #[tauri::command]
 pub async fn save_session(session: Session, state: State<'_, AppState>) -> AppResult<()> {
     let app = state.app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let saved = tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let conn = state.conn()?;
         crate::storage::sessions_repo::upsert_session(&conn, &session)
     })
     .await
-    .map_err(|e| AppError::Storage(format!("保存会话任务失败: {}", e)))?
+    .map_err(|e| AppError::Storage(format!("保存会话任务失败: {}", e)))?;
+    crate::windows::notify_sessions_changed(&state.app, None);
+    saved
 }
 
 #[tauri::command]
 pub async fn delete_session(id: String, state: State<'_, AppState>) -> AppResult<()> {
     let app = state.app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let deleted_id = id.clone();
+    let deleted = tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let conn = state.conn()?;
         crate::storage::sessions_repo::delete_session(&conn, &id)
     })
     .await
-    .map_err(|e| AppError::Storage(format!("删除会话任务失败: {}", e)))?
+    .map_err(|e| AppError::Storage(format!("删除会话任务失败: {}", e)))?;
+    // 多窗口：其它窗口里属于这个会话的终端页签也要关掉（配置已不存在，无法重连）。
+    crate::windows::notify_sessions_changed(&state.app, Some(deleted_id));
+    deleted
 }
 
 // ---------------------------------------------------------------------------
@@ -139,6 +149,7 @@ async fn open_ssh_terminal(
     let terminal = crate::state::TerminalSession::Ssh(ssh);
     attach_output_log_if_enabled(state, &terminal, &session_config.name);
     state.terminals.lock().insert(id.clone(), terminal);
+    audit_session_connected(state, &id, &session_config.name, "ssh", false);
     Ok(id)
 }
 
@@ -172,10 +183,22 @@ pub async fn connect_session(
     state: State<'_, AppState>,
     app: tauri::AppHandle,
 ) -> AppResult<String> {
+    let result = connect_session_impl(&session_config_id, state.inner(), app).await;
+    // 审计：连接成功由各协议分支记录，这里只补失败（认证失败 / 网络不通等）。
+    audit_connect_failed(state.inner(), &session_config_id, &result);
+    result
+}
+
+/// [`connect_session`] 的实现（审计包装见命令本体）。
+async fn connect_session_impl(
+    session_config_id: &str,
+    state: &AppState,
+    app: tauri::AppHandle,
+) -> AppResult<String> {
     // 1. 取会话配置。
     let session_config = {
         let conn = state.conn()?;
-        crate::storage::sessions_repo::get_session(&conn, &session_config_id)?
+        crate::storage::sessions_repo::get_session(&conn, session_config_id)?
             .ok_or_else(|| AppError::NotFound(format!("会话 {} 不存在", session_config_id)))?
     };
 
@@ -184,7 +207,7 @@ pub async fn connect_session(
         "telnet" => {
             // Telnet：纯 TCP，无 SSH 认证（用户名/密码在连接后交互输入）。
             // 建连超时复用设置里的 SSH 连接超时（0 = 永不超时），默认 15s。
-            let timeout_secs = crate::config::settings_load_inner(&state)
+            let timeout_secs = crate::config::settings_load_inner(state)
                 .map(|s| s.terminal.ssh_connect_timeout_secs)
                 .unwrap_or(15);
             let telnet = crate::telnet::TelnetSession::connect_and_spawn(
@@ -197,18 +220,119 @@ pub async fn connect_session(
             .await?;
             let id = telnet.id.clone();
             let terminal = crate::state::TerminalSession::Telnet(telnet);
-            attach_output_log_if_enabled(state.inner(), &terminal, &session_config.name);
+            attach_output_log_if_enabled(state, &terminal, &session_config.name);
             state.terminals.lock().insert(id.clone(), terminal);
+            audit_session_connected(state, &id, &session_config.name, "telnet", false);
             id
         }
         _ => {
             // 默认 SSH（含未知协议回退）。
-            let resolved = resolve_session_credential(&session_config, state.inner())?;
-            open_ssh_terminal(&session_config, resolved, state.inner()).await?
+            let resolved = resolve_session_credential(&session_config, state)?;
+            open_ssh_terminal(&session_config, resolved, state).await?
         }
     };
 
     Ok(instance_id)
+}
+
+/// 审计：终端连接建立 / 复制 SSH 通道（见 [`crate::audit`]）。
+fn audit_session_connected(
+    state: &AppState,
+    instance_id: &str,
+    name: &str,
+    protocol: &str,
+    cloned: bool,
+) {
+    use crate::audit::{self, category, Event};
+    audit::record(
+        state,
+        Event {
+            category: category::SECURITY,
+            source: "terminal".into(),
+            action: if cloned { "session_clone" } else { "session_connect" }.into(),
+            target: name.to_string(),
+            summary: if cloned {
+                format!("复制 SSH 通道：{name}")
+            } else {
+                format!("连接会话 {name}（{protocol}）")
+            },
+            detail: serde_json::json!({ "instanceId": instance_id, "protocol": protocol }),
+            result: "ok",
+            approval: None,
+            duration_ms: None,
+        },
+    );
+}
+
+/// 审计：终端断开（用户关闭页签 / 主动断开；远端主动掉线不走这里，不记）。
+fn audit_session_disconnected(
+    state: &AppState,
+    instance_id: &str,
+    session: &crate::state::TerminalSession,
+) {
+    use crate::audit::{self, category, Event};
+    use crate::state::TerminalSession;
+    // 本地终端的打开没有记（不涉及远端主机），关闭也就不记，保持对称。
+    let name = match session {
+        TerminalSession::Ssh(ssh) => state
+            .conn()
+            .ok()
+            .and_then(|conn| {
+                crate::storage::sessions_repo::get_session(&conn, &ssh.session_config_id)
+                    .ok()
+                    .flatten()
+            })
+            .map(|s| s.name)
+            .unwrap_or_else(|| "SSH 会话".to_string()),
+        TerminalSession::Telnet(_) => "Telnet 终端".to_string(),
+        TerminalSession::Local(_) => return,
+    };
+    audit::record(
+        state,
+        Event {
+            category: category::SECURITY,
+            source: "terminal".into(),
+            action: "session_disconnect".into(),
+            target: name.clone(),
+            summary: format!("断开会话 {name}"),
+            detail: serde_json::json!({ "instanceId": instance_id }),
+            result: "ok",
+            approval: None,
+            duration_ms: None,
+        },
+    );
+}
+
+/// 审计：连接失败也留痕（认证失败、网络不通等）。会话配置查不到时目标用配置 id。
+fn audit_connect_failed(state: &AppState, session_config_id: &str, result: &AppResult<String>) {
+    use crate::audit::{self, category, Event};
+    let Err(e) = result else {
+        return;
+    };
+    let target = state
+        .conn()
+        .ok()
+        .and_then(|conn| {
+            crate::storage::sessions_repo::get_session(&conn, session_config_id)
+                .ok()
+                .flatten()
+        })
+        .map(|s| s.name)
+        .unwrap_or_else(|| session_config_id.to_string());
+    audit::record(
+        state,
+        Event {
+            category: category::SECURITY,
+            source: "terminal".into(),
+            action: "session_connect".into(),
+            target: target.clone(),
+            summary: format!("连接会话失败：{target}"),
+            detail: serde_json::json!({ "sessionId": session_config_id, "error": e.to_string() }),
+            result: "error",
+            approval: None,
+            duration_ms: None,
+        },
+    );
 }
 
 /// 认证失败后，用手动输入的密码/验证码重试连接（`connect_session` 的手动认证版）。
@@ -260,7 +384,10 @@ pub async fn connect_session_with_manual_auth(
     }
     // 私钥会话 + 均未提供：保持原认证方式重试。
 
-    open_ssh_terminal(&session_config, resolved, state.inner()).await
+    let result = open_ssh_terminal(&session_config, resolved, state.inner()).await;
+    // 审计：手动认证也可能失败（密码 / 口令码错误），同样留痕。
+    audit_connect_failed(state.inner(), &session_config_id, &result);
+    result
 }
 
 /// 复制一个已连接的 SSH 终端会话：在同一条**已认证**连接上打开新 channel
@@ -309,6 +436,7 @@ pub async fn clone_terminal_session(
     let terminal = crate::state::TerminalSession::Ssh(ssh);
     attach_output_log_if_enabled(state.inner(), &terminal, &log_name);
     state.terminals.lock().insert(id.clone(), terminal);
+    audit_session_connected(state.inner(), &id, &log_name, "ssh", true);
     Ok(id)
 }
 
@@ -320,6 +448,9 @@ pub async fn disconnect_session(instance_id: String, state: State<'_, AppState>)
         .lock()
         .remove(&instance_id)
         .ok_or_else(|| AppError::NotFound(format!("终端 {} 不存在", instance_id)))?;
+    // 审计：断开连接。目标名要在实例从表里移除之后就没法按 id 现查了，
+    // 所以直接拿手里的会话对象去查。
+    audit_session_disconnected(state.inner(), &instance_id, &session);
     match session {
         crate::state::TerminalSession::Ssh(mut ssh) => ssh.close().await,
         crate::state::TerminalSession::Telnet(_) => {

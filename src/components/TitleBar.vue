@@ -10,6 +10,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useUpdateStore } from "@/stores/update";
 import { useTransferStore } from "@/stores/transfer";
 import { useSettingsStore } from "@/stores/settings";
+import * as windowsApi from "@/api/windows";
 import DownloadDrawer from "@/components/DownloadDrawer.vue";
 import BrandMark from "@/components/BrandMark.vue";
 
@@ -20,9 +21,10 @@ const updater = useUpdateStore();
 const transfer = useTransferStore();
 const settings = useSettingsStore();
 
-/** 关闭按钮提示：开启关闭到托盘时行为是隐藏窗口而非退出。 */
+/** 关闭按钮提示：主窗口开启关闭到托盘时行为是隐藏窗口而非退出；附属窗口
+ *  （页签拖出成的新窗口）总是直接关闭。 */
 const closeTitle = computed(() =>
-  settings.closeToTray ? "关闭（最小化到托盘）" : "关闭",
+  settings.closeToTray && windowsApi.isMainWindow() ? "关闭（最小化到托盘）" : "关闭",
 );
 
 /** 是否存在可用新版本（关于按钮上的红点提示；含下载中/已下载态）。 */

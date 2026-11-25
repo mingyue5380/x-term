@@ -15,13 +15,38 @@ use bytes::Bytes;
 use futures::StreamExt;
 use nfs_rs::{Mount, OpenOptions, OPEN_READ, OPEN_WRITE};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 
 use super::{
-    format_modified, join_relative, normalize_input_relative, normalize_relative, FileBackend,
-    FileEntry, FileMeta, ProgressCb,
+    format_modified, join_relative, normalize_input_relative, normalize_relative, ChunkSource,
+    FileBackend, FileEntry, FileMeta, ProgressCb, download_to_local, ensure_local_writable,
+    never_cancel,
 };
 use crate::error::{AppError, AppResult};
+
+/// NFS 下载的数据源：按偏移量主动拉取，适配 [`ChunkSource`]。
+struct NfsReadSource {
+    mount: Arc<dyn Mount>,
+    fh: Bytes,
+    offset: u64,
+    chunk: u32,
+}
+
+#[async_trait]
+impl ChunkSource for NfsReadSource {
+    async fn next_chunk(&mut self) -> AppResult<Option<Vec<u8>>> {
+        let data = self
+            .mount
+            .read(self.fh.clone(), self.offset, self.chunk)
+            .await
+            .map_err(nfs_err)?;
+        if data.is_empty() {
+            return Ok(None);
+        }
+        self.offset += data.len() as u64;
+        Ok(Some(data.to_vec()))
+    }
+}
 
 /// NFS 连接配置（由命令层从 `FileAccount` 构造）。
 pub struct NfsConfig {
@@ -159,6 +184,8 @@ impl FileBackend for NfsBackend {
             .await
             .map(|a| a.filesize)
             .unwrap_or(0);
+        // 先确认目标可写，再开始传。
+        ensure_local_writable(local_path).await?;
         let opened = self.mount.open_path(&p, OPEN_READ).await.map_err(nfs_err)?;
         let fh = opened.fh.clone();
 
@@ -166,31 +193,19 @@ impl FileBackend for NfsBackend {
             .mount
             .get_max_read_size()
             .clamp(64 * 1024, 4 * 1024 * 1024);
-        let result: AppResult<()> = async {
-            let mut file = tokio::fs::File::create(local_path).await?;
-            let mut offset = 0u64;
-            loop {
-                let data = self
-                    .mount
-                    .read(fh.clone(), offset, chunk)
-                    .await
-                    .map_err(nfs_err)?;
-                if data.is_empty() {
-                    break;
-                }
-                file.write_all(&data).await?;
-                offset += data.len() as u64;
-                progress(offset, total);
-            }
-            file.flush().await?;
-            Ok(())
-        }
-        .await;
+        // 落盘走各后端共用的「临时文件 → 改名」：传输期间目标原封不动，
+        // 出错时不再留下半截文件、也不会删掉原来那份（#23）。
+        let mut source = NfsReadSource {
+            mount: Arc::clone(&self.mount),
+            fh: fh.clone(),
+            offset: 0,
+            chunk,
+        };
+        let result = download_to_local(local_path, total, &progress, &never_cancel(), &mut source)
+            .await
+            .map(|_| ());
 
         let _ = self.mount.close(fh).await;
-        if result.is_err() {
-            let _ = tokio::fs::remove_file(local_path).await;
-        }
         result
     }
 

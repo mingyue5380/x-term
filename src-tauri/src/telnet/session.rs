@@ -48,6 +48,12 @@ const TERMINAL_BATCH_MAX_BYTES: usize = 64 * 1024;
 /// 输入消息（与 SshSession 的 InputMsg 对齐）。
 enum TelnetInput {
     Write(Vec<u8>),
+    /// 带写完成确认的写入（背压用，见 [`TelnetSession::write_with_ack`]）：
+    /// 数据真正写到 socket 之后才回 ack；写失败时 ack 被丢弃。
+    WriteWithAck {
+        data: Vec<u8>,
+        ack: oneshot::Sender<()>,
+    },
     Resize { cols: u16, rows: u16 },
     /// 立即冲刷输出批次（terminal_attach 前调用，见 SshSession::flush_output）。
     FlushOutput(oneshot::Sender<()>),
@@ -128,6 +134,24 @@ impl TelnetSession {
             .ok_or_else(|| AppError::Ssh("Telnet 会话尚未启动 reader 或已关闭".into()))?;
         tx.send(TelnetInput::Write(data))
             .map_err(|_| AppError::Ssh("Telnet reader 已退出".into()))
+    }
+
+    /// 带写完成确认的写入（背压用），与 [`crate::ssh::session::SshSession::write_with_ack`]
+    /// 同语义：ack 在数据真正写到 socket 之后才发出；写失败或连接断开时 ack 被丢弃，
+    /// 等待方收到 `RecvError`。
+    ///
+    /// 历史缺陷（11-10 #20）：以前入队后立刻回一个已完成的 receiver。ZMODEM 上传靠
+    /// 这个确认一块一块地发，拿到的全是假确认，整个文件以读盘速度堆进无界通道，
+    /// 既没有背压也不释放内存。
+    pub fn write_with_ack(&self, data: Vec<u8>) -> AppResult<oneshot::Receiver<()>> {
+        let tx = self
+            .input_tx
+            .as_ref()
+            .ok_or_else(|| AppError::Ssh("Telnet 会话尚未启动 reader 或已关闭".into()))?;
+        let (ack_tx, ack_rx) = oneshot::channel();
+        tx.send(TelnetInput::WriteWithAck { data, ack: ack_tx })
+            .map_err(|_| AppError::Ssh("Telnet reader 已退出".into()))?;
+        Ok(ack_rx)
     }
 
     /// 通知 reader 立即冲刷输出批次（attach 快照前调用，见 SshSession::flush_output）。
@@ -259,31 +283,42 @@ impl TelnetSession {
                     }
                     // 前端 → 远端。
                     inp = input_rx.recv() => {
-                        match inp {
-                            Some(TelnetInput::Write(data)) => {
-                                if write_all_timeout(&mut write_half, &data).await.is_err() {
-                                    // 写失败/超时 = 连接已断或对端长期不读：
-                                    // 冲刷残留批次再退出（无超时的话 write_all
-                                    // 挂起会冻结整个 reader 循环：读、resize、
-                                    // flush 全部停摆，终端假死）。
-                                    flush_batch(&mut batch, batch_start_total, batch_total);
-                                    break;
-                                }
-                            }
+                        // 统一成 (数据, 可选的写确认发送端)。
+                        let (data, ack): (Vec<u8>, Option<oneshot::Sender<()>>) = match inp {
                             Some(TelnetInput::Resize { cols: c, rows: r }) => {
                                 cols = c;
                                 rows = r;
                                 let _ = send_naws(&mut write_half, cols, rows).await;
+                                continue;
                             }
                             Some(TelnetInput::FlushOutput(ack)) => {
                                 flush_batch(&mut batch, batch_start_total, batch_total);
                                 batch_deadline = None;
                                 let _ = ack.send(());
+                                continue;
                             }
                             None => {
                                 flush_batch(&mut batch, batch_start_total, batch_total);
                                 break;
                             }
+                            Some(TelnetInput::Write(data)) => (data, None),
+                            Some(TelnetInput::WriteWithAck { data, ack }) => (data, Some(ack)),
+                        };
+                        let written = write_all_timeout(&mut write_half, &data).await;
+                        // 写成功才回 ack：调用方据此一块一块地发，不会把整个文件以
+                        // 读盘速度堆进这个无界通道（#20）。
+                        if let Some(ack) = ack {
+                            if written.is_ok() {
+                                let _ = ack.send(());
+                            }
+                        }
+                        if written.is_err() {
+                            // 写失败/超时 = 连接已断或对端长期不读：
+                            // 冲刷残留批次再退出（无超时的话 write_all
+                            // 挂起会冻结整个 reader 循环：读、resize、
+                            // flush 全部停摆，终端假死）。
+                            flush_batch(&mut batch, batch_start_total, batch_total);
+                            break;
                         }
                     }
                 }

@@ -53,6 +53,7 @@ use tauri::AppHandle;
 use tokio::time::timeout;
 
 use crate::ai::provider::ImagePart;
+use crate::database::script_split::{next_span, ScanOpts, Span};
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 use crate::utils::{format_query_result, strip_ansi};
@@ -191,12 +192,15 @@ const EXEC_TIMEOUT: Duration = Duration::from_secs(30);
 /// 大表扫描）会把整个会话卡到用户手动"终止"，白名单模式下还可能是提示注入
 /// 诱导发起的。
 const SQL_EXEC_TIMEOUT: Duration = Duration::from_secs(120);
-/// exec_ssh（独立连接模式）输出截断上限（16 KiB）。
-const EXEC_OUTPUT_CAP: usize = 16 * 1024;
-/// exec_ssh（终端可视化模式）返回给 AI 的输出截断上限（16 KiB）。
+/// `exec_ssh` 回填给调用方的输出上限（16 KiB，按字节计，在字符边界上截断）。
 ///
-/// 与 [`EXEC_OUTPUT_CAP`] 保持一致：两种执行模式对回填给模型的输出大小限制相同。
-const MAX_EXEC_OUTPUT_BYTES: usize = 16 * 1024;
+/// AI 工具（独立连接 / 终端可视化）与 MCP 服务端（exec、堡垒机）共用这一处，
+/// 相关的截断与收集函数见 [`truncate_output`]、[`truncate_output_for_mcp`]、
+/// [`collect_exec_output`]。
+pub const EXEC_OUTPUT_CAP: usize = 16 * 1024;
+/// exec_ssh（终端可视化模式）返回给 AI 的输出截断上限，与 [`EXEC_OUTPUT_CAP`] 同值：
+/// 两种执行模式对回填给模型的输出大小限制相同。
+const MAX_EXEC_OUTPUT_BYTES: usize = EXEC_OUTPUT_CAP;
 /// terminal_snapshot 默认返回字节数（16 KiB）。
 const SNAPSHOT_DEFAULT_BYTES: usize = 16 * 1024;
 /// terminal_snapshot 允许的最大字节数（与终端输出环形缓冲容量一致）。
@@ -1077,54 +1081,18 @@ async fn exec_ssh(state: &AppState, args: &Value, visualization: bool) -> ToolRe
             .map_err(|e| AppError::Ssh(format!("exec 失败: {e}")))?;
 
         // 循环 channel.wait() 收集 Data / ExtendedData。
-        let mut raw: Vec<u8> = Vec::new();
-        let mut exit_code: Option<u32> = None;
-        use russh::ChannelMsg;
-        loop {
-            match channel.wait().await {
-                Some(ChannelMsg::Data { ref data }) => {
-                    raw.extend_from_slice(data.as_ref());
-                }
-                Some(ChannelMsg::ExtendedData { ref data, .. }) => {
-                    raw.extend_from_slice(data.as_ref());
-                }
-                Some(ChannelMsg::ExitStatus { exit_status }) => {
-                    exit_code = Some(exit_status);
-                }
-                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
-                Some(_) => {}
-            }
-            // 软截断：超出上限就停。
-            if raw.len() >= EXEC_OUTPUT_CAP {
-                raw.truncate(EXEC_OUTPUT_CAP);
-                break;
-            }
-        }
+        let out = collect_exec_output(&mut channel).await;
 
         // 断开（忽略错误）。
         let _ = handle
             .disconnect(russh::Disconnect::ByApplication, "bye", "en")
             .await;
 
-        Ok::<_, AppError>((raw, exit_code))
+        Ok::<_, AppError>(out)
     };
 
     match timeout(EXEC_TIMEOUT, run).await {
-        Ok(Ok((raw, exit_code))) => {
-            let text = strip_ansi(&String::from_utf8_lossy(&raw));
-            let truncated = if text.len() > EXEC_OUTPUT_CAP {
-                let mut s: String = text.chars().take(EXEC_OUTPUT_CAP).collect();
-                s.push_str("\n... [输出已截断]");
-                s
-            } else {
-                text
-            };
-            let code_suffix = match exit_code {
-                Some(0) | None => String::new(),
-                Some(c) => format!("\n[exit: {c}]"),
-            };
-            ToolResult::ok(format!("{truncated}{code_suffix}"))
-        }
+        Ok(Ok(out)) => ToolResult::ok(render_exec_output(out)),
         Ok(Err(e)) => ToolResult::err(format!("exec_ssh 失败: {e}")),
         Err(_) => ToolResult::err("exec_ssh 执行超时（30s）"),
     }
@@ -1537,25 +1505,130 @@ pub fn output_overflow_note() -> String {
     )
 }
 
+/// 取 `s` 不超过 `max_bytes` 的最长前缀，截断点落在字符边界上。
+/// 返回 `(前缀, 是否发生了截断)`。
+pub fn cut_at_char_boundary(s: &str, max_bytes: usize) -> (&str, bool) {
+    if s.len() <= max_bytes {
+        return (s, false);
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&s[..end], true)
+}
+
 /// 截断输出到指定字节数，超出则保留开头，并附**面向模型**的截断提示。
 ///
 /// 提示含原始字节数，并引导模型用 `terminal_snapshot` 获取更完整内容——
 /// 否则模型会把截断后的输出误当作命令的完整结果。
-fn truncate_output(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
+pub fn truncate_output(s: &str, max_bytes: usize) -> String {
+    let (head, cut) = cut_at_char_boundary(s, max_bytes);
+    if !cut {
         return s.to_string();
     }
-    let cut = s
-        .char_indices()
-        .take_while(|(i, _)| *i <= max_bytes)
-        .last()
-        .map(|(i, _)| i)
-        .unwrap_or(max_bytes);
     format!(
         "{}…\n[输出已截断：共 {} 字节，仅保留开头部分；如需更完整内容可调用 terminal_snapshot]",
-        &s[..cut],
+        head,
         s.len()
     )
+}
+
+/// MCP 服务端用的截断：截到 [`EXEC_OUTPUT_CAP`] 字节（字符边界上），提示里不提
+/// AI 工具名。MCP 的 exec 与堡垒机执行共用。
+pub fn truncate_output_for_mcp(s: &str) -> String {
+    let (head, cut) = cut_at_char_boundary(s, EXEC_OUTPUT_CAP);
+    if !cut {
+        return s.to_string();
+    }
+    format!(
+        "{}\n... [输出已截断：共 {} 字节，仅保留开头部分]",
+        head,
+        s.len()
+    )
+}
+
+/// 独立连接的 `exec_ssh` 从 channel 收集到的结果。
+#[derive(Debug)]
+pub struct ExecOutput {
+    /// 原始输出（去 ANSI 之前），最多 [`EXEC_OUTPUT_CAP`] 字节。
+    pub raw: Vec<u8>,
+    /// 远端退出码。输出超限、提前停止读取时还没等到，为 `None`。
+    pub exit_code: Option<u32>,
+    /// 输出是否超过上限（被截断）。
+    pub overflow: bool,
+}
+
+/// 独立连接的 `exec_ssh`（AI 工具与 MCP exec 共用）：循环 `channel.wait()`
+/// 收集 Data / ExtendedData，直到 EOF / Close。
+///
+/// 累计到 [`EXEC_OUTPUT_CAP`] 即停止读取（软截断：跟随输出的命令如 `tail -f`、
+/// `yes` 否则会拖到整体超时），此时退出码尚未收到。
+pub async fn collect_exec_output(channel: &mut russh::Channel<russh::client::Msg>) -> ExecOutput {
+    use russh::ChannelMsg;
+    let mut out = ExecOutput {
+        raw: Vec::new(),
+        exit_code: None,
+        overflow: false,
+    };
+    loop {
+        match channel.wait().await {
+            Some(ChannelMsg::Data { ref data }) => {
+                push_capped(&mut out.raw, data, &mut out.overflow)
+            }
+            Some(ChannelMsg::ExtendedData { ref data, .. }) => {
+                push_capped(&mut out.raw, data, &mut out.overflow)
+            }
+            Some(ChannelMsg::ExitStatus { exit_status }) => out.exit_code = Some(exit_status),
+            Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+            Some(_) => {}
+        }
+        if out.overflow {
+            break;
+        }
+    }
+    out
+}
+
+/// 往累计缓冲里追加一段输出；装不下的部分丢弃，并把 `overflow` 置位。
+///
+/// 只有「确实有输出被丢弃」才算超限：累计恰好等于上限、之后再没有数据时不算。
+fn push_capped(raw: &mut Vec<u8>, data: &[u8], overflow: &mut bool) {
+    if *overflow {
+        return;
+    }
+    let room = EXEC_OUTPUT_CAP - raw.len();
+    if data.len() <= room {
+        raw.extend_from_slice(data);
+        return;
+    }
+    raw.extend_from_slice(&data[..room]);
+    *overflow = true;
+    // 截断点若落在一个 UTF-8 字符中间（被丢弃的部分以续字节 10xxxxxx 开头），
+    // 把缓冲末尾这个残缺字符整段去掉，避免解码出替换符。
+    if data[room] & 0xC0 == 0x80 {
+        while raw.last().is_some_and(|b| b & 0xC0 == 0x80) {
+            raw.pop();
+        }
+        raw.pop();
+    }
+}
+
+/// 把 [`collect_exec_output`] 的结果整理成回给调用方的文本：去 ANSI、超限提示、
+/// 退出码。超限提示必须出现——模型和 MCP 客户端据此才知道结果不完整。
+pub fn render_exec_output(out: ExecOutput) -> String {
+    let mut text = strip_ansi(&String::from_utf8_lossy(&out.raw));
+    if out.overflow {
+        text.push_str(&format!(
+            "\n... [输出已截断：超过 {} 字节上限，已停止读取后面的输出，退出码未知；\
+             如需完整结果请缩小命令范围，或把输出重定向到文件后再查看]",
+            EXEC_OUTPUT_CAP
+        ));
+    }
+    if let Some(code) = out.exit_code.filter(|code| *code != 0) {
+        text.push_str(&format!("\n[exit: {code}]"));
+    }
+    text
 }
 
 /// 日志截断：SQL/命令原文可能含敏感数据（INSERT/UPDATE 的明文值），
@@ -2257,29 +2330,18 @@ fn is_root_rm(command: &str) -> bool {
 /// 因行尾注释不匹配而绕过危险确认（2026-11-25 审查 A7）；表名带引号
 /// （``DELETE FROM `users` ``）同样漏判。这里在归一化文本上判断（字面量与
 /// 注释已替换为空格），并允许方言差异：任一解释下"有 DELETE 且全句没有
-/// WHERE token"即视为无 WHERE。
+/// 是否有一条 `DELETE` 语句不带 WHERE（清空整表）。
 ///
-/// 保守方向：`WITH x AS (SELECT … WHERE …) DELETE FROM t` 这类"WHERE 只出现在
-/// CTE 里"的语句会判成"有 WHERE"，但数据修改 CTE 本身已由
-/// [`sql_confirm_reason`] 单独拦下，不漏。
+/// 任一种方言解释下、任一条顶层语句命中即算。保守方向：`WITH x AS (SELECT … WHERE …)
+/// DELETE FROM t` 这类"WHERE 只出现在 CTE 里"的语句会判成"有 WHERE"，但数据修改
+/// CTE 本身已由 [`sql_confirm_reason`] 单独拦下，不漏。
 fn delete_without_where(sql: &str) -> bool {
-    for opts in SQL_SCAN_VARIANTS {
-        let normalized = normalized_structure(sql, opts);
-        let first = normalized.split(';').next().unwrap_or("").trim();
-        let mut has_delete = false;
-        let mut has_where = false;
-        for tok in first.split_whitespace() {
-            match tok.trim_matches(|c: char| !c.is_ascii_alphanumeric()) {
-                "DELETE" => has_delete = true,
-                "WHERE" => has_where = true,
-                _ => {}
-            }
-        }
-        if has_delete && !has_where {
-            return true;
-        }
-    }
-    false
+    any_statement_is(sql, "DELETE", |structure| {
+        let has_where = structure.split_whitespace().any(|tok| {
+            tok.trim_matches(|c: char| !c.is_ascii_alphanumeric()) == "WHERE"
+        });
+        !has_where
+    })
 }
 
 /// 危险 SQL 的二次确认原因（控制台读写模式与 AI 危险标记共用）。
@@ -2292,20 +2354,23 @@ fn delete_without_where(sql: &str) -> bool {
 /// - 查询形态的其它写副作用（`SELECT … INTO OUTFILE/表`、`LOAD_FILE`、
 ///   `pg_terminate_backend` 等，见 [`readonly_side_effect`]）。
 ///
+/// 逐条语句判定：多语句输入里任何一条命中都会提示。
+///
 /// 注意与 [`strict_readonly_side_effect`] 的区别：`nextval()` / advisory 锁
 /// 只影响"是否算只读"，不算危险操作，这里不提示。
 pub fn sql_confirm_reason(sql: &str) -> Option<String> {
     if let Some(kw) = cte_data_modification(sql) {
         return Some(format!("WITH 子句（CTE）体内含 {kw} 语句，会真实修改数据"));
     }
-    let kw = sql_first_keyword(sql);
-    if kw == "DROP" || kw == "TRUNCATE" {
-        return Some(format!("{kw} 不可逆"));
+    for (keyword, reason) in [("DROP", "DROP 不可逆"), ("TRUNCATE", "TRUNCATE 不可逆")] {
+        if any_statement_is(sql, keyword, |_| true) {
+            return Some(reason.to_string());
+        }
     }
-    if kw == "DELETE" && delete_without_where(sql) {
+    if delete_without_where(sql) {
         return Some("DELETE 未带 WHERE 子句，会清空整表".to_string());
     }
-    if kw == "EXPLAIN" && sql_executes_explain_analyze(sql) {
+    if any_statement_is(sql, "EXPLAIN", explain_analyze_in) {
         return Some("EXPLAIN ANALYZE 会真实执行被解释语句".to_string());
     }
     readonly_side_effect(sql)
@@ -2317,8 +2382,8 @@ pub fn sql_confirm_reason(sql: &str) -> Option<String> {
 ///   各种 flag 排列、mkfs、dd 写块设备、shutdown/reboot、fork bomb、
 ///   chmod -R 777 /、`sed -i` 等）。堡垒机在同一台主机上执行 shell 命令，
 ///   必须走同一套判定（MCP 白名单模式据此决定是否免确认）。
-/// - exec_sql：有效关键字为 DROP/TRUNCATE，或 DELETE 无 WHERE 子句
-///   （含 `WITH ... DELETE` 形式，见 [`sql_first_keyword`]）。
+/// - exec_sql：任一条语句是 DROP/TRUNCATE，或 DELETE 无 WHERE 子句
+///   （含 `WITH ... DELETE` 形式，见 [`main_keyword_of`]）。
 /// - write_file：目标文件已存在（覆盖已有数据）→ 危险。
 /// - 其它工具默认安全。
 ///
@@ -2337,10 +2402,9 @@ pub fn is_dangerous(name: &str, arguments: &Value, workspace: Option<&Path>) -> 
             .get("sql")
             .and_then(Value::as_str)
             .map(|sql| {
-                let kw = sql_first_keyword(sql);
-                kw == "DROP"
-                    || kw == "TRUNCATE"
-                    || (kw == "DELETE" && delete_without_where(sql))
+                any_statement_is(sql, "DROP", |_| true)
+                    || any_statement_is(sql, "TRUNCATE", |_| true)
+                    || delete_without_where(sql)
             })
             .unwrap_or(false),
         "write_file" => {
@@ -2357,74 +2421,166 @@ pub fn is_dangerous(name: &str, arguments: &Value, workspace: Option<&Path>) -> 
     }
 }
 
-/// 剥掉 SQL 里的注释（`--` / `#` 行注释、`/* */` 块注释），替换为空格。
+// ===========================================================================
+// 语句结构与主关键字
+// ===========================================================================
+//
+// 全部建立在 `script_split` 的词法器（[`next_span`]）上，不再各写一套。
+// 历史缺陷（11-10 #36）：这里曾有独立的、不认引号的词法器——字面量里的 `--`、
+// `#` 被当成注释起点，`SELECT '--'; DELETE FROM t` 剥完注释只剩一个 SELECT，
+// 首关键字判定被绕过；而且只看第一条语句。
+
+/// 需要尝试的方言解释。
 ///
-/// 防止 `-- 注释\nDELETE FROM t` 这类语句的第一个 token 是注释、绕过关键字判定。
-fn strip_sql_comments(sql: &str) -> String {
+/// 1. MySQL 默认（反斜杠转义 + `#` 注释）；
+/// 2. MySQL `NO_BACKSLASH_ESCAPES`（此时 `'a\'` 是完整字面量，后面的
+///    `INTO OUTFILE` 是真实子句——单按默认解释会把它当字符串吞掉）；
+/// 3. PostgreSQL（`#` 是运算符，`SELECT 1 # 0, pg_read_file(…)` 里的
+///    函数不能被当注释吞掉）。
+///
+/// 侧信道检测无法得知当前方言（控制台/AI/MCP 共用同一入口），因此对同一段
+/// SQL 按多种方言解释各扫一遍。危险判定是「任一种解释命中即算」；放行判定是
+/// 「每种解释下都得成立」——两个方向都只会多拦，不会漏拦。
+///
+/// `--` 一律按「后跟空白才算注释」处理：PG 里 `--x` 是注释，这里当代码继续
+/// 扫描，同样只会误拒不会漏检。
+const SQL_SCAN_VARIANTS: [ScanOpts; 3] = [
+    ScanOpts {
+        backslash_escape: true,
+        hash_comment: true,
+        dash_dash_needs_space: true,
+        dollar_quote: true,
+    },
+    ScanOpts {
+        backslash_escape: false,
+        hash_comment: true,
+        dash_dash_needs_space: true,
+        dollar_quote: true,
+    },
+    ScanOpts {
+        backslash_escape: false,
+        hash_comment: false,
+        dash_dash_needs_space: true,
+        dollar_quote: true,
+    },
+];
+
+/// 把 `sql` 从 `*i` 开始的下一个词法片段并入「结构文本」，并推进 `*i`。
+///
+/// 结构文本只保留语句的语法骨架：
+/// - 字面量（引号串、美元引号串）整体替换成空格——字面量里的 `#`/`--` 不是
+///   注释起点，`"INTO OUTFILE"`/`load_file(` 也不是语法；
+/// - 注释替换成空格，但 MySQL `/*! … */` 与 MariaDB `/*M! … */` 是**可执行
+///   注释**，内容会被服务端真实执行：丢掉标记、保留内容继续扫描；
+/// - 没闭合的 `$tag$` 不是合法美元引号，当普通字符继续扫描——不能因此把后面
+///   的文本吞掉。
+fn push_structure(out: &mut String, sql: &str, i: &mut usize, opts: ScanOpts) {
     let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0;
-    let n = bytes.len();
-    while i < n {
-        if i + 1 < n && bytes[i] == b'-' && bytes[i + 1] == b'-' {
-            // -- 行注释：到行尾。
-            while i < n && bytes[i] != b'\n' {
-                i += 1;
-            }
+    match next_span(bytes, *i, opts) {
+        Span::Quoted(len) => {
+            out.push_str("  ");
+            *i += len;
+        }
+        Span::DollarQuoted { len, closed: true } => {
+            out.push_str("  ");
+            *i += len;
+        }
+        Span::DollarQuoted {
+            closed: false, ..
+        } => {
+            out.push('$');
+            *i += 1;
+        }
+        Span::Comment { len, executable_opener: None } => {
             out.push(' ');
-        } else if bytes[i] == b'#' {
-            // # 行注释：到行尾。
-            while i < n && bytes[i] != b'\n' {
-                i += 1;
-            }
+            *i += len;
+        }
+        // 可执行注释只跳过开头标记（长度就是 `executable_opener`），里面的内容
+        // 在下一轮按代码继续扫描。
+        Span::Comment {
+            executable_opener: Some(opener),
+            ..
+        } => {
             out.push(' ');
-        } else if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            // /* */ 块注释。
-            i += 2;
-            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(n);
-            out.push(' ');
-        } else {
-            let ch = sql[i..].chars().next().unwrap_or_default();
-            out.push(ch);
-            i += ch.len_utf8();
+            *i += opener;
+        }
+        Span::Code(width) => {
+            out.push_str(&sql[*i..*i + width]);
+            *i += width;
         }
     }
-    out
 }
 
-/// 取一条 SQL 语句的"有效"关键字（trim、不区分大小写）。多语句时只看第一条。
+/// 把 SQL 归一成"只保留语句结构"的文本（空白归一、大写）。
+fn normalized_structure(sql: &str, opts: ScanOpts) -> String {
+    let mut raw = String::with_capacity(sql.len());
+    let mut i = 0usize;
+    while i < sql.len() {
+        push_structure(&mut raw, sql, &mut i, opts);
+    }
+    normalize_structure(&raw)
+}
+
+fn normalize_structure(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase()
+}
+
+/// 三种方言解释下，各条顶层语句的归一化结构（空语句已去掉）。
+/// 外层 `Vec` 与 [`SQL_SCAN_VARIANTS`] 一一对应。
+fn sql_statement_structures(sql: &str) -> Vec<Vec<String>> {
+    let bytes = sql.as_bytes();
+    SQL_SCAN_VARIANTS
+        .iter()
+        .map(|opts| {
+            let mut statements = Vec::new();
+            let mut current = String::new();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                // 走到这里的 `;` 一定在引号与注释之外：它们被整段并入结构。
+                if bytes[i] == b';' {
+                    statements.push(std::mem::take(&mut current));
+                    i += 1;
+                } else {
+                    push_structure(&mut current, sql, &mut i, *opts);
+                }
+            }
+            statements.push(current);
+            statements
+                .into_iter()
+                .map(|raw| normalize_structure(&raw))
+                .filter(|structure| !structure.is_empty())
+                .collect()
+        })
+        .collect()
+}
+
+/// 一条语句（归一化结构）的主关键字，不区分大小写。
 ///
-/// - 先剥离前导/行内注释；
-/// - `WITH` 引导的 CTE 语句返回其后的主语句关键字（如
-///   `WITH cte AS (SELECT 1) DELETE FROM t` → `DELETE`），防止 CTE 携带写语句
-///   绕过只读/危险判定（MySQL 8 支持 `WITH ... DELETE/UPDATE/INSERT` 单语句）；
-/// - 其余返回首个关键字；空语句或无法判定返回空串（调用方保守拒绝）。
-fn sql_first_keyword(sql: &str) -> String {
-    let clean = strip_sql_comments(sql);
-    let first_stmt = clean.split(';').next().unwrap_or("").trim();
-    let tokens: Vec<&str> = first_stmt.split_whitespace().collect();
+/// `WITH` 引导的 CTE 语句返回其后的主语句关键字（如
+/// `WITH cte AS (SELECT 1) DELETE FROM t` → `DELETE`），防止 CTE 携带写语句
+/// 绕过只读/危险判定（MySQL 8 支持 `WITH ... DELETE/UPDATE/INSERT` 单语句）；
+/// 找不到主语句关键字时返回 `WITH`（它不在任何放行清单内，属保守拒绝）。
+/// 其余返回首个关键字；空语句返回空串（调用方保守拒绝）。
+fn main_keyword_of(structure: &str) -> String {
+    let tokens: Vec<&str> = structure.split_whitespace().collect();
     let Some(first) = tokens.first() else {
         return String::new();
     };
-    let first_up = first.to_ascii_uppercase();
-    if first_up != "WITH" {
-        return first_up;
+    if *first != "WITH" {
+        return (*first).to_string();
     }
-
     // WITH 引导：跟踪括号深度，取 CTE 定义之后、括号外的第一个语句关键字。
-    // 例：`WITH cte AS (SELECT 1) DELETE FROM t` → 括号外第一个关键字是 DELETE。
     let mut depth: i32 = 0;
     for tok in tokens.iter().skip(1) {
         depth += tok.matches('(').count() as i32 - tok.matches(')').count() as i32;
         if depth != 0 {
             continue;
         }
-        let up = tok.to_ascii_uppercase();
         if matches!(
-            up.as_str(),
+            *tok,
             "SELECT"
                 | "INSERT"
                 | "UPDATE"
@@ -2437,19 +2593,74 @@ fn sql_first_keyword(sql: &str) -> String {
                 | "ALTER"
                 | "CALL"
         ) {
-            return up;
+            return (*tok).to_string();
         }
     }
-    // 未找到主语句关键字（残缺语句）→ 返回 WITH 本身；WITH 不在任何放行集合内，
-    // 调用方会按"不允许"处理，属保守拒绝。
     "WITH".to_string()
 }
+
+/// 放行判定：三种方言解释下，每一条顶层语句的主关键字都在 `allowed` 里。
+/// 空输入（没有任何语句）不放行。
+fn every_statement_is(sql: &str, allowed: &[&str]) -> bool {
+    sql_statement_structures(sql).iter().all(|statements| {
+        !statements.is_empty()
+            && statements
+                .iter()
+                .all(|structure| allowed.contains(&main_keyword_of(structure).as_str()))
+    })
+}
+
+/// 危险判定：任一种方言解释下，有一条顶层语句的主关键字是 `keyword`，且
+/// `rest` 对那条语句的归一化结构成立。
+fn any_statement_is(sql: &str, keyword: &str, rest: impl Fn(&str) -> bool) -> bool {
+    sql_statement_structures(sql).iter().any(|statements| {
+        statements
+            .iter()
+            .any(|structure| main_keyword_of(structure) == keyword && rest(structure))
+    })
+}
+
+/// 一条 `EXPLAIN` 语句是否会**真实执行**被解释的语句。
+///
+/// EXPLAIN 只做计划，ANALYZE 变体会真实执行（MySQL 8.0.18+ / PostgreSQL 均支持）
+/// ——`EXPLAIN ANALYZE DELETE ...` 等价于执行一次 DELETE。只读判定必须把它当
+/// 非只读处理，否则白名单模式下可借道免确认执行写操作。
+fn explain_analyze_in(structure: &str) -> bool {
+    if structure.split_whitespace().next() != Some("EXPLAIN") {
+        return false;
+    }
+    // 只检查 EXPLAIN 之后的**选项位** token，遇到被解释语句的首关键字即
+    // 停止：语句体里的 ANALYZE（名为 analyze 的列）不是选项。
+    const STMT_STARTERS: &[&str] = &[
+        "SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE", "TABLE", "VALUES", "DESCRIBE",
+        "DESC", "SHOW", "DECLARE", "EXECUTE", "CREATE", "DROP", "ALTER",
+    ];
+    for token in structure.split_whitespace().skip(1) {
+        let bare = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        if STMT_STARTERS.contains(&bare) {
+            break;
+        }
+        // PG 的 ANALYSE 与 ANALYZE 等价。
+        if bare == "ANALYZE" || bare == "ANALYSE" {
+            return true;
+        }
+    }
+    false
+}
+
+/// 放行清单：查询形态（与 [`is_readonly_sql`] 一致）。
+const QUERY_KEYWORDS: &[&str] = &["SELECT", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "TABLE", "VALUES"];
+/// 放行清单：查询形态 + DML（`restricted` 模式）。
+const RESTRICTED_KEYWORDS: &[&str] = &[
+    "SELECT", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "TABLE", "VALUES", "INSERT", "UPDATE",
+    "DELETE", "MERGE",
+];
 
 /// 根据 `sql_mode` 判断一条 SQL 是否被允许执行。
 ///
 /// - `readonly`：只允许 `SELECT` / `SHOW` / `EXPLAIN` / `DESCRIBE` / `DESC` /
 ///   `TABLE` / `VALUES`（后两者为 PostgreSQL 的隐式查询形式）。
-///   注意 `WITH` 不在集合内——[`sql_first_keyword`] 会把 CTE 语句解析成其主语句
+///   注意 `WITH` 不在集合内——[`main_keyword_of`] 会把 CTE 语句解析成其主语句
 ///   关键字（`WITH cte AS (...) SELECT ...` → SELECT，仍放行；而
 ///   `WITH cte AS (...) DELETE ...` → DELETE，被拦截）。主语句是 SELECT 但
 ///   **CTE 体内**带 INSERT/UPDATE/DELETE/MERGE 的"数据修改 CTE"由
@@ -2458,12 +2669,10 @@ fn sql_first_keyword(sql: &str) -> String {
 ///   数据修改 CTE 与 `nextval()` 属合法 DML 手法，此模式放行。
 /// - `full`：允许一切（但 `is_dangerous` 仍生效，由上层确认）。
 ///
-/// 未知关键字在非 `full` 模式下一律视为不允许（保守策略）。
+/// **逐条语句**判定：输入里的每一条顶层语句的主关键字都得在清单内，并且三种
+/// 方言解释（见 [`SQL_SCAN_VARIANTS`]）下都得成立——任何一种解释下出现清单外
+/// 的语句就不放行。未知关键字在非 `full` 模式下一律视为不允许（保守策略）。
 pub fn sql_allowed_by_mode(sql: &str, mode: &str) -> bool {
-    let kw = sql_first_keyword(sql);
-    if kw.is_empty() {
-        return false;
-    }
     if mode == "full" {
         return true;
     }
@@ -2476,16 +2685,12 @@ pub fn sql_allowed_by_mode(sql: &str, mode: &str) -> bool {
         return false;
     }
     match mode {
-        "full" => true,
         // restricted 允许 DML（EXPLAIN ANALYZE 执行的是 DML 时可放行；DDL 仍禁止）。
-        "restricted" => matches!(
-            kw.as_str(),
-            "SELECT" | "SHOW" | "EXPLAIN" | "DESCRIBE" | "DESC" | "TABLE" | "VALUES" | "INSERT" | "UPDATE" | "DELETE" | "MERGE"
-        ),
+        "restricted" => every_statement_is(sql, RESTRICTED_KEYWORDS),
         // 默认（含 "readonly" 及任何未知值）按只读处理。
         _ => {
             // EXPLAIN ANALYZE 会真实执行被解释语句，只读模式下拒绝。
-            if kw == "EXPLAIN" && sql_executes_explain_analyze(sql) {
+            if any_statement_is(sql, "EXPLAIN", explain_analyze_in) {
                 return false;
             }
             // 数据修改 CTE / nextval / advisory 锁：主语句关键字是 SELECT，
@@ -2493,48 +2698,37 @@ pub fn sql_allowed_by_mode(sql: &str, mode: &str) -> bool {
             if strict_readonly_side_effect(sql).is_some() {
                 return false;
             }
-            matches!(kw.as_str(), "SELECT" | "SHOW" | "EXPLAIN" | "DESCRIBE" | "DESC" | "TABLE" | "VALUES")
+            every_statement_is(sql, QUERY_KEYWORDS)
         }
     }
 }
 
-/// 判断一条 SQL 是否为只读查询（用于"白名单运行"模式下自动放行判定）。
+/// [`is_readonly_sql`] 的 readonly 集合一致：一条 SQL 是否为只读查询。
 ///
-/// 只读 = SELECT / SHOW / EXPLAIN / DESCRIBE / DESC / TABLE / VALUES（CTE 语句由
-/// [`sql_first_keyword`] 解析成主语句关键字后再判定）。TABLE（`TABLE t` ≡
-/// `SELECT * FROM t`）与 VALUES 是 PostgreSQL 的隐式查询形式。与
-/// 判断是否为 `EXPLAIN ANALYZE`（MySQL 8.0.18+ / PostgreSQL 均支持）。
-///
-/// EXPLAIN 只做计划，ANALYZE 变体会**真实执行**被解释的语句——
-/// `EXPLAIN ANALYZE DELETE ...` 等价于执行一次 DELETE。只读判定必须把它
-/// 当非只读处理，否则白名单模式下可借道免确认执行写操作。
-fn sql_executes_explain_analyze(sql: &str) -> bool {
-    let clean = strip_sql_comments(sql);
-    let first_stmt = clean.split(';').next().unwrap_or("").trim();
-    let mut tokens = first_stmt.split_whitespace();
-    match tokens.next() {
-        Some(t) if t.eq_ignore_ascii_case("EXPLAIN") => {}
-        _ => return false,
+/// 三种方言解释下，**每一条**顶层语句都得是查询形态（或只读 PRAGMA），并且没有
+/// 查询形态的写副作用。
+pub fn is_readonly_sql(sql: &str) -> bool {
+    if any_statement_is(sql, "EXPLAIN", explain_analyze_in) {
+        return false;
     }
-    // 只检查 EXPLAIN 之后的**选项位** token，遇到被解释语句的首关键字即
-    // 停止：语句体里的 ANALYZE（`WHERE msg = 'ANALYZE'` 的字面量、名为
-    // analyze 的列）不是选项，扫描整条语句会把合法只读查询误判为会真实
-    // 执行的 EXPLAIN ANALYZE，导致只读模式拒绝。
-    const STMT_STARTERS: &[&str] = &[
-        "SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE", "TABLE", "VALUES", "DESCRIBE",
-        "DESC", "SHOW", "DECLARE", "EXECUTE", "CREATE", "DROP", "ALTER",
-    ];
-    for t in tokens {
-        let bare = t.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-        if STMT_STARTERS.iter().any(|s| bare.eq_ignore_ascii_case(s)) {
-            break;
-        }
-        // PG 的 ANALYSE 与 ANALYZE 等价。
-        if bare.eq_ignore_ascii_case("ANALYZE") || bare.eq_ignore_ascii_case("ANALYSE") {
-            return true;
-        }
-    }
-    false
+    let all_readonly = sql_statement_structures(sql)
+        .iter()
+        .all(|statements| {
+            !statements.is_empty()
+                && statements.iter().all(|structure| match main_keyword_of(structure).as_str() {
+                    // SQLite 的 PRAGMA 部分有写副作用，只放行显式只读清单
+                    //（table_info / integrity_check 等是高频只读操作）。
+                    "PRAGMA" => is_readonly_pragma(structure),
+                    keyword => QUERY_KEYWORDS.contains(&keyword),
+                })
+        });
+    // 首关键字合法不代表语句无副作用，见 [`readonly_side_effect`]。
+    // 数据修改 CTE / nextval / advisory 锁只在"严格只读"语义下拒绝
+    // （restricted 允许 DML，见 [`strict_readonly_side_effect`]），但它们
+    // 同样不属于只读查询，必须让本函数返回 false。
+    all_readonly
+        && readonly_side_effect(sql).is_none()
+        && strict_readonly_side_effect(sql).is_none()
 }
 
 /// 只读模式下额外拒绝的副作用函数（首关键字是查询也拦）。
@@ -2553,201 +2747,6 @@ static SIDE_EFFECT_FN_RE: Lazy<Regex> = Lazy::new(|| {
     )
     .expect("副作用函数名单正则必须可编译")
 });
-
-/// SQL 结构化的方言开关。
-///
-/// 侧信道检测无法得知当前方言（控制台/AI/MCP 共用同一入口），因此对同一
-/// 条语句按**多种方言解释各扫一遍，任意一种命中即拒绝**（保守取向：只会
-/// 多拦，不会漏拦）。
-#[derive(Clone, Copy)]
-struct SqlScanOpts {
-    /// 字面量内 `\` 是转义（MySQL 默认；`NO_BACKSLASH_ESCAPES` 下不是）。
-    backslash_escape: bool,
-    /// `#` 起行注释（MySQL）；PostgreSQL 里 `#` 是 XOR 运算符。
-    hash_comment: bool,
-}
-
-/// 需要尝试的方言解释。
-///
-/// 1. MySQL 默认（反斜杠转义 + `#` 注释）；
-/// 2. MySQL `NO_BACKSLASH_ESCAPES`（此时 `'a\'` 是完整字面量，后面的
-///    `INTO OUTFILE` 是真实子句——单按默认解释会把它当字符串吞掉）；
-/// 3. PostgreSQL（`#` 是运算符，`SELECT 1 # 0, pg_read_file(…)` 里的
-///    函数不能被当注释吞掉）。
-const SQL_SCAN_VARIANTS: [SqlScanOpts; 3] = [
-    SqlScanOpts {
-        backslash_escape: true,
-        hash_comment: true,
-    },
-    SqlScanOpts {
-        backslash_escape: false,
-        hash_comment: true,
-    },
-    SqlScanOpts {
-        backslash_escape: false,
-        hash_comment: false,
-    },
-];
-
-/// 判断 `$tag$`（PostgreSQL 美元引号）起始位置，返回分隔符长度。
-///
-/// `$$` 与 `$tag$` 都合法，tag 允许字母/数字/下划线且不以数字开头。
-fn dollar_quote_delim_len(b: &[u8], i: usize) -> Option<usize> {
-    if b.get(i) != Some(&b'$') {
-        return None;
-    }
-    let mut j = i + 1;
-    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
-        j += 1;
-    }
-    if b.get(j) == Some(&b'$') {
-        // 纯数字前缀不是合法 tag（`$1$`），交给普通字符处理。
-        let tag = &b[i + 1..j];
-        if !tag.is_empty() && tag[0].is_ascii_digit() {
-            return None;
-        }
-        Some(j - i + 1)
-    } else {
-        None
-    }
-}
-
-/// 把 SQL 归一成"只保留语句结构"的文本，供副作用检测使用。
-///
-/// 与 [`strip_sql_comments`] 的区别是**引号感知**，这是安全前提：
-/// - 字面量里的 `#`/`--` 不是注释起点。若像 strip_sql_comments 那样一律当
-///   注释，`SELECT '#' INTO OUTFILE '/tmp/x'` 会把真正的 OUTFILE 一起吞掉，
-///   只读模式下直接漏检（写入服务器文件）。
-/// - 字面量里的 "INTO OUTFILE"/"load_file(" 不是语法，替换成空格可避免
-///   `WHERE sql LIKE '%INTO OUTFILE%'` 这类审计查询被误拒。
-///
-/// 注释处理规则：
-/// - `--` 仅在其后是空白/行尾时按注释处理（MySQL 要求 `-- `；PG 的 `--x`
-///   会被当代码继续扫描，只会误拒不会漏检）；
-/// - `#` 按 `opts.hash_comment` 处理；
-/// - `/* ... */` 按注释处理，但 MySQL 的 `/*! ... */` 与 MariaDB 的
-///   `/*M! ... */` **保留内容**参与检查——两者内容都会被服务端真实执行；
-/// - `$tag$ ... $tag$`（PostgreSQL 美元引号）跳过内容，避免其中的引号把
-///   后续真实子句吞掉。
-fn sql_structure(sql: &str, opts: SqlScanOpts) -> String {
-    let b = sql.as_bytes();
-    let n = b.len();
-    let mut out = String::with_capacity(n);
-    let mut i = 0usize;
-    while i < n {
-        match b[i] {
-            quote @ (b'\'' | b'"' | b'`') => {
-                // 跳过整个字面量（含 '' 双写转义与反斜杠转义）。
-                out.push(' ');
-                i += 1;
-                while i < n {
-                    if b[i] == b'\\' && opts.backslash_escape && quote != b'`' && i + 1 < n {
-                        i += 2;
-                        continue;
-                    }
-                    if b[i] == quote {
-                        if i + 1 < n && b[i + 1] == quote {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-                out.push(' ');
-            }
-            b'$' => {
-                match dollar_quote_delim_len(b, i) {
-                    Some(len) => {
-                        let delim = &b[i..i + len];
-                        // 找匹配的结束分隔符；找不到按普通字符处理（不是合法
-                        // 美元引号，不能因此吞掉后续文本）。
-                        let mut j = i + len;
-                        let mut end = None;
-                        while j + len <= n {
-                            if &b[j..j + len] == delim {
-                                end = Some(j + len);
-                                break;
-                            }
-                            j += 1;
-                        }
-                        match end {
-                            Some(after) => {
-                                out.push(' ');
-                                i = after;
-                                out.push(' ');
-                            }
-                            None => {
-                                out.push('$');
-                                i += 1;
-                            }
-                        }
-                    }
-                    None => {
-                        out.push('$');
-                        i += 1;
-                    }
-                }
-            }
-            b'-' if i + 1 < n && b[i + 1] == b'-' => {
-                let next = b.get(i + 2).copied();
-                // MySQL：`--` 后必须是空白/控制字符/行尾才是注释。
-                let is_comment =
-                    matches!(next, None | Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n'));
-                if is_comment {
-                    while i < n && b[i] != b'\n' {
-                        i += 1;
-                    }
-                    out.push(' ');
-                } else {
-                    out.push('-');
-                    i += 1;
-                }
-            }
-            b'#' if opts.hash_comment => {
-                while i < n && b[i] != b'\n' {
-                    i += 1;
-                }
-                out.push(' ');
-            }
-            b'/' if i + 1 < n && b[i + 1] == b'*' => {
-                // MySQL `/*!` / MariaDB `/*M!` 是可执行注释：内容会被真实执行，
-                // 保留并继续扫描（丢掉注释标记，避免影响 token 边界判断）。
-                let m_exec = i + 2 < n && b[i + 2] == b'M' && b.get(i + 3) == Some(&b'!');
-                let bang_exec = i + 2 < n && b[i + 2] == b'!';
-                if bang_exec || m_exec {
-                    out.push(' ');
-                    i += if bang_exec { 3 } else { 4 };
-                    continue;
-                }
-                i += 2;
-                while i + 1 < n && !(b[i] == b'*' && b[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(n);
-                out.push(' ');
-            }
-            _ => {
-                let ch = sql[i..].chars().next().unwrap_or_default();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    out
-}
-
-/// 在一种方言解释下把 SQL 归一成"只保留语句结构"的大写文本
-/// （字面量与注释替换为空格、空白归一）。[`side_effect_in_variant`] 与
-/// [`cte_data_modification`] 共用，保证两处看到的是同一份结构。
-fn normalized_structure(sql: &str, opts: SqlScanOpts) -> String {
-    sql_structure(sql, opts)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_uppercase()
-}
 
 /// 在归一化文本里检测 `SELECT ... INTO <表>`（PostgreSQL 建表，属 DDL）。
 ///
@@ -2782,7 +2781,7 @@ fn select_into_table(normalized: &str) -> Option<String> {
 }
 
 /// 在一种方言解释下检查副作用。
-fn side_effect_in_variant(sql: &str, opts: SqlScanOpts) -> Option<String> {
+fn side_effect_in_variant(sql: &str, opts: ScanOpts) -> Option<String> {
     let normalized = normalized_structure(sql, opts);
     if normalized.contains("INTO OUTFILE") || normalized.contains("INTO DUMPFILE") {
         return Some("SELECT ... INTO OUTFILE/DUMPFILE 会写数据库服务器文件".to_string());
@@ -2837,35 +2836,30 @@ static STRICT_READONLY_FN_RE: Lazy<Regex> = Lazy::new(|| {
 /// 检测 PostgreSQL 的"数据修改 CTE"：`WITH` 引导的语句里，**任意括号深度**
 /// 出现 INSERT / UPDATE / DELETE / MERGE。
 ///
-/// 这是只读闸门最实际的绕过形态：`sql_first_keyword` 取主语句关键字时只看
+/// 这是只读闸门最实际的绕过形态：[`main_keyword_of`] 取主语句关键字时只看
 /// 括号外，于是
 /// `WITH d AS (DELETE FROM users RETURNING *) SELECT count(*) FROM d`
 /// 的主语句是 SELECT、被判为只读——而真正的删除在 CTE 体内，PostgreSQL 会
 /// 照常执行。SQL 控制台只读模式、AI 的 sql_mode、MCP 白名单三处共用这一判定。
 ///
-/// 检测在**引号/注释感知**的归一化文本上做（与副作用检测同一套
-/// [`sql_structure`]），避免 `SELECT 'DELETE'` 这类字面量误判，也避免
-/// `SELECT '#' … DELETE` 里的 `#` 被当成注释把 DELETE 吞掉。
+/// 检测在**引号/注释感知**的归一化结构上做（见 [`push_structure`]），避免
+/// `SELECT 'DELETE'` 这类字面量误判，也避免 `SELECT '#' … DELETE` 里的 `#`
+/// 被当成注释把 DELETE 吞掉。逐条语句、逐种方言解释检查。
 /// INSERT/UPDATE/DELETE/MERGE 在 PostgreSQL / MySQL 里都是保留字，未加引号
 /// 时不可能作为普通标识符出现，因此按 token 匹配不会误伤列名。
 fn cte_data_modification(sql: &str) -> Option<&'static str> {
-    for opts in SQL_SCAN_VARIANTS {
-        let normalized = normalized_structure(sql, opts);
-        // 只取第一条语句（多语句由调用方逐条拆分后分别校验）。
-        let first_stmt = normalized.split(';').next().unwrap_or("").trim();
-        let mut tokens = first_stmt.split_whitespace();
+    for statements in sql_statement_structures(sql) {
         // 只有 WITH 引导的语句才可能藏"数据修改 CTE"。
-        if !matches!(tokens.next(), Some("WITH")) {
-            continue;
-        }
-        for tok in tokens {
-            let bare = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-            match bare {
-                "INSERT" => return Some("INSERT"),
-                "UPDATE" => return Some("UPDATE"),
-                "DELETE" => return Some("DELETE"),
-                "MERGE" => return Some("MERGE"),
-                _ => {}
+        for structure in statements.iter().filter(|s| s.starts_with("WITH ")) {
+            for token in structure.split_whitespace().skip(1) {
+                let bare = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+                match bare {
+                    "INSERT" => return Some("INSERT"),
+                    "UPDATE" => return Some("UPDATE"),
+                    "DELETE" => return Some("DELETE"),
+                    "MERGE" => return Some("MERGE"),
+                    _ => {}
+                }
             }
         }
     }
@@ -2898,31 +2892,9 @@ pub fn strict_readonly_side_effect(sql: &str) -> Option<String> {
     None
 }
 
-/// [`sql_allowed_by_mode`] 的 readonly 集合一致。
-pub fn is_readonly_sql(sql: &str) -> bool {
-    let kw = sql_first_keyword(sql);
-    if kw == "EXPLAIN" && sql_executes_explain_analyze(sql) {
-        return false;
-    }
-    if kw == "PRAGMA" {
-        // SQLite 的 PRAGMA 部分有写副作用，只放行显式只读清单
-        //（table_info / integrity_check 等是高频只读操作）。
-        return is_readonly_pragma(sql);
-    }
-    if !matches!(
-        kw.as_str(),
-        "SELECT" | "SHOW" | "EXPLAIN" | "DESCRIBE" | "DESC" | "TABLE" | "VALUES"
-    ) {
-        return false;
-    }
-    // 首关键字合法不代表语句无副作用，见 [`readonly_side_effect`]。
-    // 数据修改 CTE / nextval / advisory 锁只在"严格只读"语义下拒绝
-    // （restricted 允许 DML，见 [`strict_readonly_side_effect`]），但它们
-    // 同样不属于只读查询，必须让本函数返回 false。
-    readonly_side_effect(sql).is_none() && strict_readonly_side_effect(sql).is_none()
-}
-
 /// SQLite 只读 PRAGMA 名单（无写副作用）。
+///
+/// 入参是该语句的归一化结构（见 [`sql_statement_structures`]，已是大写）。
 ///
 /// 注意 `user_version`/`application_id` 等也可写，但 `PRAGMA user_version = N`
 /// 形式才写——只读名单按**名字**放行会漏掉赋值形式。这里对名单内的 PRAGMA
@@ -2930,7 +2902,7 @@ pub fn is_readonly_sql(sql: &str) -> bool {
 /// SQLite 中 `PRAGMA name(v)` 与 `PRAGMA name = v` 语法等价（同为赋值），
 /// 名单内可写的 PRAGMA 其括号形式也必须拦截；table_info(users) 这类
 /// 查询语义的括号参数不受影响。
-fn is_readonly_pragma(sql: &str) -> bool {
+fn is_readonly_pragma(structure: &str) -> bool {
     const READONLY_PRAGMAS: &[&str] = &[
         "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "database_list",
         "foreign_key_list", "collation_list", "function_list", "module_list", "pragma_list",
@@ -2943,8 +2915,8 @@ fn is_readonly_pragma(sql: &str) -> bool {
         "schema_version", "user_version", "application_id", "encoding", "journal_mode",
         "locking_mode", "cache_size", "max_page_count", "auto_vacuum", "page_size",
     ];
-    // 剥 PRAGMA 前缀（大小写不敏感；前缀是 ASCII，字节切片安全）。
-    let head = sql.trim_start();
+    // 剥 PRAGMA 前缀（结构已是大写；前缀是 ASCII，字节切片安全）。
+    let head = structure.trim_start();
     let body = if head.len() >= 6 && head[..6].eq_ignore_ascii_case("PRAGMA") {
         head[6..].trim_start()
     } else {
@@ -3588,6 +3560,99 @@ mod tests {
         }
     }
 
+    /// #36：三套词法器收敛到 `script_split::next_span` 之后，首关键字判定认引号。
+    ///
+    /// 以前字面量里的 `--`、`#` 被当成注释起点，`SELECT '--'; DELETE FROM users`
+    /// 剥完"注释"只剩一个 SELECT，后面的 DELETE 根本没被看到。
+    #[test]
+    fn readonly_gate_is_quote_aware() {
+        for sql in [
+            "SELECT '--'; DELETE FROM users",
+            "SELECT '#'; DROP TABLE users",
+            "SELECT 'a -- b' FROM t; UPDATE t SET a = 1",
+            "SELECT \"#x\", name FROM t; TRUNCATE TABLE t",
+        ] {
+            assert!(!sql_allowed_by_mode(sql, "readonly"), "readonly 放行了: {sql}");
+            assert!(!is_readonly_sql(sql), "判成只读: {sql}");
+        }
+        // 字面量里带注释符的普通查询不受影响。
+        for sql in [
+            "SELECT * FROM t WHERE note = '-- not a comment'",
+            "SELECT * FROM t WHERE tag = '#hash'",
+        ] {
+            assert!(is_readonly_sql(sql), "误拒: {sql}");
+        }
+    }
+
+    /// #36：多语句逐条判定。以前只看第一条，`SELECT 1; DROP TABLE t` 在只读模式下
+    /// 畅通无阻。
+    #[test]
+    fn readonly_gate_checks_every_statement() {
+        for sql in [
+            "SELECT 1; DROP TABLE t",
+            "SELECT 1;\nDELETE FROM t",
+            "SHOW TABLES; UPDATE t SET a = 1; SELECT 2",
+            "SELECT 1 -- note\n; ALTER TABLE t ADD c INT",
+        ] {
+            assert!(!sql_allowed_by_mode(sql, "readonly"), "readonly 放行了: {sql}");
+            assert!(!is_readonly_sql(sql), "判成只读: {sql}");
+        }
+        // restricted 只放开 DML，多语句里的 DDL 照样拦。
+        assert!(!sql_allowed_by_mode("INSERT INTO t VALUES (1); DROP TABLE t", "restricted"));
+        // 全是查询的多语句照常放行。
+        for sql in ["SELECT 1; SELECT 2", "SELECT 1;\nSHOW TABLES"] {
+            assert!(sql_allowed_by_mode(sql, "readonly"), "误拒: {sql}");
+            assert!(is_readonly_sql(sql), "误拒: {sql}");
+        }
+    }
+
+    /// #36：`#` 在 MySQL 里是注释、在 PostgreSQL 里是运算符。被 MySQL 解释藏进注释的
+    /// 语句，在 PG 解释下会显形——任一种解释下有清单外语句就不放行。
+    #[test]
+    fn readonly_gate_sees_statements_hidden_behind_hash_comment() {
+        assert!(!sql_allowed_by_mode(
+            "SELECT 1 # note; DELETE FROM users",
+            "readonly"
+        ));
+        // PG 的按位异或不是注释，普通查询不受影响。
+        assert!(sql_allowed_by_mode("SELECT 1 # 2", "readonly"));
+    }
+
+    /// #36：没闭合的 `$tag$` 不是合法美元引号，不能把它后面的语句藏起来。
+    #[test]
+    fn readonly_gate_is_not_fooled_by_unclosed_dollar_quote() {
+        assert!(!sql_allowed_by_mode("SELECT $$abc; DELETE FROM users", "readonly"));
+        // 闭合的美元引号是字面量，里面的分号不是语句边界。
+        assert!(sql_allowed_by_mode("SELECT $$a;b$$", "readonly"));
+    }
+
+    /// #36：MySQL 可执行注释的内容会被服务端真实执行，必须参与检查。
+    #[test]
+    fn readonly_gate_sees_executable_comments() {
+        assert!(!is_readonly_sql("SELECT /*! LOAD_FILE('/etc/passwd') */"));
+        assert!(!sql_allowed_by_mode("SELECT 1 /*! ; DELETE FROM users */", "readonly"));
+        // 普通块注释里的内容不执行，照旧忽略。
+        assert!(is_readonly_sql("SELECT 1 /* ; DELETE FROM users */"));
+    }
+
+    /// #36：危险判定同样逐条语句。第二条语句是无 WHERE 的 DELETE 也要提示。
+    #[test]
+    fn confirm_reason_checks_every_statement() {
+        assert_eq!(
+            sql_confirm_reason("SELECT 1; DROP TABLE t").as_deref(),
+            Some("DROP 不可逆")
+        );
+        assert_eq!(
+            sql_confirm_reason("DELETE FROM a WHERE id = 1; DELETE FROM b").as_deref(),
+            Some("DELETE 未带 WHERE 子句，会清空整表")
+        );
+        assert_eq!(
+            sql_confirm_reason("SELECT 1; EXPLAIN ANALYZE DELETE FROM t").as_deref(),
+            Some("EXPLAIN ANALYZE 会真实执行被解释语句")
+        );
+        assert!(sql_confirm_reason("SELECT 1; SELECT 2").is_none());
+    }
+
     /// 各类 shell 分隔符/重定向/命令替换必须被判定为"非白名单"（防拼接绕过）。
     #[test]
     fn whitelist_rejects_metachars() {
@@ -3885,6 +3950,102 @@ mod tests {
         assert!(out.contains("terminal_snapshot"));
         // 未超限时原样返回。
         assert_eq!(truncate_output(&long, 200), long);
+    }
+
+    /// 字符边界截断的基础函数：截断点永远不落在一个字符中间。
+    #[test]
+    fn cut_at_char_boundary_never_splits_a_char() {
+        assert_eq!(cut_at_char_boundary("abc", 5), ("abc", false));
+        assert_eq!(cut_at_char_boundary("abcdef", 3), ("abc", true));
+        // 2 落在「你」中间，回退到 1。
+        assert_eq!(cut_at_char_boundary("a你b", 2), ("a", true));
+        assert_eq!(cut_at_char_boundary("a你b", 4), ("a你", true));
+        assert_eq!(cut_at_char_boundary("你", 0), ("", true));
+    }
+
+    /// #32：截断按字节计、落在字符边界上。以前的实现按字节判断却按字符数截断：
+    /// 中文输出能返回到上限 3 倍的字节；字节超限而字符数没超的输出一个字不删，
+    /// 却被贴上「输出已截断」。
+    #[test]
+    fn truncation_is_byte_accurate_on_char_boundary() {
+        fn head_of(out: &str) -> &str {
+            out.split("\n... [输出已截断").next().unwrap()
+        }
+        let cap = EXEC_OUTPUT_CAP;
+
+        // 恰好等于上限：原样返回，不贴截断提示。
+        let exact = "a".repeat(cap);
+        assert_eq!(truncate_output_for_mcp(&exact), exact);
+
+        // 全中文（每字 3 字节）：结果不超过上限，且全是完整的字。
+        let out = truncate_output_for_mcp(&"中".repeat(cap));
+        let head = head_of(&out);
+        assert!(out.contains("输出已截断"));
+        assert!(head.len() <= cap && !head.is_empty());
+        assert!(head.chars().all(|c| c == '中'), "{head:?}");
+        assert_eq!(head.len() % 3, 0, "cut must land on a char boundary");
+
+        // 字节超限但字符数低于上限：必须真的截断（旧实现原样返回）。
+        let mixed = format!("{}{}", "a".repeat(cap - 4), "汉字你");
+        assert!(mixed.chars().count() < cap && mixed.len() > cap);
+        let out = truncate_output_for_mcp(&mixed);
+        assert!(out.contains("输出已截断"));
+        assert!(head_of(&out).len() <= cap);
+    }
+
+    /// 独立连接的输出收集：只有确实有输出被丢弃才算超限；截断点不切开字符。
+    #[test]
+    fn collect_push_marks_overflow_only_when_output_is_dropped() {
+        let cap = EXEC_OUTPUT_CAP;
+
+        // 累计恰好等于上限、之后没有数据：不算超限。
+        let (mut raw, mut overflow) = (Vec::new(), false);
+        push_capped(&mut raw, &vec![b'x'; cap], &mut overflow);
+        assert!(!overflow);
+        assert_eq!(raw.len(), cap);
+
+        // 再来一个字节：超限，超出部分丢弃。
+        push_capped(&mut raw, b"y", &mut overflow);
+        assert!(overflow);
+        assert_eq!(raw.len(), cap);
+
+        // 多字节字符被切在中间：残缺字符整段去掉，结果仍是合法 UTF-8。
+        let (mut raw, mut overflow) = (Vec::new(), false);
+        push_capped(&mut raw, &vec![b'x'; cap - 1], &mut overflow);
+        push_capped(&mut raw, "中文输出".as_bytes(), &mut overflow);
+        assert!(overflow);
+        assert_eq!(raw.len(), cap - 1, "the partial 中 must be dropped");
+        assert!(std::str::from_utf8(&raw).is_ok());
+    }
+
+    /// 「输出已截断」标记必须出现（10-13 遗留）：以前先把输出截到恰好上限字节，
+    /// 再用 `len() > 上限` 判断是否截断，永远不成立。
+    #[test]
+    fn render_exec_output_marks_overflow() {
+        let plain = ExecOutput {
+            raw: b"hello\n".to_vec(),
+            exit_code: Some(0),
+            overflow: false,
+        };
+        assert_eq!(render_exec_output(plain), "hello\n");
+
+        let failed = ExecOutput {
+            raw: b"boom\n".to_vec(),
+            exit_code: Some(3),
+            overflow: false,
+        };
+        assert_eq!(render_exec_output(failed), "boom\n\n[exit: 3]");
+
+        let overflow = ExecOutput {
+            raw: vec![b'x'; EXEC_OUTPUT_CAP],
+            exit_code: None,
+            overflow: true,
+        };
+        let out = render_exec_output(overflow);
+        assert!(out.contains("[输出已截断"), "{out:.60}…");
+        assert!(out.contains("退出码未知"));
+        assert!(!out.contains('\u{FFFD}'));
+        assert!(out.len() <= EXEC_OUTPUT_CAP + 200);
     }
 
     /// todo_write 合法清单：归一化、trim、按序保留。

@@ -1,5 +1,7 @@
 // 与后端 Rust 结构对应的 TypeScript 类型。
 
+import type { SplitNode } from "@/utils/splitLayout";
+
 export enum AuthType {
   Password = "Password",
   PrivateKey = "PrivateKey",
@@ -26,6 +28,46 @@ export interface Session {
   updatedAt: string;
   /** 协议：ssh/telnet/rdp/vnc，默认 ssh。 */
   protocol: Protocol;
+}
+
+/**
+ * 分屏窗格快照（[`TabSnapshot`] 的成员）。只带跨窗口重建窗格需要的状态；
+ * 连接中/重连中的窗格不允许离开窗口，所以这里没有 connecting/reconnecting。
+ */
+export interface PaneSnapshot {
+  /** 稳定窗格 id（保留原值：终端页签的 DOM key 与实例引用表按它索引）。 */
+  id: string;
+  /** 窗格所属的会话配置（合并过其它页签的页签里，各窗格可能属于不同会话）。 */
+  session: Session;
+  /** 后端终端实例 id；空串 = 连接失败未建立。 */
+  instanceId: string;
+  /** 最近一次错误（连接/重连失败原因）。 */
+  error: string | null;
+  disconnected: boolean;
+  /** 用户已手动关闭断开覆盖层。 */
+  overlayDismissed: boolean;
+}
+
+/**
+ * 页签快照：把终端页签拖到另一个窗口时，经后端原样中转（后端不解析其结构）
+ * 交给目标窗口重建。终端连接在后端，不在快照里——目标窗口按 instanceId 重新
+ * attach 即可接上同一条连接。
+ */
+export interface TabSnapshot {
+  id: string;
+  /** 页签类型：终端 / 服务器监控 / 文件树。后两种没有窗格，目标窗口重建后由面板自建连接。 */
+  kind: "terminal" | "monitor" | "files";
+  /** 页签的主会话配置。 */
+  session: Session;
+  /** 右键菜单「重命名」设置的标题；null = 默认标题。 */
+  customTitle: string | null;
+  /** 终端页签的窗格列表（监控页签没有）。 */
+  panes?: PaneSnapshot[];
+  /** 页签内的窗格分屏布局树。 */
+  layout?: SplitNode;
+  activePaneId?: string;
+  /** 最大化（聚焦展示）中的窗格 id。 */
+  zoomedPaneId?: string | null;
 }
 
 export interface Group {
@@ -236,16 +278,26 @@ export interface FileAccessSettings {
   workspaceDirs: Record<string, string>;
 }
 
+/** 技能所属的助手域："ssh"（终端）| "db"（数据库）| "desktop"（桌面）。 */
+export type SkillDomain = "ssh" | "db" | "desktop";
+
 /** 一条可复用 skill（由历史对话总结生成，注入对应 domain 的 system prompt）。 */
 export interface SkillConfig {
   id: string;
   title: string;
   /** skill 内容（直接作为系统提示词片段注入）。 */
   content: string;
-  /** 所属助手域："ssh"（终端）| "db"（数据库）| "desktop"（桌面）。 */
-  domain: "ssh" | "db" | "desktop";
+  /** 所属助手域。 */
+  domain: SkillDomain;
   enabled: boolean;
 }
+
+/** 技能域选项（技能列表 / 编辑弹窗的展示名；顺序即筛选器与下拉的顺序）。 */
+export const SKILL_DOMAINS: { value: SkillDomain; label: string }[] = [
+  { value: "ssh", label: "终端助手" },
+  { value: "db", label: "数据库助手" },
+  { value: "desktop", label: "桌面助手" },
+];
 
 export interface AiSettings {
   providers: ProviderConfig[];
@@ -376,6 +428,39 @@ export interface Settings {
   closeToTray: boolean;
   /** Git 配置同步（仓库地址等非机密项；访问令牌与同步口令由保险库加密另存）。 */
   configSync: ConfigSyncSettings;
+  /** 日志审计（记录哪些类型的操作、保留多久）。 */
+  audit: AuditSettings;
+}
+
+/** 日志审计设置，与后端 config.rs::AuditSettings 对应。 */
+export interface AuditSettings {
+  /** 审计总开关。关闭后所有分类都不再记录（已有记录保留）。 */
+  enabled: boolean;
+  /** 记录 AI 助手的工具调用（exec_ssh / exec_sql / 文件读写 / 桌面操作）。 */
+  aiTool: boolean;
+  /** 记录外部客户端经 MCP 服务端发起的调用。 */
+  mcp: boolean;
+  /** 记录在终端里执行的命令。 */
+  terminal: boolean;
+  /** 记录 SQL 控制台里执行的语句。 */
+  sql: boolean;
+  /** 记录安全相关事件（保险库、凭据、连接、传输、备份、设置变更）。 */
+  security: boolean;
+  /** 记录保留天数，超过的记录在应用启动后首次写审计时清理；0 = 永不清理。 */
+  retentionDays: number;
+}
+
+/** 审计设置的默认值（与后端 AuditSettings::default 一致）。 */
+export function defaultAuditSettings(): AuditSettings {
+  return {
+    enabled: true,
+    aiTool: true,
+    mcp: true,
+    terminal: true,
+    sql: true,
+    security: true,
+    retentionDays: 180,
+  };
 }
 
 /** Git 配置同步设置，与后端 config.rs::ConfigSyncSettings 对应。 */

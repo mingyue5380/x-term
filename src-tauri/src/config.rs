@@ -664,6 +664,9 @@ pub struct Settings {
     /// Git 配置同步（仓库地址等非机密项；令牌与同步口令另存，见 commands::config_sync）。
     #[serde(default)]
     pub config_sync: ConfigSyncSettings,
+    /// 日志审计（记录哪些类型的操作、保留多久；见 [`crate::audit`]）。
+    #[serde(default)]
+    pub audit: AuditSettings,
 }
 
 /// `Default` 与各字段的 serde 默认值保持一致。
@@ -685,8 +688,74 @@ impl Default for Settings {
             vault_lock_enabled: default_vault_lock_enabled(),
             close_to_tray: default_close_to_tray(),
             config_sync: ConfigSyncSettings::default(),
+            audit: AuditSettings::default(),
         }
     }
+}
+
+/// 日志审计设置（随 settings.json 保存）。
+///
+/// 审计记录写入 SQLite 的 `audit_events` 表，只在本机留存：不进加密备份，
+/// 也不随配置同步。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditSettings {
+    /// 审计总开关。关闭后所有分类都不再记录（已有记录保留）。
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 记录 AI 助手的工具调用（exec_ssh / exec_sql / 文件读写 / 桌面操作）。
+    #[serde(default = "default_true")]
+    pub ai_tool: bool,
+    /// 记录外部客户端经 MCP 服务端发起的调用。
+    #[serde(default = "default_true")]
+    pub mcp: bool,
+    /// 记录在终端里执行的命令。
+    #[serde(default = "default_true")]
+    pub terminal: bool,
+    /// 记录 SQL 控制台里执行的语句。
+    #[serde(default = "default_true")]
+    pub sql: bool,
+    /// 记录安全相关事件（保险库、凭据、连接、传输、备份、设置变更）。
+    #[serde(default = "default_true")]
+    pub security: bool,
+    /// 记录保留天数，超过的记录在应用启动后首次写审计时清理；0 = 永不清理。
+    #[serde(default = "default_audit_retention_days")]
+    pub retention_days: u32,
+}
+
+impl AuditSettings {
+    /// 某个分类当前是否记录。分类名即 `audit_events.category` 的取值。
+    pub fn category_enabled(&self, category: &str) -> bool {
+        self.enabled
+            && match category {
+                "ai_tool" => self.ai_tool,
+                "mcp" => self.mcp,
+                "terminal" => self.terminal,
+                "sql" => self.sql,
+                "security" => self.security,
+                // 未知分类一律不记：避免新增调用点时漏加开关就把数据写进去。
+                _ => false,
+            }
+    }
+}
+
+/// `Default` 与各字段的 serde 默认值保持一致（见 [`Settings`] 的同名说明）。
+impl Default for AuditSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ai_tool: true,
+            mcp: true,
+            terminal: true,
+            sql: true,
+            security: true,
+            retention_days: default_audit_retention_days(),
+        }
+    }
+}
+
+fn default_audit_retention_days() -> u32 {
+    180
 }
 
 /// Git 配置同步设置（随 settings.json 保存）。

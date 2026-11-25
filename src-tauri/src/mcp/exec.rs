@@ -40,8 +40,6 @@ use crate::storage::sessions_repo::{get_session, list_sessions, Session};
 pub const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 30;
 /// exec_ssh 单命令执行超时上限（秒，timeoutSeconds 参数的钳制值）。
 pub const MAX_EXEC_TIMEOUT_SECS: u64 = 300;
-/// exec_ssh 输出截断上限（16 KiB）。
-const EXEC_OUTPUT_CAP: usize = 16 * 1024;
 /// SFTP 文件操作超时（5 分钟）。文件传输比单条命令耗时，给较大余量。
 const SFTP_OP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// SQL 执行超时（120 秒）。
@@ -590,7 +588,7 @@ pub async fn exec_ssh_terminal(
                     } else {
                         ""
                     },
-                    truncate_output(&cleaned)
+                    crate::ai::tools::truncate_output_for_mcp(&cleaned)
                 );
                 if overflow {
                     result.push_str(&crate::ai::tools::output_overflow_note());
@@ -613,7 +611,7 @@ pub async fn exec_ssh_terminal(
             }
         };
         let cleaned = crate::ai::tools::clean_window(&strip_ansi(&window), &exec_text, &sentinel);
-        let mut result = truncate_output(&cleaned);
+        let mut result = crate::ai::tools::truncate_output_for_mcp(&cleaned);
         if overflow {
             result.push_str(&crate::ai::tools::output_overflow_note());
         }
@@ -623,16 +621,6 @@ pub async fn exec_ssh_terminal(
 
     // 占用由 _busy_guard 的 Drop 释放（正常返回 / 错误 / 超时 / abort / panic）。
     result
-}
-
-/// 截断输出到 `EXEC_OUTPUT_CAP` 字节，超出则尾部提示。
-fn truncate_output(s: &str) -> String {
-    if s.len() <= EXEC_OUTPUT_CAP {
-        return s.to_string();
-    }
-    let mut truncated: String = s.chars().take(EXEC_OUTPUT_CAP).collect();
-    truncated.push_str("\n... [输出已截断]");
-    truncated
 }
 
 /// 在调用方指定的服务器上执行一条命令（MCP 客户端直连模式）。
@@ -768,53 +756,18 @@ async fn exec_ssh_with_auth(
             .await
             .map_err(|e| AppError::Ssh(format!("exec 失败: {}", e)))?;
 
-        // 收集输出。
-        let mut raw: Vec<u8> = Vec::new();
-        let mut exit_code: Option<u32> = None;
-        use russh::ChannelMsg;
-        loop {
-            match channel.wait().await {
-                Some(ChannelMsg::Data { ref data }) => {
-                    raw.extend_from_slice(data.as_ref());
-                }
-                Some(ChannelMsg::ExtendedData { ref data, .. }) => {
-                    raw.extend_from_slice(data.as_ref());
-                }
-                Some(ChannelMsg::ExitStatus { exit_status }) => {
-                    exit_code = Some(exit_status);
-                }
-                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
-                Some(_) => {}
-            }
-            if raw.len() >= EXEC_OUTPUT_CAP {
-                raw.truncate(EXEC_OUTPUT_CAP);
-                break;
-            }
-        }
+        // 收集输出（与 AI 工具的独立连接 exec_ssh 共用同一套：上限、截断提示、退出码）。
+        let out = crate::ai::tools::collect_exec_output(&mut channel).await;
 
         let _ = handle
             .disconnect(russh::Disconnect::ByApplication, "bye", "en")
             .await;
 
-        Ok::<_, AppError>((raw, exit_code))
+        Ok::<_, AppError>(out)
     };
 
     match tokio::time::timeout(timeout, run).await {
-        Ok(Ok((raw, exit_code))) => {
-            let text = strip_ansi(&String::from_utf8_lossy(&raw));
-            let truncated = if text.len() > EXEC_OUTPUT_CAP {
-                let mut s: String = text.chars().take(EXEC_OUTPUT_CAP).collect();
-                s.push_str("\n... [输出已截断]");
-                s
-            } else {
-                text
-            };
-            let code_suffix = match exit_code {
-                Some(0) | None => String::new(),
-                Some(c) => format!("\n[exit: {}]", c),
-            };
-            Ok(format!("{}{}", truncated, code_suffix))
-        }
+        Ok(Ok(out)) => Ok(crate::ai::tools::render_exec_output(out)),
         Ok(Err(e)) => Err(e),
         Err(_) => Err(AppError::Ssh(format!(
             "exec_ssh 执行超时（{}s）",

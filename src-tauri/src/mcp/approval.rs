@@ -143,8 +143,9 @@ impl ApprovalRegistry {
             map.insert(req.request_id.clone(), tx);
         }
 
-        // emit 给前端；失败时清理 pending 并返回错误。
-        if let Err(e) = app.emit(MCP_APPROVAL_REQUEST, req.clone()) {
+        // emit 给前端（多窗口下只发给用户当前操作的窗口）；失败时清理 pending 并返回错误。
+        if let Err(e) = crate::events::emit_focused_result(app, MCP_APPROVAL_REQUEST, req.clone())
+        {
             self.pending.lock().await.remove(&req.request_id);
             return Err(AppError::Tauri(e));
         }

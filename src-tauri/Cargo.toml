@@ -119,15 +119,29 @@ smb2 = "0.43"
 # nfs-rs：纯 Rust 用户态 NFSv3/4.x 客户端（AUTH_SYS），无需系统挂载。
 nfs-rs = "0.12"
 
+[target.'cfg(windows)'.dependencies]
+# 多窗口标签拖拽：轮询系统鼠标位置/左键状态，以及拖出窗口后的跟随预览（原生拖拽图像）。
+# 0.62 已是 tauri/tao/wry 锁定的依赖（Cargo.lock 0.62.2），这里只开 feature，不引入新 crate。
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_UI_Controls",
+  "Win32_UI_Input_KeyboardAndMouse",
+] }
+
 [dev-dependencies]
 # 桥接回归测试：真实 WebSocket 升级握手（与 axum 0.7 ws 特性同版本）。
 tokio-tungstenite = "0.24"
+# vendor 回移的在场性测试（解压封顶）：与 russh 的传递依赖是同一个实例（1.1.x），
+# 不引入新的 crate。
+flate2 = "1"
 
-# 本地修补 russh-0.45：修复 keepalive/channel 请求的响应编码——russh 原实现
-# 用"客户端视角的 channel id"回 CHANNEL_SUCCESS/FAILURE，而 Go 服务端
-# （x/crypto/ssh，如 JumpServer koko）按"服务端 localId"匹配响应，匹配不到会
-# 判定 "invalid channel" 协议错误并关闭整个连接（挂机 30 秒断线）。修改同步
-# 自 cargo registry 缓存，vendor 目录随仓库走，避免 cargo update 后丢失。
+# 本地修补的 russh 0.45.0（vendored）。相对 upstream 的每一处改动都归档为一个
+# .patch（src-tauri/patches/russh/），缘由、对应的上游提交和验证方法见仓库根
+# PATCHES.md；改 vendor 目录前先读它。目前共 8 个补丁：4 处本地功能修补
+# （keepalive 定时器、CHANNEL_SUCCESS/FAILURE 回包地址、ML-KEM 回移、去掉
+# Unix-only 开发依赖）+ 4 条安全公告的上游修复回移（RUSTSEC-2026-0492/0493/0494、
+# GHSA-h5rc-j5f5-3gcm）。
 [patch.crates-io]
 russh = { path = "vendor/russh" }
 
@@ -136,3 +150,9 @@ panic = "abort"
 codegen-units = 16
 opt-level = 2
 strip = true
+
+# dev 构建只保留 backtrace 行号，不生成完整调试符号（Windows 上每个 crate 的
+# .pdb 数百 MB，长期累积导致 target/debug 达 20G+）。需要完整符号调试时临时
+# 注释掉本行。
+[profile.dev]
+debug = "line-tables-only"

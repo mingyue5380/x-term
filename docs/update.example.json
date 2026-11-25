@@ -1,6 +1,7 @@
 {
   "version": "0.2.0",
   "notes": "• 新增 MCP 服务能力\n• 优化终端滚动与 SQL 执行体验\n• 新增「关于」页与应用自更新",
-  "url": "http://your-server/x-term/X-Term_0.2.0_x64-setup.exe",
-  "sha256": null
+  "url": "https://your-server/x-term/X-Term_0.2.0_x64-setup.exe",
+  "sha256": "<安装包 sha256，64 位十六进制，必填>",
+  "signature": "<清单签名，base64，必填：对 version 与 sha256 的 Ed25519 签名，由 scripts/build-update.py 生成>"
 }

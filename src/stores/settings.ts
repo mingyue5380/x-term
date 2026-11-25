@@ -3,8 +3,10 @@ import { ref } from "vue";
 import * as configApi from "@/api/config";
 import {
   defaultAppShortcuts,
+  defaultAuditSettings,
   PROVIDER_DEFAULTS,
   type AppShortcutAction,
+  type AuditSettings,
   type ConfigSyncSettings,
   type AppShortcuts,
   type FileAccessSettings,
@@ -88,6 +90,8 @@ export const useSettingsStore = defineStore("settings", () => {
   /** 本地文件读写配置（read_file / write_file / list_files）。 */
   const fileAccess = ref<FileAccessSettings>({ ...defaultFileAccess, workspaceDirs: {} });
   const configSync = ref<ConfigSyncSettings>({ ...defaultConfigSync });
+  /** 日志审计设置（记录哪些类型的操作、保留多久）。 */
+  const audit = ref<AuditSettings>(defaultAuditSettings());
   /** 可复用 skill 列表（注入对应 domain 的 system prompt）。 */
   const skills = ref<SkillConfig[]>([]);
   /** 快捷命令列表（终端底部按钮栏 + 快捷键绑定）。 */
@@ -219,6 +223,9 @@ export const useSettingsStore = defineStore("settings", () => {
     // 旧配置文件没有 configSync 段：补默认值。
     const nextConfigSync: ConfigSyncSettings = { ...defaultConfigSync, ...(s.configSync ?? {}) };
     if (!sameJson(nextConfigSync, configSync.value)) configSync.value = nextConfigSync;
+    // 旧配置文件没有 audit 段：补默认值（默认全部记录、保留 180 天）。
+    const nextAudit: AuditSettings = { ...defaultAuditSettings(), ...(s.audit ?? {}) };
+    if (!sameJson(nextAudit, audit.value)) audit.value = nextAudit;
   }
 
   async function load() {
@@ -251,6 +258,7 @@ export const useSettingsStore = defineStore("settings", () => {
       vaultLockEnabled: vaultLockEnabled.value,
       closeToTray: closeToTray.value,
       configSync: configSync.value,
+      audit: audit.value,
     };
     // 后端返回**合并结果**（多开时可能含另一实例的修改）：回灌到 store，
     // 使前端与后端基线一致——否则"改回原值"会被误判成"没改过"而被磁盘上的
@@ -383,6 +391,7 @@ export const useSettingsStore = defineStore("settings", () => {
     vaultLockEnabled,
     closeToTray,
     configSync,
+    audit,
     loaded,
     load,
     save,

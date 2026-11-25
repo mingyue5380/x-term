@@ -49,8 +49,230 @@ impl SqlDialect {
 
 /// 切分一段 SQL 脚本。空语句自动跳过。
 pub fn split_sql_script(script: &str, kind: &str) -> Vec<ScriptStatement> {
-    split_inner(script, SqlDialect::from_kind(kind))
+    let dialect = SqlDialect::from_kind(kind);
+    split_inner(script, dialect)
 }
+
+// ===========================================================================
+// 词法扫描：全项目唯一的 SQL 词法器
+// ===========================================================================
+//
+// 语句切分（本文件）、只读 / 模式闸门的首关键字判定、副作用检测的结构归一
+// （`ai::tools`）都建立在 [`next_span`] 这一个函数上。历史上这三处各写了一套，
+// 规则已经漂移：首关键字判定不认引号（字面量里的 `--`、`#` 被当注释吞掉），
+// 语句切分不认 MySQL 的可执行注释（`/*! … */` 的内容被丢掉）。
+
+/// 词法扫描选项：随方言而异的几条规则。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanOpts {
+    /// `'…'` / `"…"` 里的 `\` 是否是转义（MySQL 默认模式；`NO_BACKSLASH_ESCAPES`
+    /// 下不是）。反引号里任何方言都不转义。
+    pub backslash_escape: bool,
+    /// `#` 是否起行注释（MySQL）。PostgreSQL 里 `#` 是运算符。
+    pub hash_comment: bool,
+    /// `--` 之后必须是空白才算注释（MySQL / SQLite）；否则 `--` 恒为注释。
+    pub dash_dash_needs_space: bool,
+    /// 是否识别 `$tag$ … $tag$`（PostgreSQL 美元引号）。
+    pub dollar_quote: bool,
+}
+
+/// 从 `i` 开始的一个词法片段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Span {
+    /// 普通代码：一个完整的 UTF-8 字符。
+    Code(usize),
+    /// 引号串（`'…'` / `"…"` / `` `…` ``）；未闭合时一直到输入结尾。
+    Quoted(usize),
+    /// 美元引号串（`$tag$ … $tag$`）。`closed = false` 表示没找到结束分隔符，
+    /// 此时 `len` 是到输入结尾的长度——调用方决定是并入字面量还是当普通字符。
+    DollarQuoted { len: usize, closed: bool },
+    /// 注释，`len` 是整个注释的长度。`executable_opener` 为 `Some(开头标记长度)`
+    /// 时是 MySQL / MariaDB 的可执行注释（`/*! … */`、`/*M! … */`）：内容会被
+    /// 服务端真实执行，调用方可以只跳过开头标记、把里面的内容当代码继续扫描。
+    Comment {
+        len: usize,
+        executable_opener: Option<usize>,
+    },
+}
+
+impl SqlDialect {
+    /// 该方言下的词法规则。
+    fn scan_opts(self) -> ScanOpts {
+        let mysql = self == SqlDialect::MySql;
+        ScanOpts {
+            backslash_escape: mysql,
+            hash_comment: mysql,
+            dash_dash_needs_space: mysql,
+            dollar_quote: self == SqlDialect::Postgres,
+        }
+    }
+}
+
+/// 词法器：从 `i` 开始的片段是什么、有多长。
+///
+/// `i` 必须落在字符边界上（ [`Span::Code`] 按 [`char_len`] 推进即可保证）。
+/// 不认任何上下文之外的语义：MySQL 的 `DELIMITER`、SQL Server 的 `GO` 属于
+/// 语句切分的概念，由切分器自己处理。
+pub(crate) fn next_span(bytes: &[u8], i: usize, opts: ScanOpts) -> Span {
+    match bytes[i] {
+        quote @ (b'\'' | b'"' | b'`') => {
+            Span::Quoted(quoted_len(bytes, i, opts.backslash_escape && quote != b'`'))
+        }
+        b'$' if opts.dollar_quote => match dollar_quote_span(bytes, i) {
+            Some((len, closed)) => Span::DollarQuoted { len, closed },
+            None => Span::Code(1),
+        },
+        // `--` 行注释：要求后跟空白时不把 `SELECT 3--1` 里的减法当注释。
+        b'-' if bytes.get(i + 1) == Some(&b'-') && dash_is_comment(bytes, i, opts) => {
+            Span::Comment {
+                len: line_comment_len(bytes, i),
+                executable_opener: None,
+            }
+        }
+        b'#' if opts.hash_comment => Span::Comment {
+            len: line_comment_len(bytes, i),
+            executable_opener: None,
+        },
+        b'/' if bytes.get(i + 1) == Some(&b'*') => {
+            let opener = if bytes.get(i + 2) == Some(&b'!') {
+                Some(3)
+            } else if bytes.get(i + 2) == Some(&b'M') && bytes.get(i + 3) == Some(&b'!') {
+                Some(4)
+            } else {
+                None
+            };
+            Span::Comment {
+                len: block_comment_len(bytes, i),
+                executable_opener: opener,
+            }
+        }
+        _ => Span::Code(char_len(bytes, i)),
+    }
+}
+
+/// `Span` 的字节长度。
+pub(crate) fn span_len(span: Span) -> usize {
+    match span {
+        Span::Code(len) | Span::Quoted(len) => len,
+        Span::DollarQuoted { len, .. } => len,
+        Span::Comment { len, .. } => len,
+    }
+}
+
+fn dash_is_comment(bytes: &[u8], i: usize, opts: ScanOpts) -> bool {
+    !opts.dash_dash_needs_space
+        || match bytes.get(i + 2) {
+            // 行尾 / 输入结束也算注释。
+            None => true,
+            Some(&c) => c.is_ascii_whitespace(),
+        }
+}
+
+/// 引号串的长度（含两端引号；未闭合时到输入结尾）。
+fn quoted_len(bytes: &[u8], start: usize, backslash_escape: bool) -> usize {
+    let quote = bytes[start];
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && backslash_escape && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            // 双写引号 = 转义。
+            if bytes.get(i + 1) == Some(&quote) {
+                i += 2;
+                continue;
+            }
+            return i + 1 - start;
+        }
+        i += char_len(bytes, i);
+    }
+    bytes.len() - start
+}
+
+/// `$tag$ … $tag$`：返回 `(整段长度, 是否找到结束分隔符)`。`$$` 与 `$tag$` 都合法，
+/// tag 允许字母/数字/下划线且不以数字开头（`$1$` 是参数占位，不是美元引号）。
+fn dollar_quote_span(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    let mut j = start + 1;
+    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'$') || (j > start + 1 && bytes[start + 1].is_ascii_digit()) {
+        return None;
+    }
+    let delim_len = j - start + 1;
+    let delim = &bytes[start..start + delim_len];
+    let mut k = start + delim_len;
+    while k + delim_len <= bytes.len() {
+        if &bytes[k..k + delim_len] == delim {
+            return Some((k + delim_len - start, true));
+        }
+        k += 1;
+    }
+    Some((bytes.len() - start, false))
+}
+
+/// 行注释的长度（到行尾，不含换行符）。
+fn line_comment_len(bytes: &[u8], start: usize) -> usize {
+    bytes[start..]
+        .iter()
+        .position(|&c| c == b'\n')
+        .unwrap_or(bytes.len() - start)
+}
+
+/// 块注释的长度（含 `/*` 与 `*/`；未闭合时到输入结尾）。
+fn block_comment_len(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 2;
+    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+        i += 1;
+    }
+    (i + 2).min(bytes.len()) - start
+}
+
+/// 从 `idx` 解码一个完整 UTF-8 字符，返回 `(字符, 字节宽度)`。
+///
+/// 调用方必须按返回的**宽度**推进游标——逐字节推进会把多字节字符（中文）
+/// 的续字节喂给本函数，产生 U+FFFD 乱码。
+/// `idx` 落在字符中间或非法序列时返回 `(U+FFFD, 1)`（与输入损坏程度一致）。
+fn decode_char(bytes: &[u8], idx: usize) -> (char, usize) {
+    let max = (idx + 4).min(bytes.len());
+    for end in (idx + 1)..=max {
+        if let Ok(s) = std::str::from_utf8(&bytes[idx..end]) {
+            if let Some(c) = s.chars().next() {
+                return (c, end - idx);
+            }
+        }
+    }
+    (char::REPLACEMENT_CHARACTER, 1)
+}
+
+fn char_len(bytes: &[u8], idx: usize) -> usize {
+    decode_char(bytes, idx).1
+}
+
+/// `bytes[from..to)` 里的换行符个数。
+fn count_newlines(bytes: &[u8], from: usize, to: usize) -> u32 {
+    bytes[from..to].iter().filter(|&&c| c == b'\n').count() as u32
+}
+
+/// 把 `bytes[from..to)` 原样追加到 `out`（按完整 UTF-8 字符），返回其中的换行符个数。
+fn copy_text(bytes: &[u8], from: usize, to: usize, out: &mut String) -> u32 {
+    let mut newlines = 0;
+    let mut i = from;
+    while i < to {
+        let (ch, w) = decode_char(bytes, i);
+        if ch == '\n' {
+            newlines += 1;
+        }
+        out.push(ch);
+        i += w;
+    }
+    newlines
+}
+
+// ===========================================================================
+// 切分
+// ===========================================================================
 
 /// 剥离 SQL 开头的前导空白与注释（`--` / `#` 行注释、`/* */` 块注释），
 /// 返回剩余部分的切片（零拷贝）。供"首关键字分类"场景使用（如
@@ -58,104 +280,55 @@ pub fn split_sql_script(script: &str, kind: &str) -> Vec<ScriptStatement> {
 /// 首 token 是 `--`，会被当成非查询走 execute 路径、结果集被静默排空。
 /// 无需处理字符串字面量——合法语句不会以引号开头。
 pub fn strip_leading_comments(sql: &str) -> &str {
+    // 注释按最宽松的规则识别（`--`、`#`、`/* */` 都算）：调用方不知道方言，
+    // 而前导注释剥与不剥只影响识别首关键字的起点。
+    let opts = ScanOpts {
+        backslash_escape: true,
+        hash_comment: true,
+        dash_dash_needs_space: false,
+        dollar_quote: false,
+    };
     let bytes = sql.as_bytes();
     let mut i = 0usize;
-    loop {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
+    while i < bytes.len() {
+        match next_span(bytes, i, opts) {
+            Span::Code(_) if bytes[i].is_ascii_whitespace() => i += 1,
+            Span::Comment { len, .. } => i += len,
+            _ => break,
         }
-        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if i < bytes.len() && bytes[i] == b'#' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            let mut j = i + 2;
-            while j + 1 < bytes.len() && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
-                j += 1;
-            }
-            i = (j + 2).min(bytes.len());
-            continue;
-        }
-        return &sql[i..];
     }
+    &sql[i..]
 }
 
 /// 按引号与注释外的顶层 `;` 切分 SQL（方言感知，供只读校验等逐语句复核
 /// 场景复用）：字符串字面量（单/双/反引号，双写转义）与注释内的分号
 /// 不是语句边界——裸 `split(';')` 会把 `WHERE c = 'a;b'` 的残段 `b'` 或
 /// 注释里的分号后文切出来，首关键字判定必失败，导致合法只读查询被误拒。
+///
+/// 注释整段跳过（含 MySQL 可执行注释）：每个片段原样返回，其中的可执行
+/// 内容由 [`crate::ai::tools::is_readonly_sql`] 的结构归一检出。
 pub fn top_level_fragments<'a>(sql: &'a str, kind: &str) -> Vec<&'a str> {
-    let dialect = SqlDialect::from_kind(kind);
+    let opts = SqlDialect::from_kind(kind).scan_opts();
     let bytes = sql.as_bytes();
     let mut out = Vec::new();
     let mut start = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
-        let b = bytes[i];
-        if b == b';' {
-            out.push(&sql[start..i]);
-            start = i + 1;
-            i += 1;
-            continue;
-        }
-        // 行注释 --：MySQL 要求 `--` 后跟空白/控制字符才是注释（`SELECT 3--1`
-        // 是减法），PG/SQLite/SQL Server 的 `--` 恒为注释——与 split_inner 同规则。
-        let dash_comment = b == b'-'
-            && bytes.get(i + 1) == Some(&b'-')
-            && match bytes.get(i + 2) {
-                None => true,
-                Some(&c) => !matches!(dialect, SqlDialect::MySql) || c.is_ascii_whitespace(),
-            };
-        // # 行注释仅 MySQL：PG 的 `#` 是 XOR 运算符，若按注释吞到行尾，
-        // `SELECT a # b; DROP ...` 的 DROP 会被藏进注释——只读校验被绕过。
-        let hash_comment = b == b'#' && matches!(dialect, SqlDialect::MySql);
-        if dash_comment || hash_comment {
-            while i < bytes.len() && bytes[i] != b'\n' {
+        match next_span(bytes, i, opts) {
+            Span::Code(_) if bytes[i] == b';' => {
+                out.push(&sql[start..i]);
+                start = i + 1;
                 i += 1;
             }
-            continue;
+            span => i += span_len(span),
         }
-        // 块注释：跳到闭合 `*/`（未闭合则到串尾）。
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        if b == b'\'' || b == b'"' || b == b'`' {
-            // 跳过整个字面量（双写引号 = 转义）。
-            let quote = b;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == quote {
-                    if bytes.get(i + 1) == Some(&quote) {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        i += 1;
     }
     out.push(&sql[start..]);
     out
 }
 
 fn split_inner(script: &str, dialect: SqlDialect) -> Vec<ScriptStatement> {
+    let opts = dialect.scan_opts();
     let bytes = script.as_bytes();
     let mut out = Vec::new();
     // 当前语句缓冲与起始行。
@@ -182,147 +355,8 @@ fn split_inner(script: &str, dialect: SqlDialect) -> Vec<ScriptStatement> {
 
     let mut i = 0usize;
     while i < bytes.len() {
-        let b = bytes[i];
-
-        // 行注释：-- 或 #（MySQL 风格；PG/SQLite/SQL Server 的 -- 同样支持）。
-        // MySQL（及标准 SQL）要求 `--` 后跟空白/控制字符才是注释：
-        // `SELECT 3--1` 中 `--1` 是减法而非注释；PG/SQLite/SQL Server 的
-        // `--` 恒为注释，无需该条件。
-        let dash_comment = b == b'-'
-            && bytes.get(i + 1) == Some(&b'-')
-            && match bytes.get(i + 2) {
-                None => true, // 行尾（输入结束）
-                Some(&c) => {
-                    !matches!(dialect, SqlDialect::MySql) || c.is_ascii_whitespace()
-                }
-            };
-        // # 行注释仅 MySQL：PG 的 `#` 是 XOR 运算符、SQLite/SQL Server 均无此
-        // 注释——按通用注释处理会把 PG 的 `SET c = a # b WHERE id=1` 连同
-        // WHERE 子句一起吞掉，语句以无 WHERE 形式被切开执行。
-        if dash_comment || (b == b'#' && matches!(dialect, SqlDialect::MySql)) {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue; // 下一轮处理 \n（行号在下方统一推进）
-        }
-
-        // 块注释。
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                if bytes[i] == b'\n' {
-                    line += 1;
-                    at_line_start = true;
-                }
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-
-        // 字符串字面量（单/双/反引号）。
-        if b == b'\'' || b == b'"' || b == b'`' {
-            if !has_content {
-                cur_line = line;
-                has_content = true;
-            }
-            let quote = b;
-            // 反斜杠转义仅 MySQL 方言支持（PG 默认 standard_conforming_strings=
-            // on、SQLite/SQL Server 标准模式下 `\` 无转义语义，`\'` 就是闭引号）；
-            // 反引号内任何方言都不转义（MySQL 语义）。
-            let backslash_escapes = dialect == SqlDialect::MySql && quote != b'`';
-            cur.push(b as char);
-            i += 1;
-            loop {
-                if i >= bytes.len() {
-                    break;
-                }
-                let c = bytes[i];
-                if c == b'\\' && backslash_escapes && i + 1 < bytes.len() {
-                    // 保留转义序列原文（\x 两字符）。
-                    cur.push('\\');
-                    cur.push(bytes[i + 1] as char);
-                    if bytes[i + 1] == b'\n' {
-                        line += 1;
-                        at_line_start = true;
-                    }
-                    i += 2;
-                    continue;
-                }
-                if c == quote {
-                    // 双写引号 = 转义。
-                    if i + 1 < bytes.len() && bytes[i + 1] == quote {
-                        cur.push(quote as char);
-                        cur.push(quote as char);
-                        i += 2;
-                        continue;
-                    }
-                    cur.push(quote as char);
-                    i += 1;
-                    break;
-                }
-                if c == b'\n' {
-                    line += 1;
-                    at_line_start = true;
-                }
-                let (ch, w) = decode_char(bytes, i);
-                cur.push(ch);
-                i += w;
-            }
-            at_line_start = false;
-            continue;
-        }
-
-        // PostgreSQL dollar-quoting：$tag$ ... $tag$（tag 为空或标识符字符）。
-        if dialect == SqlDialect::Postgres && b == b'$' {
-            if let Some((tag, tag_len)) = dollar_quote_tag(bytes, i) {
-                if !has_content {
-                    cur_line = line;
-                    has_content = true;
-                }
-                // 整段（含首尾标记）原样保留：标记本身是 ASCII，按字节复制即可。
-                for k in 0..tag_len {
-                    cur.push(bytes[i + k] as char);
-                }
-                i += tag_len;
-                // 寻找结束标记（内容按完整字符复制，行号照计）。
-                let mut j = i;
-                while j < bytes.len() {
-                    if bytes[j] == b'$' && bytes[j..].starts_with(tag.as_bytes()) {
-                        let end = j + tag.as_bytes().len();
-                        let mut k = i;
-                        while k < end {
-                            if bytes[k] == b'\n' {
-                                line += 1;
-                            }
-                            let (ch, w) = decode_char(bytes, k);
-                            cur.push(ch);
-                            k += w;
-                        }
-                        i = end;
-                        break;
-                    }
-                    j += 1;
-                }
-                if j >= bytes.len() {
-                    // 未闭合：剩余全部并入当前语句。
-                    let mut k = i;
-                    while k < bytes.len() {
-                        if bytes[k] == b'\n' {
-                            line += 1;
-                        }
-                        let (ch, w) = decode_char(bytes, k);
-                        cur.push(ch);
-                        k += w;
-                    }
-                    i = bytes.len();
-                }
-                at_line_start = false;
-                continue;
-            }
-        }
-
-        // MySQL DELIMITER：行首且当前语句无内容时识别。
+        // MySQL DELIMITER：行首且当前语句无内容时识别（引号 / 注释里不会轮到这里
+        // 之外的位置——见下方按片段分派，这两处检查只在代码字符上命中）。
         if dialect == SqlDialect::MySql
             && at_line_start
             && !has_content
@@ -364,33 +398,66 @@ fn split_inner(script: &str, dialect: SqlDialect) -> Vec<ScriptStatement> {
             }
         }
 
-        match b {
-            b'\n' => {
-                line += 1;
-                at_line_start = true;
-                cur.push('\n');
-                i += 1;
-            }
-            b';' => {
-                // 语句边界。
-                flush!();
-                at_line_start = false;
-                i += 1;
-            }
-            b if b.is_ascii_whitespace() => {
-                cur.push(b as char);
-                i += 1;
-            }
-            _ => {
+        match next_span(bytes, i, opts) {
+            // 引号串 / 美元引号串：原样并入当前语句。
+            Span::Quoted(len) | Span::DollarQuoted { len, .. } => {
                 if !has_content {
                     cur_line = line;
                     has_content = true;
                 }
-                let (ch, w) = decode_char(bytes, i);
-                cur.push(ch);
+                line += copy_text(bytes, i, i + len, &mut cur);
+                i += len;
                 at_line_start = false;
-                i += w;
             }
+            Span::Comment {
+                len,
+                executable_opener,
+            } => match executable_opener {
+                // MySQL / MariaDB 可执行注释的内容会被服务端真实执行：保留开头
+                // 标记，里面的内容当代码继续扫描。以前的切分器把它当普通注释丢掉，
+                // `INSERT /*! IGNORE */ INTO …` 执行时就少了 IGNORE。
+                Some(opener_len) => {
+                    if !has_content {
+                        cur_line = line;
+                        has_content = true;
+                    }
+                    copy_text(bytes, i, i + opener_len, &mut cur);
+                    i += opener_len;
+                    at_line_start = false;
+                }
+                // 普通注释不进入语句文本（行号照计）。
+                None => {
+                    line += count_newlines(bytes, i, i + len);
+                    i += len;
+                }
+            },
+            Span::Code(w) => match bytes[i] {
+                b'\n' => {
+                    line += 1;
+                    at_line_start = true;
+                    cur.push('\n');
+                    i += w;
+                }
+                b';' => {
+                    // 语句边界。
+                    flush!();
+                    at_line_start = false;
+                    i += w;
+                }
+                b if b.is_ascii_whitespace() => {
+                    cur.push(b as char);
+                    i += w;
+                }
+                _ => {
+                    if !has_content {
+                        cur_line = line;
+                        has_content = true;
+                    }
+                    copy_text(bytes, i, i + w, &mut cur);
+                    at_line_start = false;
+                    i += w;
+                }
+            },
         }
     }
     flush!();
@@ -399,6 +466,9 @@ fn split_inner(script: &str, dialect: SqlDialect) -> Vec<ScriptStatement> {
 
 /// 自定义分隔符模式（MySQL DELIMITER 之后）：分号不再切分，仅切新分隔符。
 /// `out` 携带 DELIMITER 之前已切出的语句（通常为空）。
+///
+/// 与 [`split_inner`] 不同，这里引号串和注释**原样复制**进语句（存储过程体里的
+/// 注释要保留），只有分隔符不落在它们里面。
 fn split_with_delimiter(
     bytes: &[u8],
     mut line: u32,
@@ -409,12 +479,13 @@ fn split_with_delimiter(
         // 空分隔符（非法输入）：退回分号模式继续。
         return split_inner(&String::from_utf8_lossy(bytes), SqlDialect::MySql);
     }
+    // DELIMITER 模式仅 MySQL。
+    let opts = SqlDialect::MySql.scan_opts();
     let mut cur = String::new();
     let mut cur_line = line;
     let mut has_content = false;
     let mut i = 0usize;
     while i < bytes.len() {
-        let b = bytes[i];
         // 分隔符前缀匹配即切分（语句文本中出现分隔符 = 边界，本就是其语义）。
         if bytes[i..].starts_with(&delimiter) {
             let sql = cur.trim().to_string();
@@ -435,7 +506,7 @@ fn split_with_delimiter(
         }
         // 恢复 `DELIMITER ;`：**仅当当前语句无内容**时识别（防止
         // `SELECT delimiter FROM t` 这类把列名当命令、语句被错误切分）。
-        if (b == b'D' || b == b'd') && !has_content {
+        if (bytes[i] == b'D' || bytes[i] == b'd') && !has_content {
             if starts_with_ignore_case(&bytes[i..], b"delimiter") {
                 let line_rest_end = bytes[i..]
                     .iter()
@@ -456,102 +527,14 @@ fn split_with_delimiter(
                 return split_with_delimiter(&bytes[i..], line, next_delim.into_bytes(), out);
             }
         }
-        // 字符串字面量：整段复制（内部不匹配分隔符）。DELIMITER 模式仅
-        // MySQL，反引号外的反斜杠转义有效。
-        if b == b'\'' || b == b'"' || b == b'`' {
-            if !has_content {
-                cur_line = line;
-                has_content = true;
-            }
-            let quote = b;
-            let backslash_escapes = quote != b'`';
-            cur.push(b as char);
-            i += 1;
-            while i < bytes.len() {
-                let c = bytes[i];
-                if c == b'\\' && backslash_escapes && i + 1 < bytes.len() {
-                    cur.push('\\');
-                    cur.push(bytes[i + 1] as char);
-                    if bytes[i + 1] == b'\n' {
-                        line += 1;
-                    }
-                    i += 2;
-                    continue;
-                }
-                if c == quote {
-                    if bytes.get(i + 1) == Some(&quote) {
-                        cur.push(quote as char);
-                        cur.push(quote as char);
-                        i += 2;
-                        continue;
-                    }
-                    cur.push(quote as char);
-                    i += 1;
-                    break;
-                }
-                if c == b'\n' {
-                    line += 1;
-                }
-                let (ch, w) = decode_char(bytes, i);
-                cur.push(ch);
-                i += w;
-            }
-            continue;
+        // 其余按词法片段整段复制：引号串、注释里的分隔符文本不是边界。
+        let len = span_len(next_span(bytes, i, opts));
+        if !has_content && !bytes[i..i + len].iter().all(|c| c.is_ascii_whitespace()) {
+            cur_line = line;
+            has_content = true;
         }
-        // 行注释：复制到行尾（注释内的分隔符文本不是边界）。`--` 后须跟
-        // 空白（MySQL 语义，与主状态机一致）。
-        let dash_comment = b == b'-'
-            && bytes.get(i + 1) == Some(&b'-')
-            && match bytes.get(i + 2) {
-                None => true,
-                Some(&c) => c.is_ascii_whitespace(),
-            };
-        if dash_comment || b == b'#' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                let (ch, w) = decode_char(bytes, i);
-                cur.push(ch);
-                i += w;
-            }
-            continue; // \n 由下方统一处理
-        }
-        // 块注释：复制到 */（注释内的分隔符文本不是边界）。
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            while i < bytes.len() && !(bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/')) {
-                if bytes[i] == b'\n' {
-                    line += 1;
-                }
-                let (ch, w) = decode_char(bytes, i);
-                cur.push(ch);
-                i += w;
-            }
-            if i + 1 < bytes.len() {
-                cur.push('*');
-                cur.push('/');
-                i += 2;
-            } else if i < bytes.len() {
-                // 未闭合：复制残留的 `*`，外层循环收尾。
-                let (ch, w) = decode_char(bytes, i);
-                cur.push(ch);
-                i += w;
-            }
-            continue;
-        }
-        if b == b'\n' {
-            line += 1;
-            if !has_content {
-                cur_line = line;
-            }
-            cur.push('\n');
-            i += 1;
-        } else {
-            if !has_content && !b.is_ascii_whitespace() {
-                cur_line = line;
-                has_content = true;
-            }
-            let (ch, w) = decode_char(bytes, i);
-            cur.push(ch);
-            i += w;
-        }
+        line += copy_text(bytes, i, i + len, &mut cur);
+        i += len;
     }
     let sql = cur.trim().to_string();
     if !sql.is_empty() {
@@ -560,44 +543,10 @@ fn split_with_delimiter(
     out
 }
 
-/// 从 `pos` 解析 dollar-quote 标记 `$tag$`：返回 (完整标记 "$tag$", 标记字节长)。
-fn dollar_quote_tag(bytes: &[u8], pos: usize) -> Option<(String, usize)> {
-    debug_assert_eq!(bytes[pos], b'$');
-    let mut j = pos + 1;
-    while j < bytes.len()
-        && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
-    {
-        j += 1;
-    }
-    if j < bytes.len() && bytes[j] == b'$' {
-        let tag = std::str::from_utf8(&bytes[pos..=j]).ok()?;
-        Some((tag.to_string(), j - pos + 1))
-    } else {
-        None
-    }
-}
-
 /// 前缀匹配（大小写不敏感）。
 fn starts_with_ignore_case(haystack: &[u8], prefix: &[u8]) -> bool {
     haystack.len() >= prefix.len()
         && haystack[..prefix.len()].eq_ignore_ascii_case(prefix)
-}
-
-/// 从 `idx` 解码一个完整 UTF-8 字符，返回 `(字符, 字节宽度)`。
-///
-/// 调用方必须按返回的**宽度**推进游标——逐字节推进会把多字节字符（中文）
-/// 的续字节喂给本函数，产生 U+FFFD 乱码。
-/// `idx` 落在字符中间或非法序列时返回 `(U+FFFD, 1)`（与输入损坏程度一致）。
-fn decode_char(bytes: &[u8], idx: usize) -> (char, usize) {
-    let max = (idx + 4).min(bytes.len());
-    for end in (idx + 1)..=max {
-        if let Ok(s) = std::str::from_utf8(&bytes[idx..end]) {
-            if let Some(c) = s.chars().next() {
-                return (c, end - idx);
-            }
-        }
-    }
-    (char::REPLACEMENT_CHARACTER, 1)
 }
 
 // ===========================================================================
@@ -823,5 +772,98 @@ mod tests {
         assert_eq!(strip_leading_comments("SELECT 1 -- tail"), "SELECT 1 -- tail");
         // 全注释 → 空串。
         assert_eq!(strip_leading_comments("-- only comment\n"), "");
+    }
+
+    /// #36：MySQL 可执行注释的内容会被服务端真实执行，切分时必须保留——以前的
+    /// 切分器把它当普通注释丢掉，`INSERT /*! IGNORE */ INTO …` 执行时就少了 IGNORE。
+    #[test]
+    fn executable_comments_are_kept() {
+        let stmts = split_sql_script("INSERT /*! IGNORE */ INTO t VALUES (1);", "mysql");
+        assert_eq!(stmts.len(), 1);
+        assert_eq!(stmts[0].sql, "INSERT /*! IGNORE */ INTO t VALUES (1)");
+        // MariaDB 写法 `/*M!` 同样保留。
+        let stmts = split_sql_script("SELECT /*M!100100 1 + 1 */ AS x;", "mysql");
+        assert_eq!(stmts[0].sql, "SELECT /*M!100100 1 + 1 */ AS x");
+    }
+
+    /// 可执行注释里的内容是代码，其中的分号是语句边界；普通注释里的不是。
+    #[test]
+    fn semicolon_inside_executable_comment_splits() {
+        assert_eq!(
+            sqls("SELECT 1 /*! ; */ SELECT 2;", "mysql"),
+            ["SELECT 1 /*!", "*/ SELECT 2"]
+        );
+        // 普通注释不进入语句文本，两侧的空白各留一个。
+        assert_eq!(
+            sqls("SELECT 1 /* ; */ SELECT 2;", "mysql"),
+            ["SELECT 1  SELECT 2"]
+        );
+    }
+
+    /// #36：全项目唯一的 SQL 词法器。各片段的类型与长度。
+    #[test]
+    fn next_span_classifies_fragments() {
+        const MYSQL: ScanOpts = ScanOpts {
+            backslash_escape: true,
+            hash_comment: true,
+            dash_dash_needs_space: true,
+            dollar_quote: false,
+        };
+        const PG: ScanOpts = ScanOpts {
+            backslash_escape: false,
+            hash_comment: false,
+            dash_dash_needs_space: true,
+            dollar_quote: true,
+        };
+
+        // 引号串：反斜杠转义随方言。
+        assert_eq!(next_span(b"'a\\'b' x", 0, MYSQL), Span::Quoted(6));
+        assert_eq!(next_span(b"'a\\'b' x", 0, PG), Span::Quoted(4));
+        // 未闭合的引号一直到结尾；双写引号是转义。
+        assert_eq!(next_span(b"'it''s", 0, PG), Span::Quoted(6));
+        assert_eq!(next_span(b"'abc", 0, PG), Span::Quoted(4));
+
+        // 行注释。
+        assert_eq!(
+            next_span(b"# c\nx", 0, MYSQL),
+            Span::Comment { len: 3, executable_opener: None }
+        );
+        assert_eq!(next_span(b"# c", 0, PG), Span::Code(1));
+        assert_eq!(
+            next_span(b"-- c\nx", 0, PG),
+            Span::Comment { len: 4, executable_opener: None }
+        );
+        // `--` 后不是空白：MySQL / PG 解释下都是减法。
+        assert_eq!(next_span(b"--1", 0, MYSQL), Span::Code(1));
+
+        // 块注释：普通 / MySQL 可执行 / MariaDB 可执行。
+        assert_eq!(
+            next_span(b"/* e */x", 0, PG),
+            Span::Comment { len: 7, executable_opener: None }
+        );
+        assert_eq!(
+            next_span(b"/*! x */", 0, MYSQL),
+            Span::Comment { len: 8, executable_opener: Some(3) }
+        );
+        assert_eq!(
+            next_span(b"/*M! x */", 0, MYSQL),
+            Span::Comment { len: 9, executable_opener: Some(4) }
+        );
+
+        // 美元引号：闭合 / 未闭合 / `$1$` 不是美元引号。
+        assert_eq!(
+            next_span(b"$$a;b$$ x", 0, PG),
+            Span::DollarQuoted { len: 7, closed: true }
+        );
+        assert_eq!(
+            next_span(b"$$abc", 0, PG),
+            Span::DollarQuoted { len: 5, closed: false }
+        );
+        assert_eq!(next_span(b"$1$x", 0, PG), Span::Code(1));
+        assert_eq!(next_span(b"$$a$$", 0, MYSQL), Span::Code(1));
+
+        // 普通代码：按完整 UTF-8 字符推进。
+        assert_eq!(next_span("中".as_bytes(), 0, PG), Span::Code(3));
+        assert_eq!(next_span(b";", 0, PG), Span::Code(1));
     }
 }

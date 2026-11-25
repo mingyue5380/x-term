@@ -142,6 +142,25 @@ pub fn run_migrations(conn: &Connection) -> AppResult<()> {
             created_at  TEXT NOT NULL
         );
 
+        -- 日志审计事件（只追加的操作流水，见 crate::audit）。只在本机留存：
+        -- 不进加密备份，也不随配置同步。ts 为 UTC ISO-8601，可按字符串比较。
+        CREATE TABLE IF NOT EXISTS audit_events (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts          TEXT NOT NULL,
+            category    TEXT NOT NULL,
+            source      TEXT NOT NULL,
+            action      TEXT NOT NULL,
+            target      TEXT NOT NULL,
+            summary     TEXT NOT NULL,
+            detail      TEXT,
+            result      TEXT NOT NULL,
+            approval    TEXT,
+            duration_ms INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_audit_events_ts ON audit_events(ts);
+        CREATE INDEX IF NOT EXISTS idx_audit_events_category_ts
+            ON audit_events(category, ts);
+
         CREATE TABLE IF NOT EXISTS db_profiles (
             id                      TEXT PRIMARY KEY,
             name                    TEXT NOT NULL,
@@ -288,6 +307,25 @@ fn add_column_if_missing(
     Ok(())
 }
 
+/// 从查询结果读取端口列。越界（> 65535 或负数）报错，而不是 `as u16` 静默截断
+/// （截断会把 70000 变成 4464，连到错误的端口）。
+///
+/// 所有存端口的表（SSH 会话、端口转发规则、DB profile、桌面连接）共用这一处；
+/// 端口在写入时已由 serde 的 `u16` 校验过，走到这里越界只可能是库文件被外部改过。
+pub fn port_col(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<u16> {
+    let v: i64 = row.get(idx)?;
+    u16::try_from(v).map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            idx,
+            rusqlite::types::Type::Integer,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("端口号超出 0-65535: {}", v),
+            )),
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,5 +354,24 @@ mod tests {
 
         // 3. 列已存在路径：pragma_table_info 计数 > 0，直接跳过，成功。
         add_column_if_missing(&conn, "t", "b", "TEXT NOT NULL DEFAULT 'x'").unwrap();
+    }
+
+    /// #37：端口列越界必须报错。以前 DB profile 与桌面连接用 `i64 as u16`，
+    /// 70000 会被静默读成 4464。
+    #[test]
+    fn port_col_rejects_out_of_range_instead_of_truncating() {
+        let conn = Connection::open_in_memory().unwrap();
+        let read = |literal: &str| {
+            conn.query_row(&format!("SELECT {literal}"), [], |r| port_col(r, 0))
+                .map_err(|e| e.to_string())
+        };
+
+        assert_eq!(read("3306").unwrap(), 3306);
+        assert_eq!(read("0").unwrap(), 0);
+        assert_eq!(read("65535").unwrap(), 65535);
+        for bad in ["65536", "70000", "-1"] {
+            let err = read(bad).unwrap_err();
+            assert!(err.contains("端口号超出 0-65535"), "{bad}: {err}");
+        }
     }
 }

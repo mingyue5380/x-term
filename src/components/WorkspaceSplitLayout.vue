@@ -13,9 +13,13 @@
  *     指针在标签条上 → 插入线（本条自己发起的拖拽由 TabBar 画，跨条由
  *     这里通过 dropIndex 下发）；指针在终端内容区 → 半透明高亮那一侧，
  *     松手在该侧新建标签组（多个终端页同屏显示）。
+ * - 跨窗口：页签可以拖出窗口成为独立窗口，或拖到另一个窗口上并入它。落点
+ *     判定与松手检测在后端（鼠标离开窗口后网页未必还收得到指针事件）；
+ *     本组件负责把拖走的页签序列化交接、把拖来的页签按落点接管。
  */
 import {
   computed,
+  inject,
   nextTick,
   onActivated,
   onBeforeUnmount,
@@ -24,10 +28,22 @@ import {
   ref,
   watch,
 } from "vue";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { SplitBranchNode, SplitDirection } from "@/utils/splitLayout";
 import SplitLayout from "@/components/SplitLayout.vue";
 import TabBar, { type TabBarItem } from "@/components/TabBar.vue";
-import { useTerminalsStore, type TerminalTab, type WorkspaceGroup } from "@/stores/terminals";
+import * as windowsApi from "@/api/windows";
+import type {
+  TabAdoptPayload,
+  TabDragTargetPayload,
+  TabDropHit,
+} from "@/api/windows";
+import {
+  snapshotTab,
+  useTerminalsStore,
+  type TerminalTab,
+  type WorkspaceGroup,
+} from "@/stores/terminals";
 
 /** 拖拽落点：某个标签条的第 N 个位置，或某个标签组内容区的某一侧。 */
 export type WorkspaceDropTarget =
@@ -36,6 +52,10 @@ export type WorkspaceDropTarget =
 
 const terminals = useTerminalsStore();
 const rootRef = ref<HTMLElement | null>(null);
+/** Workspace 注入：页签是否正忙（ZMODEM 传输中）。忙的页签不允许离开窗口。 */
+const isTabBusy = inject<((tab: TerminalTab) => boolean) | null>("xterm:isTabBusy", null);
+/** 本窗口 label：后端不会把发起拖拽的窗口报成目标，这里再挡一道。 */
+const myLabel = windowsApi.currentWindowLabel();
 
 /** 按布局顺序显示的标签组。 */
 const groups = computed(() => terminals.visibleGroups);
@@ -48,9 +68,10 @@ function toItem(t: TerminalTab): TabBarItem {
     key: t.id,
     // 重命名（右键菜单）只覆盖本页签的显示标题；displayTitle 已处理回退。
     title: t.displayTitle,
-    // 监控页签无连接状态语义：用图标区分、不显示状态圆点。
-    icon: t.kind === "monitor" ? "DataLine" : undefined,
-    hideDot: t.kind === "monitor",
+    // 监控 / 文件树页签无连接状态语义：用图标区分、不显示状态圆点。
+    icon:
+      t.kind === "monitor" ? "DataLine" : t.kind === "files" ? "FolderOpened" : undefined,
+    hideDot: t.kind !== "terminal",
     connecting: t.connecting,
     disconnected: t.disconnected,
     // 「复制」/「复制 SSH 通道」：仅终端页签；按活动窗格的会话判断（页签
@@ -161,6 +182,17 @@ onMounted(() => {
   ro = new ResizeObserver(() => recalc());
   if (rootRef.value) ro.observe(rootRef.value);
   void nextTick(recalc);
+  // 跨窗口拖拽：别的窗口的页签拖经本窗口时的落点高亮，以及松手后的接管。
+  void track(
+    listen<TabDragTargetPayload>(windowsApi.TAB_DRAG_TARGET_EVENT, (e) =>
+      onExternalDragTarget(e.payload),
+    ),
+  );
+  void track(
+    listen<TabAdoptPayload>(windowsApi.TAB_ADOPT_EVENT, (e) => void onTabAdopt(e.payload)),
+  );
+  // 高亮来自外部事件：窗口重新获得焦点说明用户已经开始别的操作，清掉残留。
+  window.addEventListener("focus", clearExternalDrag);
 });
 // 终端页被 KeepAlive 缓存：切回时 DOM 尺寸恢复，重新对齐一次内容层几何
 // （隐藏期间 ResizeObserver 不触发，旧几何可能已失效）。
@@ -168,6 +200,9 @@ onActivated(() => {
   void nextTick(recalc);
 });
 onBeforeUnmount(() => {
+  disposed = true;
+  for (const un of unlistensBackend.splice(0)) un();
+  window.removeEventListener("focus", clearExternalDrag);
   ro?.disconnect();
   ro = null;
   if (noticeTimer) clearTimeout(noticeTimer);
@@ -301,6 +336,144 @@ function onContentDrop(key: string, x: number, y: number) {
   }
 }
 
+// --- 跨窗口拖拽（拖出成新窗口 / 并入本窗口） ----------------------------------
+
+/** 另一个窗口的页签正拖到本窗口上方（落点高亮来自后端的 tab-drag:target）。 */
+const externalDrag = ref(false);
+/** 后端转发的拖拽事件的反订阅函数。 */
+const unlistensBackend: UnlistenFn[] = [];
+let disposed = false;
+const track = (un: Promise<UnlistenFn>) =>
+  un
+    .then((fn) => {
+      if (disposed) fn();
+      else unlistensBackend.push(fn);
+    })
+    .catch((e) => console.error("订阅拖拽事件失败:", e));
+
+/**
+ * 页签能否离开本窗口。监控 / 文件树页签没有窗格，面板到新窗口后自建连接，
+ * 随时可以搬。连接中/重连中/等待手动认证的终端页签不行：它们在等一个
+ * 回调来写入实例 id，换窗口后那个回调找的还是本窗口的旧对象。ZMODEM 传输的
+ * 状态机在终端组件里，同样搬不走。
+ */
+function canLeaveWindow(tab: TerminalTab): boolean {
+  if (tab.kind !== "terminal") return true;
+  if (tab.panes.some((p) => p.connecting || p.reconnecting)) return false;
+  if (terminals.manualAuth?.tab === tab) return false;
+  return !isTabBusy?.(tab);
+}
+
+/**
+ * 标签条起始的横坐标：拖动的页签会成为新窗口的第一个页签，让指针仍落在它
+ * 上面（后端按这个锚点摆放新窗口）。分屏时取最靠左的那条。
+ */
+function tabStripLeft(): number | null {
+  let left: number | null = null;
+  for (const el of rootRef.value?.querySelectorAll<HTMLElement>(".ws-strip .tabs-scroll") ?? []) {
+    const r = el.getBoundingClientRect();
+    if (r.width > 0) left = left === null ? r.left : Math.min(left, r.left);
+  }
+  return left;
+}
+
+/**
+ * 页签在本窗口之外松手：拖到桌面上 = 新建窗口，拖到另一个窗口上 = 并入它。
+ * 连接不变——目标窗口按窗格的实例 id 重新 attach。
+ */
+async function onOutsideDrop(key: string, hit: TabDropHit) {
+  // 实际落回本窗口的非落点区域（工具栏/侧栏）：取消。
+  if (hit.kind === "source") return;
+  const tab = terminals.tabs.find((t) => t.id === key);
+  if (!tab) return;
+  if (!canLeaveWindow(tab)) {
+    showNotice("页签正在连接或传输中，完成后再拖出窗口");
+    return;
+  }
+  const snapshot = snapshotTab(tab);
+  try {
+    if (hit.kind === "window") {
+      // 目标窗口确认接管后才在本地移除；它没接管（页面未就绪等）时页签留在原处。
+      const accepted = await windowsApi.tabTransfer([snapshot], hit.label, hit.x, hit.y);
+      if (!accepted) {
+        showNotice("目标窗口暂时无法接收页签");
+        return;
+      }
+    } else {
+      // 锚点 = 标签条起点 + 页签内一段，纵向取页签中线（标题栏 36px + 页签条
+      // 内边距 6px + 页签高 26px 的一半），与布局里的实际位置一致。
+      await windowsApi.tabDetach(
+        [snapshot],
+        { x: (tabStripLeft() ?? 80) + 40, y: 55 },
+        hit.screenX,
+        hit.screenY,
+      );
+    }
+    terminals.detachTab(tab);
+  } catch (e) {
+    console.error("移动页签到其它窗口失败:", e);
+    showNotice("移动页签失败：" + String(e));
+  }
+}
+
+/** 指针落在窗口里但不在任何落点上（侧栏/工具区）：当作放到焦点组标签条末尾。 */
+function fallbackDropTarget(): WorkspaceDropTarget | null {
+  const groupId = terminals.activeGroupId ?? terminals.visibleGroups[0]?.id;
+  return groupId ? { kind: "strip", groupId, index: Number.MAX_SAFE_INTEGER } : null;
+}
+
+function clearExternalDrag() {
+  if (!externalDrag.value) return;
+  externalDrag.value = false;
+  dropTarget.value = null;
+}
+
+/** 别的窗口的页签拖经本窗口：按窗口内拖拽同样的规则画落点。 */
+function onExternalDragTarget(p: TabDragTargetPayload) {
+  if (!p.active) {
+    clearExternalDrag();
+    return;
+  }
+  if (p.source === myLabel) return;
+  externalDrag.value = true;
+  // 被拖的页签不在本窗口，没有需要排除的键。
+  dropTarget.value = resolveDropTarget(p.x, p.y, "") ?? fallbackDropTarget();
+}
+
+/**
+ * 其它窗口把页签拖到了本窗口（后端转发）。接管成功后回 tabAdopted 确认，
+ * 来源窗口收到确认才移除它那边的页签。
+ */
+async function onTabAdopt(p: TabAdoptPayload) {
+  let adopted: TerminalTab[] = [];
+  try {
+    const target = resolveDropTarget(p.x, p.y, "") ?? fallbackDropTarget();
+    if (target?.kind === "strip") {
+      adopted = terminals.adoptTabs(p.tabs, {
+        kind: "group",
+        groupId: target.groupId,
+        index: target.index,
+      });
+    } else if (target) {
+      adopted = terminals.adoptTabs(p.tabs, {
+        kind: "split",
+        groupId: target.groupId,
+        dir: target.dir,
+        before: target.before,
+      });
+    }
+  } catch (e) {
+    console.error("接收其它窗口的页签失败:", e);
+  }
+  // 一个都没接管就不确认：来源窗口据此保留页签。
+  if (adopted.length === 0) return;
+  // 与窗口内拖拽一致：焦点交给拖来的页签——先把本窗口带到前台（松手不是点击，
+  // 不会自己激活窗口），再由 select 把键盘焦点交给终端。
+  void windowsApi.focusCurrentWindow().catch(() => {});
+  emit("select", adopted[0].id);
+  await windowsApi.tabAdopted(p.transferId).catch(() => {});
+}
+
 /**
  * 非阻塞提示（底部居中，pointer-events:none）。
  *
@@ -335,6 +508,7 @@ function showNotice(text: string) {
               :active-key="groupViews.active[leafId]?.id ?? ''"
               :drop-index="stripDropOf(leafId)"
               :strip-active="stripDropOf(leafId) !== null"
+              cross-window
               empty-hint="从左侧会话树双击连接，或拖入标签"
               @select="(k: string) => emit('select', k)"
               @close="(k: string) => emit('close', k)"
@@ -343,6 +517,7 @@ function showNotice(text: string) {
               @drag-start="onDragStart"
               @drag-move="onDragMove"
               @content-drop="onContentDrop"
+              @outside-drop="onOutsideDrop"
               @drag-end="onDragEnd"
             />
             <div class="ws-tools">
@@ -439,7 +614,7 @@ function showNotice(text: string) {
     <div v-if="dragTabKey || notice" class="ws-hint" aria-live="polite">
       <template v-if="dragTabKey">
         <el-icon><FullScreen /></el-icon>
-        拖到终端区域：分屏显示 · 拖到标签条：移动标签
+        拖到终端区域：分屏显示 · 拖到标签条：移动标签 · 拖出窗口：新建窗口
       </template>
       <template v-else>{{ notice }}</template>
     </div>

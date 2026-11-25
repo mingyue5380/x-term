@@ -16,7 +16,6 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use russh::client::Handle;
 use russh_sftp::client::SftpSession as RawSftpSession;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::error::{AppError, AppResult};
 use crate::file_backend::{FileBackend, ProgressCb};
@@ -28,33 +27,17 @@ use crate::ssh::client::ClientHandler;
 
 pub use crate::file_backend::{FileEntry, FileMeta};
 
+// 取消标志与传输结果定义在 file_backend（五个后端共用），这里 re-export 以保持
+// `crate::ssh::sftp::CancelFlag` 等既有路径可用。
+pub use crate::file_backend::{CancelFlag, TransferOutcome, never_cancel};
+
+use crate::file_backend::{
+    ReadChunker, download_to_local, ensure_local_writable, upload_from_local,
+};
+
 /// SFTP 客户端侧的文件元信息类型别名（russh-sftp 把它定义为
 /// `protocol::FileAttributes` 的别名）。
 type SftpMetadata = russh_sftp::client::fs::Metadata;
-
-/// 默认的读写块大小（64 KiB），兼顾吞吐与进度刷新频率。
-const CHUNK_SIZE: usize = 64 * 1024;
-
-// ===========================================================================
-// 传输取消
-// ===========================================================================
-
-/// 传输取消标志：置位后传输循环在下一个块边界（≤64 KiB）退出。
-pub type CancelFlag = std::sync::Arc<std::sync::atomic::AtomicBool>;
-
-/// 不可取消的传输用的空标志（FileBackend trait 路径 / 内部调用）。
-pub fn never_cancel() -> CancelFlag {
-    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
-}
-
-/// 传输结果：正常完成 / 被用户取消。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransferOutcome {
-    Completed,
-    /// 用户取消：半截文件已清理（下载删本地、上传删远端），非错误——
-    /// 命令层不应 emit transfer:error（前端取消时已本地置 cancelled）。
-    Cancelled,
-}
 
 // ===========================================================================
 // SftpSession 包装
@@ -134,10 +117,54 @@ impl SftpSession {
             .map_err(|e| AppError::Ssh(format!("解析当前目录失败: {}", e)))
     }
 
+    /// 读取远程文件的开头部分（只读预览用，不落盘）。
+    ///
+    /// 最多读 `max_bytes` 字节，返回 `(读到的字节, 文件总大小, 是否未读完)`。
+    /// 文件以只读方式打开，远端不受影响。总大小取自元信息；元信息偏小
+    /// （读到的比它多）时以实际读到的为准，此时不算截断。
+    pub async fn read_prefix(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> AppResult<(Vec<u8>, u64, bool)> {
+        let total = self
+            .channel
+            .metadata(path)
+            .await
+            .map_err(|e| AppError::Ssh(format!("stat `{}` 失败: {}", path, e)))?
+            .len();
+        let mut file = self
+            .channel
+            .open(path)
+            .await
+            .map_err(|e| AppError::Ssh(format!("打开远程文件 `{}` 失败: {}", path, e)))?;
+        let mut out: Vec<u8> = Vec::with_capacity(max_bytes.min(256 * 1024));
+        let mut buf = vec![0u8; 32 * 1024];
+        use tokio::io::AsyncReadExt;
+        while out.len() < max_bytes {
+            let want = (max_bytes - out.len()).min(buf.len());
+            let n = file
+                .read(&mut buf[..want])
+                .await
+                .map_err(|e| AppError::Ssh(format!("读取远程文件 `{}` 失败: {}", path, e)))?;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        let read = out.len() as u64;
+        let size = total.max(read);
+        Ok((out, size, read < size))
+    }
+
     /// 下载远程文件到本地路径，逐块写盘并回调进度。
     ///
     /// `progress(transferred, total)`：`total` 来自远程文件元信息；若获取失败
     /// 则传 0，调用方可据此判断能否显示百分比。
+    ///
+    /// 目标文件在传输期间原封不动，成功后才改名到位；取消或出错时目标保持原样
+    /// （落盘逻辑见 [`download_to_local`]，历史缺陷 11-10 #23：以前一上来就
+    /// `File::create` 截断目标，失败会留下半截文件，覆盖场景下原来那份也已被销毁）。
     pub async fn download(
         &self,
         remote: &str,
@@ -145,8 +172,6 @@ impl SftpSession {
         progress: ProgressCb,
         cancel: CancelFlag,
     ) -> AppResult<TransferOutcome> {
-        use std::sync::atomic::Ordering;
-
         // 取文件大小用于进度百分比（失败则置 0）。
         let total = self
             .channel
@@ -155,61 +180,27 @@ impl SftpSession {
             .map(|m| m.len())
             .unwrap_or(0);
 
-        let mut remote_file = self
+        // 目标已存在时先确认能写：被占用/无权限在下载开始前就报错。
+        ensure_local_writable(local_path).await?;
+
+        let remote_file = self
             .channel
             .open(remote)
             .await
             .map_err(|e| AppError::Ssh(format!("打开远程文件 `{}` 失败: {}", remote, e)))?;
-
-        let mut local_file = tokio::fs::File::create(local_path).await.map_err(|e| {
-            AppError::Io(std::io::Error::new(
-                e.kind(),
-                format!(
-                    "无法创建本地文件 `{}`: {}（请检查目标目录是否有写入权限）",
-                    local_path.display(),
-                    e
-                ),
-            ))
-        })?;
-
-        let mut transferred: u64 = 0;
-        let mut buf = vec![0u8; CHUNK_SIZE];
-        loop {
-            // 取消：删掉半截本地文件（用户主动取消，半截无保留价值）后退出。
-            if cancel.load(Ordering::Relaxed) {
-                drop(local_file);
-                let _ = tokio::fs::remove_file(local_path).await;
-                return Ok(TransferOutcome::Cancelled);
-            }
-            let n = remote_file
-                .read(&mut buf)
-                .await
-                .map_err(|e| AppError::Ssh(format!("读取远程文件失败: {}", e)))?;
-            if n == 0 {
-                break;
-            }
-            local_file
-                .write_all(&buf[..n])
-                .await
-                .map_err(|e| AppError::Ssh(format!("写入本地文件失败: {}", e)))?;
-            transferred += n as u64;
-            progress(transferred, total);
-        }
-        local_file.flush().await.map_err(|e| {
-            AppError::Io(std::io::Error::new(
-                e.kind(),
-                format!("刷新本地文件 `{}` 失败: {}", local_path.display(), e),
-            ))
-        })?;
-        Ok(TransferOutcome::Completed)
+        let mut source = ReadChunker::new(remote_file, |e| {
+            AppError::Ssh(format!("读取远程文件失败: {}", e))
+        });
+        download_to_local(local_path, total, &progress, &cancel, &mut source).await
     }
 
     /// 上传本地文件到远程路径，逐块上传并回调进度。
     ///
     /// `progress(transferred, total)`：`total` 来自本地文件元信息。
     ///
-    /// `cancel` 置位后在下一个块边界退出：**删除远端半截文件**并返回
-    /// [`TransferOutcome::Cancelled`]。
+    /// 远端目标在传输期间原封不动：数据先写到 `<remote>.xterm-part`，全部写完后
+    /// 改名到位；`cancel` 置位或出错时删掉临时文件，返回 [`TransferOutcome::Cancelled`]
+    /// 或错误（历史缺陷 11-10 #23：以前直接截断远端目标再写）。
     pub async fn upload(
         &self,
         local_path: &Path,
@@ -217,7 +208,6 @@ impl SftpSession {
         progress: ProgressCb,
         cancel: CancelFlag,
     ) -> AppResult<TransferOutcome> {
-        use std::sync::atomic::Ordering;
         let local_meta = tokio::fs::metadata(local_path).await.map_err(|e| {
             AppError::Io(std::io::Error::new(
                 e.kind(),
@@ -230,7 +220,7 @@ impl SftpSession {
         })?;
         let total = local_meta.len();
 
-        let mut local_file = tokio::fs::File::open(local_path).await.map_err(|e| {
+        let local_file = tokio::fs::File::open(local_path).await.map_err(|e| {
             AppError::Io(std::io::Error::new(
                 e.kind(),
                 format!(
@@ -240,42 +230,90 @@ impl SftpSession {
                 ),
             ))
         })?;
-        let mut remote_file = self
-            .channel
-            .create(remote)
-            .await
-            .map_err(|e| AppError::Ssh(format!("创建远程文件 `{}` 失败: {}", remote, e)))?;
 
-        let mut transferred: u64 = 0;
-        let mut buf = vec![0u8; CHUNK_SIZE];
-        loop {
-            // 取消：关闭远端句柄并删掉半截远端文件后退出（best-effort）。
-            if cancel.load(Ordering::Relaxed) {
-                drop(remote_file);
-                let _ = self.channel.remove_file(remote).await;
-                return Ok(TransferOutcome::Cancelled);
-            }
-            let n = local_file
-                .read(&mut buf)
-                .await
-                .map_err(|e| AppError::Ssh(format!("读取本地文件失败: {}", e)))?;
-            if n == 0 {
-                break;
-            }
-            remote_file
-                .write_all(&buf[..n])
-                .await
-                .map_err(|e| AppError::Ssh(format!("写入远程文件失败: {}", e)))?;
-            transferred += n as u64;
-            progress(transferred, total);
-        }
-        remote_file
-            .flush()
+        // 目标原本是否存在：决定改名被服务端以「目标已存在」拒绝时，能否删掉旧目标重试。
+        let target_existed = self.channel.metadata(remote).await.is_ok();
+        let part_remote = format!("{remote}{}", crate::file_backend::PART_SUFFIX);
+        let part_remote_to_discard = part_remote.clone();
+        let remote_file = self
+            .channel
+            .create(&part_remote)
             .await
-            .map_err(|e| AppError::Ssh(format!("flush 远程文件失败: {}", e)))?;
-        // 优雅关闭文件句柄，确保服务端落盘。
-        let _ = remote_file.shutdown().await;
-        Ok(TransferOutcome::Completed)
+            .map_err(|e| AppError::Ssh(format!("创建远程临时文件 `{}` 失败: {}", part_remote, e)))?;
+
+        upload_from_local(
+            local_file,
+            remote_file,
+            total,
+            &progress,
+            &cancel,
+            move || async move {
+                self.rename_upload_into_place(&part_remote, remote, target_existed)
+                    .await
+            },
+            move || async move {
+                let _ = self.channel.remove_file(&part_remote_to_discard).await;
+            },
+        )
+        .await
+    }
+
+    /// 把上传完的临时文件改名到目标路径。
+    ///
+    /// 多数 SFTP 服务端（OpenSSH 等）的 rename 与 POSIX 语义一致，直接替换已存在
+    /// 的目标。少数实现按规范在目标已存在时返回 `Failure`；目标原本就存在时走下面的
+    /// **非破坏性**顺序：旧目标先挪到备份名 → 新文件改名到位 → 删备份。任何一步
+    /// 失败都把备份挪回原名，用户原来的文件不会丢。其它错误原样返回，不动旧目标。
+    ///
+    /// `Failure` 是笼统的状态码，第一次改名失败未必真的是「目标已存在」，所以不能
+    /// 先删旧目标再改名。
+    async fn rename_upload_into_place(
+        &self,
+        from: &str,
+        to: &str,
+        target_existed: bool,
+    ) -> AppResult<()> {
+        let err = match self.rename_raw(from, to).await {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        let refused_because_target_exists = matches!(
+            &err,
+            russh_sftp::client::error::Error::Status(status)
+                if status.status_code == russh_sftp::protocol::StatusCode::Failure
+        );
+        if !(target_existed && refused_because_target_exists) {
+            return Err(AppError::Ssh(format!(
+                "rename `{}` -> `{}` 失败: {}",
+                from, to, err
+            )));
+        }
+        let backup = format!("{to}{}.old", crate::file_backend::PART_SUFFIX);
+        self.channel
+            .rename(to, &backup)
+            .await
+            .map_err(|e| AppError::Ssh(format!("rename `{}` -> `{}` 失败: {}", to, backup, e)))?;
+        if let Err(e) = self.rename_raw(from, to).await {
+            // 新文件没能就位：把旧目标挪回原名，不让用户原来的文件丢掉。
+            if let Err(restore_err) = self.rename_raw(&backup, to).await {
+                return Err(AppError::Ssh(format!(
+                    "上传 `{}` 失败: {}；且原文件未能恢复（旧内容仍在 `{}`）: {}",
+                    to, e, backup, restore_err
+                )));
+            }
+            return Err(AppError::Ssh(format!(
+                "rename `{}` -> `{}` 失败: {}",
+                from, to, e
+            )));
+        }
+        // 备份删不掉只留一个残件，不影响结果。
+        let _ = self.channel.remove_file(&backup).await;
+        Ok(())
+    }
+
+    /// 一次远端改名，保留协议层的原始错误（调用方据此区分状态码）。
+    async fn rename_raw(&self, old: &str, new: &str) -> Result<(), russh_sftp::client::error::Error> {
+        self.channel.rename(old, new).await
     }
 
     /// 重命名远程文件或目录。

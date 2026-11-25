@@ -3,7 +3,8 @@ import { computed, reactive, ref, watch } from "vue";
 import * as localApi from "@/api/local";
 import * as sessionApi from "@/api/session";
 import * as terminalApi from "@/api/terminal";
-import { AuthType, type Session } from "@/api/types";
+import * as windowsApi from "@/api/windows";
+import { AuthType, type Session, type TabSnapshot } from "@/api/types";
 import { useSettingsStore } from "@/stores/settings";
 import { isAuthCancelled, isAuthError } from "@/utils/error";
 import { bytesToBase64 } from "@/utils/binary";
@@ -51,8 +52,9 @@ export interface TerminalPaneState {
  * 后端实例。桌面会话（VNC/RDP）在桌面页由 desktopTabs store 管理，
  * 不经过本 store。
  *
- * 同一列表也承载**服务器监控页签**（`kind = "monitor"`，见 [`openMonitor`]）：
- * 监控不依赖终端实例，`panes` 恒为空数组。
+ * 同一列表也承载**服务器监控页签**（`kind = "monitor"`，见 [`openMonitor`]）与
+ * **文件树页签**（`kind = "files"`，见 [`openFiles`]）：两者都不依赖终端实例，
+ * `panes` 恒为空数组。
  *
  * `instanceId / connecting / error / disconnected / reconnecting` 为**活动
  * 窗格的派生值**（getter）：供 TabBar / 工具栏 / AI / MCP 等历史调用方
@@ -64,8 +66,9 @@ export class TerminalTab {
    * Workspace 的 pane 以它为 key：重连/手动认证成功换新 instanceId 时
    * pane 复用同一个 xterm 实例（scrollback 保留），只重绑数据流。 */
   id: string;
-  /** 页签类型："terminal"（终端）| "monitor"（服务器监控，无后端终端实例）。 */
-  kind: "terminal" | "monitor";
+  /** 页签类型："terminal"（终端）| "monitor"（服务器监控）| "files"（文件树）。
+   *  后两种没有后端终端实例，`panes` 恒为空。 */
+  kind: "terminal" | "monitor" | "files";
   /** 对应的会话配置。 */
   session: Session;
   /** 分屏窗格状态列表（监控页签为空数组）。 */
@@ -91,19 +94,20 @@ export class TerminalTab {
    *  TabBar / AI 绑定下拉 / 窗格头等所有展示页签名的地方统一用它，
    *  避免各自读 `session.name` 导致重命名不生效。 */
   get displayTitle(): string {
-    return (
-      this.customTitle ??
-      (this.kind === "monitor" ? `监控 · ${this.session.name}` : this.session.name)
-    );
+    const prefix = this.kind === "monitor" ? "监控" : this.kind === "files" ? "文件" : "";
+    return this.customTitle ?? (prefix ? `${prefix} · ${this.session.name}` : this.session.name);
   }
 
   constructor(init: {
     id: string;
-    kind: "terminal" | "monitor";
+    kind: "terminal" | "monitor" | "files";
     session: Session;
     panes?: TerminalPaneState[];
     layout?: SplitNode;
     activePaneId?: string;
+    /** 按快照重建页签时带上（跨窗口移动后保留重命名与窗格最大化状态）。 */
+    customTitle?: string | null;
+    zoomedPaneId?: string | null;
   }) {
     this.id = init.id;
     this.kind = init.kind;
@@ -111,6 +115,8 @@ export class TerminalTab {
     if (init.panes) this.panes = init.panes;
     if (init.layout) this.layout = init.layout;
     if (init.activePaneId) this.activePaneId = init.activePaneId;
+    if (init.customTitle) this.customTitle = init.customTitle;
+    if (init.zoomedPaneId) this.zoomedPaneId = init.zoomedPaneId;
   }
 
   /** 活动窗格（activePaneId 失效时回退第一个）。 */
@@ -157,6 +163,15 @@ export interface WorkspaceGroup {
   /** 组内当前显示的页签 id；空串 = 空组（只可能是唯一的那一个组）。 */
   activeTabId: string;
 }
+
+/**
+ * 接管页签快照时放到哪里（见 [`snapshotTab`] / store 的 `adoptTabs`）：
+ * - `group`：并入某个标签组（不指定则为当前焦点组）的第 index 个位置；
+ * - `split`：在某个标签组的一侧新建标签组（分屏同屏显示）。
+ */
+export type TabAdoptPlacement =
+  | { kind: "group"; groupId?: string; index?: number }
+  | { kind: "split"; groupId: string; dir: SplitDirection; before: boolean };
 
 /**
  * 认证失败后的手动认证状态（SshManualAuthDialog 弹窗驱动）。
@@ -390,6 +405,11 @@ export const useTerminalsStore = defineStore("terminals", () => {
   /** 新建监控页签（无窗格）。 */
   function newMonitorTab(session: Session): TerminalTab {
     return reactive(new TerminalTab({ id: genTabId(), kind: "monitor", session }));
+  }
+
+  /** 新建文件树页签（无窗格；FileTreePanel 自建 SFTP 连接）。 */
+  function newFilesTab(session: Session): TerminalTab {
+    return reactive(new TerminalTab({ id: genTabId(), kind: "files", session }));
   }
 
   /** 按后端实例 id 查找窗格（跨页签；terminal:closed / 重连等入口）。 */
@@ -993,6 +1013,131 @@ export const useTerminalsStore = defineStore("terminals", () => {
     if (group.activeTabId) activeTabId.value = group.activeTabId;
   }
 
+  // --- 跨窗口移动（拖出成新窗口 / 并入另一个窗口） ---------------------------
+
+  /**
+   * 把页签移出本窗口但**不断开连接**：目标窗口接管了同一批后端实例。与 close
+   * 的差别只在最后一步——这里不 stopBackend。
+   */
+  function detachTab(tab: TerminalTab) {
+    // 须在移除前挑选接替的活动页签（同组相邻优先，见 pickNextActive）。
+    fallbackActiveAfterRemoval(tab);
+    const idx = tabs.value.indexOf(tab);
+    if (idx >= 0) tabs.value.splice(idx, 1);
+    if (manualAuth.value?.tab === tab) manualAuth.value = null;
+  }
+
+  /** 按快照重建页签（窗格保留原 id 与后端实例 id；这里不建立任何连接）。 */
+  function reviveTab(snap: TabSnapshot): TerminalTab {
+    const panes = (snap.panes ?? []).map<TerminalPaneState>((p) => ({
+      id: p.id,
+      session: p.session,
+      instanceId: p.instanceId ?? "",
+      // 连接中/重连中的页签不允许离开窗口：到这里的窗格都处于稳定状态。
+      connecting: false,
+      error: p.error ?? null,
+      disconnected: !!p.disconnected,
+      overlayDismissed: !!p.overlayDismissed,
+      reconnecting: false,
+    }));
+    const tab = reactive(
+      new TerminalTab({
+        id: snap.id,
+        kind: snap.kind,
+        session: snap.session,
+        customTitle: snap.customTitle ?? null,
+        ...(snap.kind !== "terminal"
+          ? {}
+          : {
+              panes,
+              layout: snap.layout ?? { type: "leaf" as const, id: panes[0]?.id ?? "" },
+              activePaneId: snap.activePaneId,
+              zoomedPaneId: snap.zoomedPaneId ?? null,
+            }),
+      }),
+    );
+    // 快照损坏/字段缺失时的兜底：活动窗格必须指向存在的窗格。
+    if (tab.kind === "terminal" && !tab.panes.some((p) => p.id === tab.activePaneId)) {
+      tab.activePaneId = tab.panes[0]?.id ?? "";
+    }
+    return tab;
+  }
+
+  /** 把页签插到某个标签组的第 index 个位置（超出则放到组末尾）。 */
+  function insertTabIntoGroup(tab: TerminalTab, group: WorkspaceGroup, index: number) {
+    const targetTabs = groupTabs(group.id);
+    let pos = tabs.value.length;
+    if (targetTabs.length > 0) {
+      const i = Math.max(0, Math.min(index, targetTabs.length));
+      if (i < targetTabs.length) pos = tabs.value.indexOf(targetTabs[i]);
+      else pos = tabs.value.indexOf(targetTabs[targetTabs.length - 1]) + 1;
+    }
+    tabs.value.splice(Math.max(0, pos), 0, tab);
+    moveTabIntoGroup(tab, group);
+  }
+
+  /**
+   * 接管来自其它窗口的页签快照（拖拽并入 / 拖出后新窗口启动时接管）。
+   *
+   * 终端窗格挂载后按实例 id 重新 attach（回放输出缓冲，见 TerminalPane），所以
+   * 这里只是重建页签状态。id 已存在于本窗口的快照会被跳过（重复投递保护）。
+   *
+   * @returns 实际接管的页签；为空表示一个都没接管，调用方不应确认成功。
+   */
+  function adoptTabs(
+    snapshots: TabSnapshot[],
+    placement: TabAdoptPlacement = { kind: "group" },
+  ): TerminalTab[] {
+    const adopted: TerminalTab[] = [];
+    for (const snap of snapshots) {
+      if (!snap || typeof snap.id !== "string" || !snap.session) continue;
+      if (tabs.value.some((t) => t.id === snap.id)) continue;
+      adopted.push(reviveTab(snap));
+    }
+    if (adopted.length === 0) return [];
+
+    let group: WorkspaceGroup | undefined;
+    if (placement.kind === "split") {
+      const target = groupById(placement.groupId);
+      if (target && visibleGroups.value.includes(target)) {
+        group = makeGroup();
+        workspaceLayout.value = insertSubtree(
+          workspaceLayout.value,
+          target.id,
+          placement.dir,
+          { type: "leaf", id: group.id },
+          placement.before,
+        );
+      }
+    } else {
+      group = (placement.groupId && groupById(placement.groupId)) || undefined;
+    }
+    // 没指定落点（或落点已失效）：并入当前焦点组。
+    group ??= groupById(activeGroupId.value) ?? visibleGroups.value[0] ?? groups.value[0];
+    if (!group) return [];
+
+    for (const tab of adopted) {
+      if (placement.kind === "group") {
+        insertTabIntoGroup(tab, group, placement.index ?? Number.MAX_SAFE_INTEGER);
+      } else {
+        // 分屏落点：先放进全局页签列表，再归入刚建的标签组。
+        tabs.value.push(tab);
+        moveTabIntoGroup(tab, group);
+      }
+    }
+    // 焦点交给接管来的页签（同 moveTabToGroup：它所在的标签组成为焦点组）。
+    group.activeTabId = adopted[0].id;
+    activeGroupId.value = group.id;
+    activeTabId.value = adopted[0].id;
+    return adopted;
+  }
+
+  /** 新窗口启动时接管后端暂存的页签（由别的窗口拖出）。主窗口/没有交接时为空操作。 */
+  async function takeHandoff() {
+    const snapshots = await windowsApi.windowTakeHandoff();
+    if (snapshots.length > 0) adoptTabs(snapshots, { kind: "group" });
+  }
+
   /** 从窗格列表与布局树中移除窗格（不断开后端实例，供内部复用）。 */
   function removePaneLocal(tab: TerminalTab, paneId: string) {
     const idx = tab.panes.findIndex((p) => p.id === paneId);
@@ -1206,7 +1351,7 @@ export const useTerminalsStore = defineStore("terminals", () => {
    *  连接——否则删一个会话会连带断开无关的主机。 */
   async function closeBySessionId(sessionId: string) {
     for (const t of [...tabs.value]) {
-      if (t.kind === "monitor") {
+      if (t.kind !== "terminal") {
         if (t.session.id === sessionId) await close(t.id);
         continue;
       }
@@ -1282,6 +1427,28 @@ export const useTerminalsStore = defineStore("terminals", () => {
   }
 
   /**
+   * 打开文件树页签（仅 SSH 会话；FileTreePanel 自建 SFTP 连接，与终端实例
+   * 无关）。同一会话配置已开则直接激活，不重复开——每个文件树页签各占一条
+   * SFTP 连接。
+   *
+   * 页签切到后台时保持挂载（Workspace 用 v-show 常驻），连接不断；关闭页签时
+   * FileTreePanel 卸载即断开。把页签拖到别的窗口时按快照重建，面板重新连接
+   * （展开状态不保留）。
+   */
+  function openFiles(session: Session) {
+    const exist = tabs.value.find(
+      (t) => t.kind === "files" && t.session.id === session.id
+    );
+    if (exist) {
+      activeTabId.value = exist.id;
+      return;
+    }
+    const tab = newFilesTab(session);
+    tabs.value.push(tab);
+    activeTabId.value = tab.id;
+  }
+
+  /**
    * 移动 tab（标签条内拖拽排序）：把 fromKey 移到 toKey 之前/之后。
    * 同一标签组内只调整顺序（活动页签不变）；跨标签组则并入目标所在组并
    * 显示它（见 [`moveTabToGroup`]）。
@@ -1330,6 +1497,7 @@ export const useTerminalsStore = defineStore("terminals", () => {
     cloneChannel,
     openLocal,
     openMonitor,
+    openFiles,
     close,
     closeBySessionId,
     setActive,
@@ -1340,6 +1508,9 @@ export const useTerminalsStore = defineStore("terminals", () => {
     reconnect,
     moveTab,
     moveTabToGroup,
+    detachTab,
+    adoptTabs,
+    takeHandoff,
     focusGroup,
     openManualAuth,
     cancelManualAuth,
@@ -1359,4 +1530,35 @@ export const useTerminalsStore = defineStore("terminals", () => {
 // 的同时替换为新定义的 action。
 if (import.meta.hot) {
   import.meta.hot.accept(acceptHMRUpdate(useTerminalsStore, import.meta.hot));
+}
+
+/**
+ * 把页签状态序列化成可跨窗口传递的快照（结构见 `TabSnapshot`）。
+ *
+ * 终端连接在后端，不在快照里：目标窗口按窗格的 instanceId 重新 attach 即可
+ * 接上同一条连接。session 可能是别的 store 里的响应式代理，先转成普通对象。
+ */
+export function snapshotTab(tab: TerminalTab): TabSnapshot {
+  const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+  const base: TabSnapshot = {
+    id: tab.id,
+    kind: tab.kind,
+    session: clone(tab.session),
+    customTitle: tab.customTitle,
+  };
+  if (tab.kind !== "terminal") return base;
+  return {
+    ...base,
+    panes: tab.panes.map((p) => ({
+      id: p.id,
+      session: clone(p.session),
+      instanceId: p.instanceId,
+      error: p.error,
+      disconnected: p.disconnected,
+      overlayDismissed: p.overlayDismissed,
+    })),
+    layout: clone(tab.layout),
+    activePaneId: tab.activePaneId,
+    zoomedPaneId: tab.zoomedPaneId,
+  };
 }

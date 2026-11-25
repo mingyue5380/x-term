@@ -29,13 +29,16 @@ pub async fn history_add(
     if cmd.is_empty() {
         return Err(AppError::InvalidInput("命令不能为空".into()));
     }
-    if cmd.chars().count() > MAX_COMMAND_LEN {
-        return Ok(0);
-    }
+    // 超长命令不进补全历史，但仍要进审计（见 audit_terminal_command）。
+    let too_long = cmd.chars().count() > MAX_COMMAND_LEN;
     let app = state.app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let conn = state.conn()?;
+        audit_terminal_command(&state, &conn, &session_id, &cmd);
+        if too_long {
+            return Ok(0);
+        }
         let entry = HistoryEntry {
             id: None,
             session_id,
@@ -47,6 +50,41 @@ pub async fn history_add(
     })
     .await
     .map_err(|e| AppError::Storage(format!("历史写入任务失败: {}", e)))?
+}
+
+/// 审计：终端里执行的每条命令都留一条记录。
+///
+/// 与补全历史不同——历史表按命令去重（同一命令只留最新一次）且不记超长命令，
+/// 不能当审计用；这里逐条留痕，超长命令也记（只留存开头部分）。
+///
+/// `session_id` 是会话配置 id；本地终端没有配置，前端传的是终端实例 id——
+/// 查不到配置时按终端实例解析目标名（本地终端 / Telnet / 已删除配置的会话）。
+fn audit_terminal_command(state: &AppState, conn: &crate::storage::db::DbConn, session_id: &str, cmd: &str) {
+    use crate::audit::{self, category, Event};
+    // 先查开关：关闭时省掉会话查询。
+    if !audit::enabled(state, category::TERMINAL) {
+        return;
+    }
+    let target = match crate::storage::sessions_repo::get_session(conn, session_id) {
+        Ok(Some(s)) => s.name,
+        Ok(None) => audit::terminal_target(state, session_id),
+        // 查询出错（极少见）：不猜，直接用 id，宁可目标名难看也不丢这条记录。
+        Err(_) => session_id.to_string(),
+    };
+    audit::record(
+        state,
+        Event {
+            category: category::TERMINAL,
+            source: "terminal".into(),
+            action: "exec".into(),
+            target,
+            summary: cmd.to_string(),
+            detail: serde_json::json!({ "command": cmd, "sessionId": session_id }),
+            result: "ok",
+            approval: None,
+            duration_ms: None,
+        },
+    );
 }
 
 /// 全局最近历史（按命令去重，新→旧），用于终端补全建议。

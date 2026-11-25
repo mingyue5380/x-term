@@ -1,0 +1,99 @@
+/*
+  _settings-form.scss — 设置页各分节共用的卡片 / 开关行 / 说明文字样式。
+
+  设置页的分节拆成了独立组件（src/components/settings/*），而 SFC 的 scoped
+  样式不跨组件生效。这些规则放在这里由各分节 @use：编译后落在各自组件的
+  scoped 块里——只有一份源码，又不会变成全局样式（.form-card / .card-title
+  这类类名在 MCP 面板等组件里另有各自的定义，不能全局泄漏）。
+
+  约定：@use 必须写在 <style> 块的最前面，不需要命名空间（只含 CSS 规则）。
+*/
+
+/* 多卡片网格布局（两列并排，窄屏回退单列） */
+.card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(400px, 1fr));
+  gap: 16px;
+  margin-bottom: 16px;
+}
+.card-grid .form-card {
+  margin-bottom: 0;
+}
+
+/* 卡片：浅底页面上的浮层卡片，轻投影 + 圆角 */
+.form-card {
+  background: var(--el-bg-color-overlay);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: var(--app-radius-lg);
+  padding: 18px 22px 20px;
+  margin-bottom: 16px;
+  box-shadow: var(--app-shadow-1);
+}
+/* 无内边距卡片：内容自带内边距（表格卡片等） */
+.form-card.no-pad {
+  padding: 0;
+  overflow: hidden;
+}
+
+/* 卡片标题：独立分区头（标题 + 细分隔线） */
+.card-title {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.5px;
+  color: var(--el-text-color-primary);
+  padding-bottom: 10px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--el-border-color-extra-light);
+}
+/* 卡片内的二级标题（如命令白名单） */
+.card-title.sub {
+  margin-top: 18px;
+}
+
+/* 卡片内的说明文字 */
+.card-desc {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--el-text-color-secondary);
+}
+.card-desc code {
+  background: var(--el-fill-color-light);
+  padding: 1px 4px;
+  border-radius: var(--app-radius-xs);
+  font-size: 11px;
+}
+/* 安全规则类说明：保持直接展示。 */
+.card-desc.warn {
+  color: var(--el-color-warning);
+}
+
+/* 开关行：左侧标签 + 右侧开关 */
+.switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 13px 2px;
+}
+/* 分隔线只出现在相邻开关行之间（卡片标题后的首行无线） */
+.switch-row + .switch-row {
+  border-top: 1px solid var(--el-border-color-lighter);
+}
+.switch-label > div:first-child {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--el-text-color-primary);
+}
+
+/* 操作按钮行：右对齐（应用/重置类动作惯例） */
+.table-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+/* 弱化文字（如表格里的占位短横） */
+.muted {
+  color: var(--el-text-color-placeholder);
+}

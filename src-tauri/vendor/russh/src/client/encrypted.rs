@@ -17,6 +17,8 @@ use std::convert::TryInto;
 use std::num::Wrapping;
 
 use log::{debug, error, info, trace, warn};
+// `remaining_len` 定义在 ssh-encoding 的 Reader 上（与 russh-keys 的 Reader 同名）。
+use ssh_encoding::Reader as _;
 
 use crate::client::{Handler, Msg, Prompt, Reply, Session};
 use crate::key::PubKey;
@@ -1125,5 +1127,575 @@ impl Encrypted {
             }
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use tokio::sync::mpsc::{self, unbounded_channel, UnboundedReceiver};
+
+    use super::*;
+    use crate::channels::ChannelRef;
+    use crate::cipher::{clear, CipherPair};
+    use crate::client::Config;
+    use crate::compression::{Compress, Compression, Decompress};
+    use crate::kex::{KEXES, NONE};
+    use crate::mac;
+    use crate::session::{CommonSession, Exchange};
+    use crate::sshbuffer::SSHBuffer;
+
+    /// 构造一个已完成密钥交换的会话：`state` 决定它停在认证阶段还是已认证。
+    fn new_session(
+        state: EncryptedState,
+        auth_method: Option<auth::Method>,
+    ) -> (
+        Session,
+        UnboundedReceiver<Reply>,
+        mpsc::Sender<Msg>,
+    ) {
+        let config = Arc::new(Config::default());
+        let (msg_sender, msg_receiver) = mpsc::channel(16);
+        let (reply_sender, reply_receiver) = unbounded_channel();
+        let session = Session::new(
+            config.window_size,
+            CommonSession {
+                write_buffer: SSHBuffer::new(),
+                kex: None,
+                auth_user: "user".to_owned(),
+                auth_attempts: 0,
+                auth_method,
+                cipher: CipherPair {
+                    local_to_remote: Box::new(clear::Key),
+                    remote_to_local: Box::new(clear::Key),
+                },
+                encrypted: Some(Encrypted {
+                    exchange: Some(Exchange::new()),
+                    kex: KEXES.get(&NONE).unwrap().make(),
+                    key: 0,
+                    client_mac: mac::NONE,
+                    server_mac: mac::NONE,
+                    session_id: CryptoVec::new(),
+                    state,
+                    rekey: None,
+                    channels: HashMap::new(),
+                    last_channel_id: Wrapping(1),
+                    write: CryptoVec::new(),
+                    write_cursor: 0,
+                    last_rekey: std::time::Instant::now(),
+                    server_compression: Compression::None,
+                    client_compression: Compression::None,
+                    compress: Compress::None,
+                    compress_buffer: CryptoVec::new(),
+                    decompress: Decompress::None,
+                }),
+                config,
+                wants_reply: false,
+                disconnected: false,
+                buffer: CryptoVec::new(),
+                strict_kex: false,
+                alive_timeouts: 0,
+                received_data: false,
+                remote_sshid: b"SSH-2.0-test".to_vec(),
+            },
+            msg_receiver,
+            reply_sender,
+        );
+        (session, reply_receiver, msg_sender)
+    }
+
+    fn authenticated_session() -> Session {
+        let (session, _replies, _msg_tx) =
+            new_session(EncryptedState::Authenticated, None);
+        session
+    }
+
+    /// 走真实代码路径发起一个 channel：CHANNEL_OPEN 已写入发送缓冲，
+    /// 应用侧的流接收端返回给测试。
+    fn open_pending(session: &mut Session) -> (ChannelId, UnboundedReceiver<ChannelMsg>) {
+        let (sender, receiver) = unbounded_channel();
+        let id = session.channel_open_session().unwrap();
+        session.channels.insert(id, ChannelRef::new(sender));
+        (id, receiver)
+    }
+
+    /// 只带 recipient channel 号的单字段消息（EOF / CLOSE / SUCCESS / FAILURE）。
+    fn channel_msg(message: u8, channel: u32) -> Vec<u8> {
+        let mut p = vec![message];
+        p.extend_from_slice(&channel.to_be_bytes());
+        p
+    }
+
+    fn ssh_string(buf: &mut Vec<u8>, s: &[u8]) {
+        buf.extend_from_slice(&(s.len() as u32).to_be_bytes());
+        buf.extend_from_slice(s);
+    }
+
+    /// `CHANNEL_REQUEST`：recipient、请求名、want_reply，随后是请求专属字段。
+    fn channel_request(channel: u32, request: &str, want_reply: bool, rest: &[u8]) -> Vec<u8> {
+        let mut p = vec![msg::CHANNEL_REQUEST];
+        p.extend_from_slice(&channel.to_be_bytes());
+        ssh_string(&mut p, request.as_bytes());
+        p.push(u8::from(want_reply));
+        p.extend_from_slice(rest);
+        p
+    }
+
+    fn exit_status(channel: u32, status: u32) -> Vec<u8> {
+        channel_request(channel, "exit-status", false, &status.to_be_bytes())
+    }
+
+    fn data(channel: u32, payload: &[u8]) -> Vec<u8> {
+        let mut p = vec![msg::CHANNEL_DATA];
+        p.extend_from_slice(&channel.to_be_bytes());
+        ssh_string(&mut p, payload);
+        p
+    }
+
+    fn window_adjust(channel: u32, amount: u32) -> Vec<u8> {
+        let mut p = vec![msg::CHANNEL_WINDOW_ADJUST];
+        p.extend_from_slice(&channel.to_be_bytes());
+        p.extend_from_slice(&amount.to_be_bytes());
+        p
+    }
+
+    fn open_confirmation(channel: u32, server_id: u32) -> Vec<u8> {
+        let mut p = vec![msg::CHANNEL_OPEN_CONFIRMATION];
+        p.extend_from_slice(&channel.to_be_bytes());
+        p.extend_from_slice(&server_id.to_be_bytes());
+        p.extend_from_slice(&1u32.to_be_bytes()); // initial window size
+        p.extend_from_slice(&1u32.to_be_bytes()); // maximum packet size
+        p
+    }
+
+    fn open_failure(channel: u32, reason: u32, description: &str) -> Vec<u8> {
+        let mut p = vec![msg::CHANNEL_OPEN_FAILURE];
+        p.extend_from_slice(&channel.to_be_bytes());
+        p.extend_from_slice(&reason.to_be_bytes());
+        ssh_string(&mut p, description.as_bytes());
+        ssh_string(&mut p, b"en");
+        p
+    }
+
+    /// 取出发送缓冲里的第一个报文负载，并把它移出缓冲。这里的发送缓冲是
+    /// `push_packet!` 的输出：`u32 负载长度 + 负载`（填充到加密层才加）。
+    fn next_packet_payload(write: &mut CryptoVec) -> Vec<u8> {
+        let mut pending: Vec<u8> = std::mem::replace(write, CryptoVec::new()).to_vec();
+        let packet_len = u32::from_be_bytes(pending[0..4].try_into().unwrap()) as usize;
+        let payload = pending[4..4 + packet_len].to_vec();
+        pending.drain(..4 + packet_len);
+        write.extend(&pending);
+        payload
+    }
+
+    /// 发送缓冲的当前长度，供「不得回包」断言做前后对比。
+    fn queued_bytes(session: &Session) -> usize {
+        session.common.encrypted.as_ref().unwrap().write.len()
+    }
+
+    /// 记录被触发的 channel 回调次数的 handler（X-Term 只覆写 check_server_key
+    /// 与 server_channel_open_forwarded_tcpip，其余都是库默认的空实现）。
+    #[derive(Debug, Default)]
+    struct Probe {
+        callbacks: Arc<AtomicUsize>,
+    }
+
+    impl Probe {
+        fn hit(&mut self) -> Result<(), crate::Error> {
+            self.callbacks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl Handler for Probe {
+        type Error = crate::Error;
+
+        async fn check_server_key(
+            &mut self,
+            _: &crate::keys::key::PublicKey,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+        async fn channel_open_confirmation(
+            &mut self,
+            _: ChannelId,
+            _: u32,
+            _: u32,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.hit()
+        }
+        async fn channel_open_failure(
+            &mut self,
+            _: ChannelId,
+            _: ChannelOpenFailure,
+            _: &str,
+            _: &str,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.hit()
+        }
+        async fn channel_success(
+            &mut self,
+            _: ChannelId,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.hit()
+        }
+        async fn channel_failure(
+            &mut self,
+            _: ChannelId,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.hit()
+        }
+        async fn channel_close(&mut self, _: ChannelId, _: &mut Session) -> Result<(), Self::Error> {
+            self.hit()
+        }
+        async fn channel_eof(&mut self, _: ChannelId, _: &mut Session) -> Result<(), Self::Error> {
+            self.hit()
+        }
+        async fn data(&mut self, _: ChannelId, _: &[u8], _: &mut Session) -> Result<(), Self::Error> {
+            self.hit()
+        }
+        async fn extended_data(
+            &mut self,
+            _: ChannelId,
+            _: u32,
+            _: &[u8],
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.hit()
+        }
+        async fn xon_xoff(
+            &mut self,
+            _: ChannelId,
+            _: bool,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.hit()
+        }
+        async fn exit_status(
+            &mut self,
+            _: ChannelId,
+            _: u32,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.hit()
+        }
+        async fn exit_signal(
+            &mut self,
+            _: ChannelId,
+            _: Sig,
+            _: bool,
+            _: &str,
+            _: &str,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.hit()
+        }
+        async fn window_adjusted(
+            &mut self,
+            _: ChannelId,
+            _: u32,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.hit()
+        }
+    }
+
+    // ---- RUSTSEC-2026-0492：channel 限定消息只对「已打开」的 channel 生效 ----
+
+    /// 恶意服务端在客户端发起 channel 之后、确认之前发来的各种「已打开」消息：
+    /// 整体忽略——不投递到 channel 流、不触发回调、不动 channel 表、不回包。
+    #[tokio::test]
+    async fn messages_for_unconfirmed_channel_are_ignored() {
+        let mut session = authenticated_session();
+        let mut probe = Probe::default();
+        let (id, mut stream) = open_pending(&mut session);
+        let queued_before = queued_bytes(&session);
+
+        let xon_xoff = channel_request(id.0, "xon-xoff", false, &[0, 1]);
+        let keepalive = channel_request(id.0, "keepalive@openssh.com", true, &[]);
+        let forged = [
+            data(id.0, b"pwned"),
+            window_adjust(id.0, 1),
+            channel_request(id.0, "exit-signal", false, &[]),
+            exit_status(id.0, 0),
+            xon_xoff,
+            keepalive,
+            channel_msg(msg::CHANNEL_EOF, id.0),
+            channel_msg(msg::CHANNEL_CLOSE, id.0),
+            channel_msg(msg::CHANNEL_SUCCESS, id.0),
+            channel_msg(msg::CHANNEL_FAILURE, id.0),
+        ];
+        for packet in &forged {
+            session
+                .client_read_authenticated(&mut probe, packet)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(probe.callbacks.load(Ordering::SeqCst), 0, "no callback may run");
+        assert!(
+            stream.try_recv().is_err(),
+            "nothing may reach the channel stream"
+        );
+        assert!(!session.common.is_established_channel(id));
+        assert_eq!(queued_bytes(&session), queued_before, "no reply may be queued");
+    }
+
+    /// 从未打开过的 channel 号同理；OPEN_FAILURE 也不处理（不发 Reply、不回调）。
+    #[tokio::test]
+    async fn messages_for_unknown_channel_are_ignored() {
+        let (mut session, mut replies, _msg_tx) =
+            new_session(EncryptedState::Authenticated, None);
+        let mut probe = Probe::default();
+
+        for packet in [
+            window_adjust(4242, 1),
+            exit_status(4242, 1),
+            open_failure(4242, 2, "refused"),
+            vec![msg::CHANNEL_CLOSE, 0, 0, 16, 144],
+        ] {            session
+                .client_read_authenticated(&mut probe, &packet)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(probe.callbacks.load(Ordering::SeqCst), 0);
+        assert!(replies.try_recv().is_err(), "no Reply may be sent");
+        assert!(session.common.encrypted.as_ref().unwrap().channels.is_empty());
+    }
+
+    /// 对照：确认之后的同类消息照常投递到 channel 流、照常触发回调。
+    #[tokio::test]
+    async fn messages_for_confirmed_channel_are_delivered() {
+        let mut session = authenticated_session();
+        let mut probe = Probe::default();
+        let (id, mut stream) = open_pending(&mut session);
+
+        session
+            .client_read_authenticated(&mut probe, &open_confirmation(id.0, 100))
+            .await
+            .unwrap();
+        assert!(session.common.is_established_channel(id));
+        assert!(matches!(stream.recv().await, Some(ChannelMsg::Open { .. })));
+
+        for packet in [
+            data(id.0, b"hello"),
+            exit_status(id.0, 3),
+            window_adjust(id.0, 4096),
+        ] {
+            session
+                .client_read_authenticated(&mut probe, &packet)
+                .await
+                .unwrap();
+        }
+        assert!(matches!(stream.recv().await, Some(ChannelMsg::Data { data }) if &data[..] == b"hello"));
+        assert!(matches!(
+            stream.recv().await,
+            Some(ChannelMsg::ExitStatus { exit_status: 3 })
+        ));
+        assert!(matches!(stream.recv().await, Some(ChannelMsg::WindowAdjusted { .. })));
+        assert_eq!(probe.callbacks.load(Ordering::SeqCst), 4);
+
+        // 对端正常关闭：流被显式结束，channel 表清掉，回调一次。
+        session
+            .client_read_authenticated(&mut probe, &channel_msg(msg::CHANNEL_CLOSE, id.0))
+            .await
+            .unwrap();
+        assert!(stream.recv().await.is_none());
+        assert!(!session.common.is_established_channel(id));
+        assert_eq!(probe.callbacks.load(Ordering::SeqCst), 5);
+    }
+
+    /// 对照：对「本地已发起、尚未确认」的 channel，OPEN_FAILURE 照常完成这次打开。
+    #[tokio::test]
+    async fn open_failure_completes_a_pending_open() {
+        let mut session = authenticated_session();
+        let mut probe = Probe::default();
+        let (id, mut stream) = open_pending(&mut session);
+
+        session
+            .client_read_authenticated(&mut probe, &open_failure(id.0, 2, "refused"))
+            .await
+            .unwrap();
+
+        assert!(matches!(stream.recv().await, Some(ChannelMsg::OpenFailure(_))));
+        assert!(stream.recv().await.is_none());
+        assert!(session.common.encrypted.as_ref().unwrap().channels.is_empty());
+        assert!(session.channels.is_empty());
+        assert_eq!(probe.callbacks.load(Ordering::SeqCst), 1);
+    }
+
+    /// 本地补丁 0002 的回归：校验加在 CHANNEL_REQUEST 分支入口，确认之后的
+    /// keepalive 请求仍要回包，且回的是服务端视角的 channel 号。
+    #[tokio::test]
+    async fn keepalive_on_confirmed_channel_is_answered_with_recipient_id() {
+        let mut session = authenticated_session();
+        let mut probe = Probe::default();
+        let (id, _stream) = open_pending(&mut session);
+        session
+            .client_read_authenticated(&mut probe, &open_confirmation(id.0, 100))
+            .await
+            .unwrap();
+        let _ = next_packet_payload(&mut session.common.encrypted.as_mut().unwrap().write);
+
+        session
+            .client_read_authenticated(
+                &mut probe,
+                &channel_request(id.0, "keepalive@openssh.com", true, &[]),
+            )
+            .await
+            .unwrap();
+
+        let payload = next_packet_payload(&mut session.common.encrypted.as_mut().unwrap().write);
+        assert_eq!(payload, vec![msg::CHANNEL_SUCCESS, 0, 0, 0, 100]);
+    }
+
+    // ---- RUSTSEC-2026-0494：字段先校验再分配 ----
+
+    /// 处于「已发出 keyboard-interactive、等待服务器应答」状态的会话。
+    fn keyboard_interactive_session() -> (
+        Session,
+        UnboundedReceiver<Reply>,
+        mpsc::Sender<Msg>,
+    ) {
+        let auth_request = auth::AuthRequest {
+            methods: auth::MethodSet::all(),
+            partial_success: false,
+            current: Some(auth::CurrentRequest::KeyboardInteractive {
+                submethods: String::new(),
+            }),
+            rejection_count: 0,
+        };
+        new_session(
+            EncryptedState::WaitingAuthRequest(auth_request),
+            Some(auth::Method::KeyboardInteractive {
+                submethods: String::new(),
+            }),
+        )
+    }
+
+    /// `USERAUTH_INFO_REQUEST`：name、instructions、language、num-prompts、提示列表。
+    /// `declared_count` 可与实际提示数不一致，用来伪造声明数量。
+    fn info_request(prompts: &[(&str, bool)], declared_count: Option<u32>) -> Vec<u8> {
+        let mut p = vec![msg::USERAUTH_INFO_REQUEST_OR_USERAUTH_PK_OK];
+        ssh_string(&mut p, b"name");
+        ssh_string(&mut p, b"instructions");
+        ssh_string(&mut p, b"");
+        let count = declared_count.unwrap_or(prompts.len() as u32);
+        p.extend_from_slice(&count.to_be_bytes());
+        for (text, echo) in prompts {
+            ssh_string(&mut p, text.as_bytes());
+            p.push(u8::from(*echo));
+        }
+        p
+    }
+
+    /// 恶意服务端把 num-prompts 填成 u32::MAX：必须在分配之前被拒绝，
+    /// 且不向应用发出任何 Reply。
+    #[tokio::test]
+    async fn oversized_keyboard_interactive_prompt_count_is_rejected() {
+        let (mut session, mut replies, _msg_tx) = keyboard_interactive_session();
+        let mut probe = Probe::default();
+
+        for packet in [
+            info_request(&[], Some(u32::MAX)),
+            info_request(&[("Password: ", false)], Some(100)),
+        ] {
+            let err = session
+                .client_read_encrypted(&mut probe, &mut Wrapping(0), &packet)
+                .await
+                .expect_err("declared prompt count exceeding the packet must fail");
+            assert!(matches!(err, crate::Error::Inconsistent));
+        }
+
+        assert!(replies.try_recv().is_err(), "malformed packet must not emit a reply");
+    }
+
+    /// 对照：正常的键盘交互挑战照常转发给应用，应答照常写入发送缓冲。
+    #[tokio::test]
+    async fn keyboard_interactive_prompts_are_forwarded() {
+        let (mut session, mut replies, msg_tx) = keyboard_interactive_session();
+        let mut probe = Probe::default();
+        msg_tx
+            .send(Msg::AuthInfoResponse {
+                responses: vec!["a".to_owned(), "b".to_owned()],
+            })
+            .await
+            .unwrap();
+
+        session
+            .client_read_encrypted(
+                &mut probe,
+                &mut Wrapping(0),
+                &info_request(&[("Password: ", false), ("OTP: ", true)], None),
+            )
+            .await
+            .unwrap();
+
+        let reply = replies.try_recv().expect("AuthInfoRequest must be forwarded");
+        let (name, instructions, prompts) = match reply {
+            Reply::AuthInfoRequest {
+                name,
+                instructions,
+                prompts,
+            } => (name, instructions, prompts),
+            other => panic!("unexpected reply: {:?}", other),
+        };
+        assert_eq!((name.as_str(), instructions.as_str()), ("name", "instructions"));
+        let seen: Vec<_> = prompts.iter().map(|p| (p.prompt.as_str(), p.echo)).collect();
+        assert_eq!(seen, [("Password: ", false), ("OTP: ", true)]);
+
+        let payload = next_packet_payload(&mut session.common.encrypted.as_mut().unwrap().write);
+        assert_eq!(payload[0], msg::USERAUTH_INFO_RESPONSE);
+    }
+
+    // ---- GHSA-h5rc-j5f5-3gcm：窗口调整的 u32 溢出 ----
+
+    /// 对端连续送出最大的窗口调整值：按 RFC 4254 §5.2 饱和到 2^32 - 1，不得溢出。
+    #[tokio::test]
+    async fn window_adjust_past_u32_saturates() {
+        let mut session = authenticated_session();
+        let mut probe = Probe::default();
+        let (id, mut stream) = open_pending(&mut session);
+        session
+            .client_read_authenticated(&mut probe, &open_confirmation(id.0, 100))
+            .await
+            .unwrap();
+        assert!(matches!(stream.recv().await, Some(ChannelMsg::Open { .. })));
+
+        for _ in 0..2 {
+            session
+                .client_read_authenticated(&mut probe, &window_adjust(id.0, u32::MAX))
+                .await
+                .unwrap();
+        }
+
+        let window = session
+            .common
+            .encrypted
+            .as_ref()
+            .unwrap()
+            .channels
+            .get(&id)
+            .unwrap()
+            .recipient_window_size;
+        assert_eq!(window, u32::MAX);
+        for _ in 0..2 {
+            assert!(matches!(
+                stream.recv().await,
+                Some(ChannelMsg::WindowAdjusted {
+                    new_size: u32::MAX
+                })
+            ));
+        }
     }
 }

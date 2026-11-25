@@ -207,6 +207,8 @@ fn parse_query(query: &str) -> Vec<(String, String)> {
 ///   否则整段作为 account，issuer 从 query 取（可为空）；
 /// - query 参数：`secret`（必填）、`issuer`（可选，与 path 中的一致性不做强制校验）、
 ///   `algorithm`（默认 `SHA1`）、`digits`（默认 6）、`period`（默认 30）。
+///   后三个只要出现就必须合法（`algorithm` 仅 SHA1/SHA256/SHA512，`digits` 6~8，
+///   `period` > 0），否则报 [`AppError::InvalidInput`]，不回落到默认值。
 pub fn parse_otpauth_uri(uri: &str) -> AppResult<TotpEntry> {
     let uri = uri.trim();
     // 形如 otpauth://totp/...?...
@@ -251,9 +253,12 @@ pub fn parse_otpauth_uri(uri: &str) -> AppResult<TotpEntry> {
     for (k, v) in &params {
         match k.as_str() {
             "secret" => secret = Some(v.clone()),
-            "algorithm" => algorithm = Some(v.clone()),
-            "digits" => digits = v.parse().ok(),
-            "period" => period = v.parse().ok(),
+            // 参数只要出现就必须合法。以前的写法是解析失败即回落到默认值
+            // （digits → 6、period → 30），算法名更是原样入库、等到生成验证码时
+            // 才报错——条目看起来添加成功，验证码却一直不对。没给参数才用默认值。
+            "algorithm" => algorithm = Some(canonical_algorithm(v)?),
+            "digits" => digits = Some(parse_digits(v)?),
+            "period" => period = Some(parse_period(v)?),
             "issuer" => query_issuer = Some(v.clone()),
             _ => {}
         }
@@ -280,6 +285,40 @@ pub fn parse_otpauth_uri(uri: &str) -> AppResult<TotpEntry> {
         sort_order: 0,
         created_at: String::new(),
     })
+}
+
+/// otpauth 参数非法时的错误，带上参数名、原始值和取值要求。
+fn invalid_otpauth_param(name: &str, raw: &str, expect: &str) -> AppError {
+    AppError::InvalidInput(format!(
+        "otpauth URI 的 {name} 参数非法: {raw:?}（{expect}）"
+    ))
+}
+
+/// `algorithm` 参数：大小写不敏感，入库用规范写法（`SHA1` / `SHA256` / `SHA512`）。
+fn canonical_algorithm(name: &str) -> AppResult<String> {
+    parse_algorithm(name)
+        .map(|algo| algo.to_string())
+        .map_err(|_| invalid_otpauth_param("algorithm", name, "仅支持 SHA1/SHA256/SHA512"))
+}
+
+/// `digits` 参数：必须是 6~8，与 [`generate_now`] 同一规则。
+fn parse_digits(raw: &str) -> AppResult<u32> {
+    let invalid = |_| invalid_otpauth_param("digits", raw, "应为 6~8 的整数");
+    let n: u32 = raw.trim().parse().map_err(invalid)?;
+    if !(6..=8).contains(&n) {
+        return Err(invalid_otpauth_param("digits", raw, "应为 6~8 的整数"));
+    }
+    Ok(n)
+}
+
+/// `period` 参数：周期秒数，必须大于 0。
+fn parse_period(raw: &str) -> AppResult<u32> {
+    let invalid = |_| invalid_otpauth_param("period", raw, "应为大于 0 的整数秒数");
+    let n: u32 = raw.trim().parse().map_err(invalid)?;
+    if n == 0 {
+        return Err(invalid_otpauth_param("period", raw, "应为大于 0 的整数秒数"));
+    }
+    Ok(n)
 }
 
 // ===========================================================================
@@ -456,5 +495,62 @@ mod tests {
     fn parse_uri_missing_secret_fails() {
         let err = parse_otpauth_uri("otpauth://totp/Acme:alice?issuer=Acme").unwrap_err();
         assert!(matches!(err, AppError::InvalidInput(_)));
+    }
+
+    const SECRET: &str = "KRSXG5CTMVRXEZLUKN2XAZLSKNSWG4TFOQ";
+
+    /// #38：digits 写了但不合法，必须报错。以前解析失败会静默换成 6。
+    #[test]
+    fn parse_uri_rejects_invalid_digits() {
+        for bad in ["abc", "", "5", "9", "0", "-6", "6.5"] {
+            let err = parse_otpauth_uri(&format!(
+                "otpauth://totp/Acme:alice?secret={SECRET}&digits={bad}"
+            ))
+            .unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("digits") && msg.contains("6~8"), "{bad:?}: {msg}");
+        }
+        for good in [6, 7, 8] {
+            let entry =
+                parse_otpauth_uri(&format!("otpauth://totp/a?secret={SECRET}&digits={good}"))
+                    .unwrap();
+            assert_eq!(entry.digits, good as u32);
+        }
+    }
+
+    /// #38：period 写了但不合法（非数字、0、负数），必须报错。以前会静默换成 30。
+    #[test]
+    fn parse_uri_rejects_invalid_period() {
+        for bad in ["abc", "0", "-30", "30s"] {
+            let err = parse_otpauth_uri(&format!(
+                "otpauth://totp/Acme:alice?secret={SECRET}&period={bad}"
+            ))
+            .unwrap_err();
+            assert!(err.to_string().contains("period"), "{bad:?}: {err}");
+        }
+    }
+
+    /// #38：不认识的算法在解析时就拒绝，不再原样入库、等生成验证码时才报错。
+    #[test]
+    fn parse_uri_rejects_unknown_algorithm() {
+        for bad in ["MD5", "SHA3", ""] {
+            let err = parse_otpauth_uri(&format!(
+                "otpauth://totp/Acme:alice?secret={SECRET}&algorithm={bad}"
+            ))
+            .unwrap_err();
+            assert!(err.to_string().contains("algorithm"), "{bad:?}: {err}");
+        }
+    }
+
+    /// #38：合法算法名统一成规范写法入库（大小写不敏感）。
+    #[test]
+    fn parse_uri_algorithm_is_canonicalized() {
+        for (raw, canonical) in [("sha1", "SHA1"), ("Sha256", "SHA256"), ("SHA512", "SHA512")] {
+            let entry = parse_otpauth_uri(&format!(
+                "otpauth://totp/a?secret={SECRET}&algorithm={raw}"
+            ))
+            .unwrap();
+            assert_eq!(entry.algorithm, canonical);
+        }
     }
 }

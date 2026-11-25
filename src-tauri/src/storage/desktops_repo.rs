@@ -155,13 +155,12 @@ pub fn delete_desktop_group(conn: &DbConn, id: &str) -> AppResult<()> {
 }
 
 fn row_to_desktop(row: &rusqlite::Row<'_>) -> rusqlite::Result<Desktop> {
-    let port: i64 = row.get(4)?;
     Ok(Desktop {
         id: row.get(0)?,
         name: row.get(1)?,
         protocol: row.get(2)?,
         host: row.get(3)?,
-        port: port as u16,
+        port: crate::storage::db::port_col(row, 4)?,
         username: row.get(5)?,
         credential_id: row.get(6)?,
         group_id: row.get(7)?,

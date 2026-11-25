@@ -9,6 +9,8 @@
   - 滚轮纵向转横向滚动
   - Pointer Events 标签拖拽（自绘跟随浮层）：标签栏内显示插入线并排序；
     拖到内容区时通过 dragStart/dragMove/contentDrop/dragEnd 事件由父级做分屏
+  - 开启 crossWindow 时拖拽可以越过窗口边界（终端页启用）：落点判定与松手
+    检测交给后端，在窗口外松手时发 outsideDrop（父级新建窗口 / 并入目标窗口）
   - 右键菜单（复制/复制 SSH 通道/重命名/断开连接/关闭/关闭其他/关闭全部/
     断开时显示重新连接），带视口钳制（窗口右/下边缘右键时菜单不会被裁掉）
     与统一 z-index。
@@ -19,8 +21,12 @@
 -->
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useMenuKeyboard } from "@/composables/useMenuKeyboard";
 import StatusDot from "@/components/StatusDot.vue";
+import * as windowsApi from "@/api/windows";
+import type { TabDragReleasePayload, TabDropHit } from "@/api/windows";
+import { bytesToBase64 } from "@/utils/binary";
 
 /** 单个标签的数据抽象（终端 tab 与桌面 tab 的公共子集）。 */
 export interface TabBarItem {
@@ -67,6 +73,12 @@ const props = defineProps<{
   dropIndex?: number | null;
   /** 父级标记本标签条为拖拽落点（高亮）。 */
   stripActive?: boolean;
+  /**
+   * 允许把页签拖到本窗口之外（终端页启用，桌面页不启用）：拖出窗口松手 = 新建
+   * 窗口，拖到另一个窗口上松手 = 并入该窗口。落点判定与松手检测在后端，见
+   * 后端 windows.rs 的模块注释。
+   */
+  crossWindow?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -84,6 +96,11 @@ const emit = defineEmits<{
   contentDrop: [key: string, x: number, y: number];
   /** 拖拽结束/取消（清除分屏落点预览）。 */
   dragEnd: [];
+  /**
+   * 页签在本窗口之外松手（仅 crossWindow 启用）。hit 是后端判定的落点：新建
+   * 窗口 / 并入某个窗口 / 实际落回本窗口（取消）。父级负责序列化与交接。
+   */
+  outsideDrop: [key: string, hit: TabDropHit];
   /** 右键菜单命令（作用于右键的 tab）。 */
   command: [
     cmd:
@@ -165,6 +182,9 @@ interface PointerDragState {
   startX: number;
   startY: number;
   active: boolean;
+  /** 最近一次指针位置（client 坐标）：后端报告松手而网页侧没收到 pointerup 时按它落位。 */
+  x: number;
+  y: number;
 }
 
 interface StripDropTarget {
@@ -177,6 +197,121 @@ interface StripDropTarget {
 let dragPointer: PointerDragState | null = null;
 /** 跟随指针的标签浮层（body 下 fixed 定位，pointer-events:none）。 */
 let ghostEl: HTMLElement | null = null;
+
+// --- 跨窗口拖拽（crossWindow） ------------------------------------------------
+// 指针离开窗口后网页画不到东西，也未必还收得到指针事件；所以拖拽一开始就把
+// 跟踪交给后端（鼠标位置 + 左键状态），本组件只处理窗口内的浮层与排序。
+
+/** 当前拖拽已交给后端跟踪。 */
+let dragSession = false;
+/** 拖拽代号：tabDragBegin 异步失败时只回退自己这一次的会话状态。 */
+let dragGen = 0;
+/** 网页侧在窗口外收到了松手，正在等后端判定落点（tab-drag:release）。 */
+let pendingOutside: { key: string; x: number; y: number } | null = null;
+/** 组件已卸载：异步注册的监听在 resolve 后要立刻注销。 */
+let disposed = false;
+/** 后端拖拽会话事件的反订阅函数（crossWindow 启用时注册）。 */
+const unlistensBackend: UnlistenFn[] = [];
+
+/** 指针是否已不在本窗口的视口内（落在别的窗口上或桌面上）。 */
+function isOutsideViewport(x: number, y: number) {
+  return x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight;
+}
+
+function beginCrossWindowDrag(key: string, pointerType: string) {
+  dragSession = true;
+  const gen = ++dragGen;
+  // 跟随预览渲染失败不影响拖拽（后端没有图像，其余照常）。后端不可用（浏览器
+  // 里调试）时退回"窗口外松手 = 取消"。
+  void windowsApi
+    .tabDragBegin(renderDragBitmap(key), pointerType === "mouse")
+    .catch(() => {
+      if (gen === dragGen) dragSession = false;
+    });
+}
+
+function endCrossWindowDrag() {
+  if (!dragSession) return;
+  dragSession = false;
+  void windowsApi.tabDragEnd().catch(() => {});
+}
+
+/**
+ * 拖拽浮层的位图：指针离开窗口后由后端把它作为系统拖拽图像继续跟随指针。
+ * 按设备像素比渲染；配色与 .tab-drag-ghost 一致（圆角卡片 + 状态点 + 标题）。
+ */
+function renderDragBitmap(key: string): windowsApi.DragImagePayload | null {
+  const el = Array.from(stripRef.value?.querySelectorAll<HTMLElement>(".tab") ?? []).find(
+    (t) => t.dataset.tabKey === key,
+  );
+  if (!el) return null;
+  const rect = el.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
+  const scale = Math.min(window.devicePixelRatio || 1, 3);
+  const width = Math.max(1, Math.round(rect.width * scale));
+  const height = Math.max(1, Math.round(rect.height * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+
+  const css = getComputedStyle(el);
+  const vars = getComputedStyle(document.documentElement);
+  const color = (name: string, fallback: string) => vars.getPropertyValue(name).trim() || fallback;
+  const [w, h] = [rect.width, rect.height];
+  const mid = h / 2;
+
+  // 圆角卡片（1px 描边；整体偏移半像素让描边落在像素中心）。
+  ctx.scale(scale, scale);
+  ctx.beginPath();
+  ctx.roundRect(0.5, 0.5, w - 1, h - 1, parseFloat(css.borderTopLeftRadius) || 4);
+  ctx.fillStyle = color("--el-bg-color-overlay", "#1d1e1f");
+  ctx.fill();
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = color("--el-color-primary-light-5", "#a0cfff");
+  ctx.stroke();
+
+  // 状态点（与模板里的 StatusDot 同色）+ 标题，间距沿用 .tab 的 padding / gap。
+  const item = props.tabs.find((t) => t.key === key);
+  let x = parseFloat(css.paddingLeft) || 10;
+  if (item && !item.hideDot) {
+    ctx.beginPath();
+    ctx.arc(x + 3.5, mid, 3.5, 0, Math.PI * 2);
+    ctx.fillStyle = item.disconnected
+      ? color("--el-color-danger", "#f56c6c")
+      : item.connecting
+        ? color("--el-color-warning", "#e6a23c")
+        : color("--el-color-success", "#67c23a");
+    ctx.fill();
+    x += 7 + 7;
+  }
+  const titleEl = el.querySelector<HTMLElement>(".title");
+  const titleCss = titleEl ? getComputedStyle(titleEl) : css;
+  ctx.font = `${titleCss.fontStyle} ${titleCss.fontWeight} ${titleCss.fontSize} ${titleCss.fontFamily}`;
+  ctx.fillStyle = css.color;
+  ctx.textBaseline = "middle";
+  const maxTextWidth = w - x - (parseFloat(css.paddingRight) || 10);
+  ctx.fillText(fitText(ctx, item?.title ?? "", maxTextWidth), x, mid);
+
+  const pixels = ctx.getImageData(0, 0, width, height).data;
+  return {
+    width,
+    height,
+    rgba: bytesToBase64(new Uint8Array(pixels)),
+    // 热点 = 指针在图像内的位置，与窗口内的浮层一致：卡片左上角在指针右下方 (14, 12)。
+    hotX: Math.min(width - 1, Math.round(14 * scale)),
+    hotY: Math.min(height - 1, Math.round(12 * scale)),
+  };
+}
+
+/** 按最大宽度截断文本，超出部分换成省略号。 */
+function fitText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number) {
+  if (ctx.measureText(text).width <= maxWidth) return text;
+  const chars = Array.from(text);
+  while (chars.length > 1 && ctx.measureText(chars.join("") + "…").width > maxWidth) chars.pop();
+  return chars.join("") + "…";
+}
 
 /** 克隆当前标签作为拖拽浮层（去掉关闭按钮，保留标题/序号/状态点）。 */
 function makeDragGhost(key: string): HTMLElement | null {
@@ -239,7 +374,13 @@ function clearStripDrop() {
   overStrip.value = false;
 }
 
-function cleanupDrag() {
+/**
+ * 结束拖拽并清理浮层/光标/拖拽状态。
+ *
+ * `endSession = false` 只用于"松手判定已由后端执行"的情况（会话在那里已经
+ * 结束），其余路径都要通知后端停止跟踪。
+ */
+function cleanupDrag(endSession = true) {
   const notified = dragKey.value !== null;
   ghostEl?.remove();
   ghostEl = null;
@@ -247,6 +388,10 @@ function cleanupDrag() {
   dragPointer = null;
   dragKey.value = null;
   clearStripDrop();
+  if (endSession) endCrossWindowDrag();
+  // endSession = false：松手判定已由后端执行，会话在那里已经结束，不再发结束
+  // 命令——但本地的"后端在跟踪"标记必须复位，否则之后的拖拽在失焦时不再取消。
+  else dragSession = false;
   // 只在真正进入过拖拽时通知（普通点击不发 dragStart/dragEnd）。
   if (notified) {
     swallowNextClick = true;
@@ -279,6 +424,8 @@ function onTabPointerDown(e: PointerEvent, tab: TabBarItem) {
     startX: e.clientX,
     startY: e.clientY,
     active: false,
+    x: e.clientX,
+    y: e.clientY,
   };
 }
 
@@ -296,9 +443,12 @@ function onWindowPointerMove(e: PointerEvent) {
     positionGhost(e.clientX, e.clientY);
     document.body.classList.add("tab-dragging");
     emit("dragStart", d.key);
+    if (props.crossWindow) beginCrossWindowDrag(d.key, e.pointerType);
   }
   e.preventDefault();
   positionGhost(e.clientX, e.clientY);
+  d.x = e.clientX;
+  d.y = e.clientY;
   const t = resolveStripTarget(e.clientX, e.clientY, d.key);
   overStrip.value = t.over;
   dropBeforeKey.value = t.beforeKey;
@@ -306,25 +456,89 @@ function onWindowPointerMove(e: PointerEvent) {
   emit("dragMove", d.key, e.clientX, e.clientY, t.over);
 }
 
+/** 窗口内松手的落位：标签条上排序，否则交给父级（分屏 / 取消）。 */
+function dropInside(key: string, x: number, y: number) {
+  const target = resolveStripTarget(x, y, key);
+  if (target.over) {
+    // 标签条内：排序（插到 beforeKey 之前，或整条末尾）。
+    if (target.beforeKey) emit("move", key, target.beforeKey, true);
+    else if (target.lastKey) emit("move", key, target.lastKey, false);
+  } else {
+    // 标签条外：交给终端页判断是否落入分屏区域并执行移动。
+    emit("contentDrop", key, x, y);
+  }
+}
+
+/**
+ * 后端判定拖拽已松手并给出落点（网页侧在窗口外松手时主动请求，或指针捕获
+ * 丢失、网页侧收不到 pointerup 时由后端轮询发现）。
+ */
+function onDragRelease(hit: TabDragReleasePayload) {
+  const d = dragPointer;
+  let key: string;
+  let x = 0;
+  let y = 0;
+  if (d?.active) {
+    // 网页侧没等到松手事件（指针捕获丢失），后端发现已松手：由这里收尾。
+    key = d.key;
+    x = d.x;
+    y = d.y;
+  } else if (pendingOutside) {
+    key = pendingOutside.key;
+    x = pendingOutside.x;
+    y = pendingOutside.y;
+    pendingOutside = null;
+  } else {
+    // 本窗口内的排序/分屏已经处理完，或拖拽已取消。
+    return;
+  }
+  // 松手判定在后端已经执行、会话在那里结束：下面两条路径都不再发结束命令。
+  if (hit.kind === "source") {
+    // 实际松手位置在本窗口内：按窗口内规则落位。
+    cleanupDrag(false);
+    dropInside(key, x, y);
+    return;
+  }
+  cleanupDrag(false);
+  const target: TabDropHit =
+    hit.kind === "window"
+      ? {
+          kind: "window",
+          label: hit.label ?? "",
+          x: hit.x ?? 0,
+          y: hit.y ?? 0,
+          screenX: hit.screenX,
+          screenY: hit.screenY,
+        }
+      : { kind: "outside", screenX: hit.screenX, screenY: hit.screenY };
+  emit("outsideDrop", key, target);
+}
+
 function finishPointerDrag(e: PointerEvent, dropped: boolean) {
   const d = dragPointer;
   if (!d) return;
   const active = d.active;
-  const target = active ? resolveStripTarget(e.clientX, e.clientY, d.key) : null;
+  // 窗口外松手：本地做不了落点判定，交给后端按鼠标位置判定（结果走 onDragRelease）。
+  const outside = !!(
+    props.crossWindow &&
+    active &&
+    dropped &&
+    isOutsideViewport(e.clientX, e.clientY)
+  );
   try {
-    if (active && dropped) {
-      if (target?.over) {
-        // 标签条内：排序（插到 beforeKey 之前，或整条末尾）。
-        if (target.beforeKey) emit("move", d.key, target.beforeKey, true);
-        else if (target.lastKey) emit("move", d.key, target.lastKey, false);
-      } else {
-        // 标签条外：交给终端页判断是否落入分屏区域并执行移动。
-        emit("contentDrop", d.key, e.clientX, e.clientY);
-      }
+    if (active && dropped && !outside) {
+      dropInside(d.key, e.clientX, e.clientY);
     }
   } finally {
     // 无论父级处理是否抛错，都清理浮层/光标/拖拽状态。
-    cleanupDrag();
+    if (outside) pendingOutside = { key: d.key, x: e.clientX, y: e.clientY };
+    cleanupDrag(!outside);
+  }
+  if (outside) {
+    void windowsApi.tabDragRelease().catch(() => {
+      // 后端不可用（浏览器里调试）：按取消处理。
+      pendingOutside = null;
+    });
   }
 }
 
@@ -334,10 +548,15 @@ function onWindowPointerUp(e: PointerEvent) {
 }
 
 function onWindowPointerCancel() {
+  // 同 onWindowBlur：后端在跟踪的拖拽以系统按键状态为准，网页侧的事件丢失不算取消。
+  if (dragSession) return;
   abortDrag();
 }
 
 function onWindowBlur() {
+  // 跨窗口拖拽由后端跟踪到松手为止：拖出窗口后弹出的新窗口等都会抢焦点，失焦
+  // 不取消。普通拖拽（未启用 crossWindow）失焦即取消。
+  if (dragSession) return;
   abortDrag();
 }
 
@@ -414,8 +633,33 @@ onMounted(() => {
   window.addEventListener("pointerup", onWindowPointerUp);
   window.addEventListener("pointercancel", onWindowPointerCancel);
   window.addEventListener("blur", onWindowBlur);
+  // 后端的拖拽会话事件：松手判定与"会话过期/被终止"通知。本窗口的每条标签栏都会
+  // 收到，但只有发起了拖拽的那条会响应（其余的按自身状态忽略）。
+  if (props.crossWindow) {
+    const track = (un: Promise<UnlistenFn>) =>
+      un
+        .then((fn) => {
+          if (disposed) fn();
+          else unlistensBackend.push(fn);
+        })
+        .catch((e) => console.error("订阅拖拽会话事件失败:", e));
+    void track(
+      listen<TabDragReleasePayload>(windowsApi.TAB_DRAG_RELEASE_EVENT, (e) =>
+        onDragRelease(e.payload),
+      ),
+    );
+    void track(
+      listen(windowsApi.TAB_DRAG_CANCEL_EVENT, () => {
+        if (dragPointer?.active) abortDrag();
+      }),
+    );
+  }
 });
 onBeforeUnmount(() => {
+  disposed = true;
+  for (const un of unlistensBackend.splice(0)) un();
+  pendingOutside = null;
+  endCrossWindowDrag();
   window.removeEventListener("click", onWindowClick);
   window.removeEventListener("keydown", onWindowKeydown);
   window.removeEventListener("keydown", onDragKeydown, true);

@@ -6,6 +6,7 @@
 //! 命令的完整列表在 [`register_handlers`] 中通过 `generate_handler!` 宏注册。
 
 pub mod ai;
+pub mod audit;
 pub mod backup;
 pub mod config_sync;
 pub mod config;
@@ -86,6 +87,13 @@ pub fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wr
         crate::commands::monitor::monitor_stop,
         // output log（终端输出日志落盘）
         crate::commands::output_log::open_logs_dir,
+        // audit（日志审计：操作记录 + 会话日志文件）
+        crate::commands::audit::audit_list,
+        crate::commands::audit::audit_targets,
+        crate::commands::audit::audit_clear,
+        crate::commands::audit::audit_export,
+        crate::commands::audit::audit_log_files,
+        crate::commands::audit::audit_log_read,
         // zmodem（rz/sz 无父窗口原生对话框，规避光标消失）
         crate::commands::zmodem::zmodem_pick_files,
         crate::commands::zmodem::zmodem_save_file,
@@ -94,6 +102,7 @@ pub fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wr
         crate::commands::sftp::sftp_list,
         crate::commands::sftp::sftp_stat,
         crate::commands::sftp::sftp_pwd,
+        crate::commands::sftp::sftp_read,
         crate::commands::sftp::sftp_mkdir,
         crate::commands::sftp::sftp_rename,
         crate::commands::sftp::sftp_remove,
@@ -209,5 +218,15 @@ pub fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wr
         crate::commands::system::reveal_in_folder,
         crate::commands::system::open_external_url,
         crate::commands::system::tray_is_active,
+        // windows（多窗口：标签拖出为独立窗口 / 跨窗口移动 / 整个应用的退出）
+        crate::windows::tab_drag_begin,
+        crate::windows::tab_drag_end,
+        crate::windows::tab_drag_release,
+        crate::windows::tab_detach,
+        crate::windows::tab_transfer,
+        crate::windows::tab_adopted,
+        crate::windows::window_take_handoff,
+        crate::windows::app_active_sessions,
+        crate::windows::app_exit,
     ])
 }

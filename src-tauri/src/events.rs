@@ -5,7 +5,7 @@
 //! 字段名为驼峰式（如 `sessionId` 而不是 `session_id`），符合前端编码惯例。
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 // ===========================================================================
 // 事件名常量
@@ -578,6 +578,38 @@ where
 {
     if let Err(e) = app.emit(event, payload) {
         log::warn!("发送事件 `{}` 失败: {}", event, e);
+    }
+}
+
+/// 向"最近获得焦点的窗口"发送事件；没有焦点记录时退回广播。
+///
+/// 给**用户看的全局弹窗**用（SSH 二次认证挑战、主机公钥确认、MCP 执行确认）：
+/// 多窗口下它们只应出现在用户当前操作的那个窗口，而不是每个窗口各弹一份。
+/// 单窗口时焦点窗口恒为 main，行为与广播相同。
+///
+/// # 类型参数
+/// - `T`: payload 类型，必须可序列化且可克隆。
+pub fn emit_focused<T>(app: &AppHandle, event: &str, payload: T)
+where
+    T: Serialize + Clone,
+{
+    if let Err(e) = emit_focused_result(app, event, payload) {
+        log::warn!("发送事件 `{}` 失败: {}", event, e);
+    }
+}
+
+/// [`emit_focused`] 的可失败版本：发送失败时把错误交给调用方（需要据此回滚
+/// 已登记的待确认项时用，见 `mcp::approval`）。
+pub fn emit_focused_result<T>(app: &AppHandle, event: &str, payload: T) -> tauri::Result<()>
+where
+    T: Serialize + Clone,
+{
+    let target = app
+        .try_state::<crate::windows::MultiWindow>()
+        .and_then(|multi| multi.focused_window(app));
+    match target {
+        Some(label) => app.emit_to(label.as_str(), event, payload),
+        None => app.emit(event, payload),
     }
 }
 

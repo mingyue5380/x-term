@@ -1,0 +1,77 @@
+From: X-Term maintainers
+Subject: [PATCH] russh 0.45.0: CHANNEL_SUCCESS/FAILURE 用对端视角的 channel 号回包
+
+对 keepalive@openssh.com 及未知 channel 请求回包时，原实现写入的是客户端视角的
+channel 号。x/crypto/ssh 服务端（如 JumpServer koko）按自己的 localId 匹配响应，
+匹配不到会报 invalid channel 并关闭整条连接。改为查表取 recipient_channel，
+并把 ChannelParams.recipient_channel 放开到 crate 内可见。
+
+对应上游：#662（6244a1c3，2026-03-17）已修，升级后本补丁可删。
+回归测试：补丁 0006 里的 keepalive_on_confirmed_channel_is_answered_with_recipient_id。
+---
+diff --git a/src/client/encrypted.rs b/src/client/encrypted.rs
+index 8f66078..f4e41ea 100644
+--- a/src/client/encrypted.rs
++++ b/src/client/encrypted.rs
+@@ -596,14 +596,23 @@ impl Session {
+                         let wants_reply = r.read_byte().map_err(crate::Error::from)?;
+                         if wants_reply == 1 {
+                             if let Some(ref mut enc) = self.common.encrypted {
+-                                trace!(
+-                                    "Received channel keep alive message: {:?}",
+-                                    std::str::from_utf8(req),
+-                                );
++                                // 回包必须用该 channel 的 recipient_channel
++                                // （服务端视角的 id），而不是请求里的 channel_num
++                                // （客户端视角的 id）。x/crypto/ssh 服务端收到
++                                // CHANNEL_SUCCESS 时按 localId 查 channel，用客户端
++                                // id 回包会匹配不到 → "invalid channel" 错误 →
++                                // 整个连接被关闭（JumpServer koko 挂机 30 秒断线
++                                // 的根因；russh 的 channel id 从 1 起分配，客户端
++                                // id 与服务端 localId 通常不一致）。
++                                let recipient = enc
++                                    .channels
++                                    .get(&channel_num)
++                                    .map(|c| c.recipient_channel)
++                                    .unwrap_or(channel_num.0);
+                                 self.common.wants_reply = false;
+                                 push_packet!(enc.write, {
+                                     enc.write.push(msg::CHANNEL_SUCCESS);
+-                                    enc.write.push_u32_be(channel_num.0)
++                                    enc.write.push_u32_be(recipient);
+                                 });
+                             }
+                         } else {
+@@ -615,10 +624,18 @@ impl Session {
+                         let wants_reply = r.read_byte().map_err(crate::Error::from)?;
+                         if wants_reply == 1 {
+                             if let Some(ref mut enc) = self.common.encrypted {
++                                // 与 keepalive 同理：CHANNEL_FAILURE 也必须回
++                                // 服务端视角的 recipient_channel，否则服务端按
++                                // localId 匹配不到响应而关闭连接。
++                                let recipient = enc
++                                    .channels
++                                    .get(&channel_num)
++                                    .map(|c| c.recipient_channel)
++                                    .unwrap_or(channel_num.0);
+                                 self.common.wants_reply = false;
+                                 push_packet!(enc.write, {
+                                     enc.write.push(msg::CHANNEL_FAILURE);
+-                                    enc.write.push_u32_be(channel_num.0)
++                                    enc.write.push_u32_be(recipient)
+                                 })
+                             }
+                         }
+diff --git a/src/lib.rs b/src/lib.rs
+index accfaeb..23a3880 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -513,7 +513,7 @@ impl Display for ChannelId {
+ /// The parameters of a channel.
+ #[derive(Debug)]
+ pub(crate) struct ChannelParams {
+-    recipient_channel: u32,
++    pub(crate) recipient_channel: u32,
+     sender_channel: ChannelId,
+     recipient_window_size: u32,
+     sender_window_size: u32,

@@ -139,6 +139,7 @@ pub async fn db_connect(profile_id: String, state: State<'_, AppState>) -> AppRe
             let conn_id = uuid::Uuid::new_v4().to_string();
             state.db_conns.lock().insert(conn_id.clone(), conn_obj);
             log::info!("[db_connect] SQLite 已连接: {path}");
+            audit_db_connected(&state, &conn_id, &format!("SQLite {path}"), "sqlite");
             return Ok(conn_id);
         }
     }
@@ -229,8 +230,75 @@ pub async fn db_connect(profile_id: String, state: State<'_, AppState>) -> AppRe
     // 4. 登记。
     let conn_id = uuid::Uuid::new_v4().to_string();
     state.db_conns.lock().insert(conn_id.clone(), conn_obj);
+    audit_db_connected(
+        &state,
+        &conn_id,
+        &profile.name,
+        crate::database::normalize_kind(&profile.kind),
+    );
 
     Ok(conn_id)
+}
+
+/// 审计：数据库连接建立。同时登记连接的显示名——之后的 SQL 审计靠它把连接 id
+/// 换成可读的目标名（见 [`crate::audit::set_target_label`]）。
+fn audit_db_connected(state: &AppState, conn_id: &str, name: &str, kind: &str) {
+    use crate::audit::{self, category, Event};
+    audit::set_target_label("db", conn_id, name);
+    audit::record(
+        state,
+        Event {
+            category: category::SECURITY,
+            source: "sql-console".into(),
+            action: "db_connect".into(),
+            target: name.to_string(),
+            summary: format!("连接数据库 {name}（{kind}）"),
+            detail: serde_json::json!({ "connId": conn_id, "kind": kind }),
+            result: "ok",
+            approval: None,
+            duration_ms: None,
+        },
+    );
+}
+
+/// 审计：SQL 控制台里的一条语句（只留存开头部分，见 [`crate::audit`]）。
+///
+/// `approval` / `result` 区分三种情形：正常执行（ok / error）、被只读模式拦截
+/// （blocked / rejected）、切换当前库（use_database）。
+#[allow(clippy::too_many_arguments)]
+fn audit_sql(
+    state: &AppState,
+    conn_id: &str,
+    sql: &str,
+    action: &str,
+    result: &'static str,
+    approval: Option<&'static str>,
+    error: Option<String>,
+    elapsed_ms: u64,
+    rows: usize,
+    affected: u64,
+) {
+    use crate::audit::{self, category, Event};
+    audit::record(
+        state,
+        Event {
+            category: category::SQL,
+            source: "sql-console".into(),
+            action: action.into(),
+            target: audit::target_or("db", conn_id),
+            summary: sql.to_string(),
+            detail: serde_json::json!({
+                "sql": sql,
+                "error": error,
+                "elapsedMs": elapsed_ms,
+                "rows": rows,
+                "affected": affected,
+            }),
+            result,
+            approval,
+            duration_ms: if elapsed_ms > 0 { Some(elapsed_ms) } else { None },
+        },
+    );
 }
 
 /// 解析 SSH 隧道所需的会话配置与凭据（MySQL / PG 共用）。
@@ -265,6 +333,26 @@ pub async fn db_disconnect(conn_id: String, state: State<'_, AppState>) -> AppRe
         .remove(&conn_id)
         .ok_or_else(|| AppError::NotFound(format!("DB 连接 {conn_id} 不存在")))?;
     conn_obj.close().await;
+    // 审计：断开连接（目标名在注销登记之前取）。
+    {
+        use crate::audit::{self, category, Event};
+        let target = audit::target_or("db", &conn_id);
+        audit::clear_target_label("db", &conn_id);
+        audit::record(
+            &state,
+            Event {
+                category: category::SECURITY,
+                source: "sql-console".into(),
+                action: "db_disconnect".into(),
+                target: target.clone(),
+                summary: format!("断开数据库连接 {target}"),
+                detail: serde_json::json!({ "connId": conn_id }),
+                result: "ok",
+                approval: None,
+                duration_ms: None,
+            },
+        );
+    }
     Ok(())
 }
 
@@ -286,7 +374,25 @@ pub async fn db_use_database(
         .get(&conn_id)
         .cloned()
         .ok_or_else(|| AppError::NotFound(format!("DB 连接 {conn_id} 不存在")))?;
-    conn_obj.use_database(database.as_deref()).await?;
+    // 审计：切换当前库（之后这条连接上的语句都落在新库上）。
+    let result = conn_obj.use_database(database.as_deref()).await;
+    let use_sql = match database.as_deref() {
+        Some(db) => format!("USE `{db}`"),
+        None => "USE（恢复默认库）".to_string(),
+    };
+    audit_sql(
+        &state,
+        &conn_id,
+        &use_sql,
+        "use_database",
+        if result.is_ok() { "ok" } else { "error" },
+        None,
+        result.as_ref().err().map(|e| e.to_string()),
+        0,
+        0,
+        0,
+    );
+    result?;
     Ok(())
 }
 
@@ -480,6 +586,18 @@ pub async fn db_exec_sql(
             return Ok(());
         };
         let set_res = conn_obj.use_database(Some(use_db.as_str())).await;
+        audit_sql(
+            &state,
+            &conn_id,
+            &sql,
+            "use_database",
+            if set_res.is_ok() { "ok" } else { "error" },
+            None,
+            set_res.as_ref().err().map(|e| e.to_string()),
+            0,
+            0,
+            0,
+        );
         let event = match set_res {
             Ok(()) => {
                 log::info!("[db_exec_sql] USE 切换当前库: {}", use_db);
@@ -511,6 +629,18 @@ pub async fn db_exec_sql(
     if read_only {
         if let Err(e) = enforce_read_only(&sql, conn_obj.kind()) {
             log::info!("[db_exec_sql] 只读模式拦截: query_id={}, {}", query_id, e);
+            audit_sql(
+                &state,
+                &conn_id,
+                &sql,
+                "exec_sql",
+                "rejected",
+                Some(crate::audit::approval::BLOCKED),
+                Some(e.to_string()),
+                0,
+                0,
+                0,
+            );
             let event = DbQueryResultEvent {
                 query_id,
                 columns: Vec::new(),
@@ -536,6 +666,25 @@ pub async fn db_exec_sql(
         elapsed_ms,
         if res.is_ok() { "ok" } else { "err" }
     );
+    // 审计：SQL 控制台里执行的每一条语句（先于下面的 match 取结果，match 会消费 res）。
+    {
+        let (rows, affected) = res
+            .as_ref()
+            .map(|qr| (qr.rows.len(), qr.affected))
+            .unwrap_or((0, 0));
+        audit_sql(
+            &state,
+            &conn_id,
+            &sql,
+            "exec_sql",
+            if res.is_ok() { "ok" } else { "error" },
+            None,
+            res.as_ref().err().map(|e| e.to_string()),
+            elapsed_ms,
+            rows,
+            affected,
+        );
+    }
 
     let event = match res {
         Ok(qr) => DbQueryResultEvent {
@@ -710,6 +859,8 @@ pub async fn db_execute_script(
     let kind = conn_obj.kind();
     let stmts = crate::database::script_split::split_sql_script(&script, kind);
     let mut out = Vec::with_capacity(stmts.len());
+    // 审计用：记下是被只读模式拦下的（与执行失败区分开）。
+    let mut blocked_by_readonly: Option<String> = None;
     for stmt in stmts {
         // USE 拦截（与 db_exec_sql 一致）：MySQL 预处理协议执行 USE 必报 1295，
         // 且只读模式下 USE 属纯切库无副作用，先行放行由句柄层统一处理。
@@ -737,6 +888,7 @@ pub async fn db_execute_script(
         // 只读校验（与 db_exec_sql 同一规则）。
         if read_only {
             if let Err(e) = enforce_read_only(&stmt.sql, kind) {
+                blocked_by_readonly = Some(e.to_string());
                 out.push(ScriptStmtResult {
                     line: stmt.line,
                     sql_preview: preview(&stmt.sql),
@@ -765,7 +917,64 @@ pub async fn db_execute_script(
             }
         }
     }
+    audit_sql_script(&state, &conn_id, &out, blocked_by_readonly.as_deref(), read_only);
     Ok(out)
+}
+
+/// 审计：SQL 控制台里执行了一个脚本（见 [`crate::audit`]）。
+///
+/// 整个脚本记一条——脚本可能有上千条语句；每条语句的预览与影响行数放进详情
+/// （最多前 200 条）。结果三分：被只读模式拦截（rejected / blocked）、有语句
+/// 执行失败（error）、全部成功（ok）。
+fn audit_sql_script(
+    state: &AppState,
+    conn_id: &str,
+    results: &[ScriptStmtResult],
+    blocked_by_readonly: Option<&str>,
+    read_only: bool,
+) {
+    use crate::audit::{self, category, Event};
+    let total = results.len();
+    let first_error_line = results.iter().find(|r| r.error.is_some()).map(|r| r.line);
+    let (result, approval): (&'static str, Option<&'static str>) =
+        match (blocked_by_readonly, first_error_line) {
+            (Some(_), _) => ("rejected", Some(audit::approval::BLOCKED)),
+            (None, Some(_)) => ("error", None),
+            (None, None) => ("ok", None),
+        };
+    let first = results
+        .first()
+        .map(|r| r.sql_preview.as_str())
+        .unwrap_or("");
+    audit::record(
+        state,
+        Event {
+            category: category::SQL,
+            source: "sql-console".into(),
+            action: "execute_script".into(),
+            target: audit::target_or("db", conn_id),
+            summary: format!("执行脚本（{total} 条语句）：{first}"),
+            detail: serde_json::json!({
+                "statementCount": total,
+                "readOnly": read_only,
+                "blockedReason": blocked_by_readonly,
+                "firstErrorLine": first_error_line,
+                "statements": results
+                    .iter()
+                    .take(200)
+                    .map(|r| serde_json::json!({
+                        "line": r.line,
+                        "sql": r.sql_preview,
+                        "affected": r.affected,
+                        "error": r.error,
+                    }))
+                    .collect::<Vec<_>>(),
+            }),
+            result,
+            approval,
+            duration_ms: None,
+        },
+    );
 }
 
 /// 语句预览（前 200 字符）。

@@ -1,23 +1,26 @@
 <!--
   Settings.vue — 应用设置视图
 
-  两个 Tab：
-  1. 终端：主题 / 字体 / 字号 / 行高 / 滚屏 / 选中复制 / 启用WebGL / SSH 空闲断开时间 / SSH 保活间隔 / SSH 连接超时
-  2. AI 助手（BYOK 多模型）：管理 provider 列表、设置激活模型
+  布局：左侧竖排分组导航 + 右侧内容区。当前分节同步到 ?tab=，可从别处深链
+  （如 AI 面板未配置模型时跳到「AI › 模型」）。
+  - 常规：窗口与托盘 / 终端 / 快捷命令 / 快捷键 / 安全 / 数据迁移 / 配置同步
+  - AI：模型 / 智能体 / 技能 / MCP 客户端（独立组件，见 components/settings/）
+  - 关于：单独一组，固定在导航底部
 
   所有改动通过 settingsStore.save() 持久化；主题切换同时切换 document.documentElement 的 'dark' class。
 -->
 <script setup lang="ts">
 import { computed, h, onMounted, reactive, ref, watch } from "vue";
-import { onBeforeRouteLeave } from "vue-router";
+import { onBeforeRouteLeave, useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
-import type { FormInstance, FormRules, TabsInstance } from "element-plus";
 import HelpTip from "@/components/HelpTip.vue";
 import PageHeader from "@/components/PageHeader.vue";
 import AboutPanel from "@/components/AboutPanel.vue";
+import AiModelsSection from "@/components/settings/AiModelsSection.vue";
+import AiAgentSection from "@/components/settings/AiAgentSection.vue";
+import SkillsSection from "@/components/settings/SkillsSection.vue";
+import McpClientSection from "@/components/settings/McpClientSection.vue";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { setWorkspaceDir } from "@/api/ai";
-import { aiDefaultCommandWhitelist } from "@/api/db";
 import * as backupApi from "@/api/backup";
 import * as syncApi from "@/api/configSync";
 import type { ConfigSyncView } from "@/api/configSync";
@@ -32,11 +35,9 @@ import { useVaultStore } from "@/stores/vault";
 import { useMcpStore } from "@/stores/mcp";
 import { TERMINAL_COLOR_SCHEMES, defaultSchemeFor } from "@/utils/terminalThemes";
 import { errorMessage } from "@/utils/error";
-import { ProviderKind, PROVIDER_DEFAULTS } from "@/api/types";
 import {
   APP_SHORTCUT_METAS,
-  RUN_MODE_OPTIONS,
-  SQL_MODE_OPTIONS,
+  defaultAuditSettings,
   DESKTOP_CLIENT_MODE_OPTIONS,
   defaultAppShortcuts,
 } from "@/api/types";
@@ -45,30 +46,82 @@ import type {
   AppShortcutAction,
   ConfigSyncSettings,
   AppShortcuts,
-  ProviderConfig,
-  ProviderKind as ProviderKindType,
   ShortcutCommand,
   TerminalSettings,
-  ToolRunMode,
 } from "@/api/types";
 
 const settings = useSettingsStore();
 const updater = useUpdateStore();
 const vaultStore = useVaultStore();
 const mcpStore = useMcpStore();
-const activeTab = ref<
+const route = useRoute();
+const router = useRouter();
+
+/** 设置分节标识（同时是 ?tab= 深链参数的取值）。 */
+type SettingsTab =
   | "general"
   | "terminal"
   | "shortcuts"
   | "appShortcuts"
-  | "ai"
   | "security"
   | "dataMigration"
   | "configSync"
-  | "about"
->("terminal");
-/** Tab 容器实例（切换 Tab 时把内容区滚动回顶部）。 */
-const tabsRef = ref<TabsInstance | null>(null);
+  | "aiModels"
+  | "aiAgent"
+  | "aiSkills"
+  | "aiMcp"
+  | "about";
+
+/** 左侧分组导航：常规 / AI 两组自上而下排；「关于」单独一组固定在导航底部。 */
+const navGroups: { label: string; items: { key: SettingsTab; label: string }[] }[] = [
+  {
+    label: "常规",
+    items: [
+      { key: "general", label: "窗口与托盘" },
+      { key: "terminal", label: "终端" },
+      { key: "shortcuts", label: "快捷命令" },
+      { key: "appShortcuts", label: "快捷键" },
+      { key: "security", label: "安全" },
+      { key: "dataMigration", label: "数据迁移" },
+      { key: "configSync", label: "配置同步" },
+    ],
+  },
+  {
+    label: "AI",
+    items: [
+      { key: "aiModels", label: "模型" },
+      { key: "aiAgent", label: "智能体" },
+      { key: "aiSkills", label: "技能" },
+      { key: "aiMcp", label: "MCP 客户端" },
+    ],
+  },
+];
+const navFooter: { key: SettingsTab; label: string } = { key: "about", label: "关于" };
+const ALL_TABS: readonly string[] = [
+  ...navGroups.flatMap((g) => g.items.map((i) => i.key)),
+  navFooter.key,
+];
+
+/** 进入设置页的默认分节（未带 ?tab= 或参数非法时）。 */
+const DEFAULT_TAB: SettingsTab = "terminal";
+
+/** 把 ?tab= 参数解析为分节标识；非法或缺省回退默认分节。 */
+function asTab(v: unknown): SettingsTab {
+  return typeof v === "string" && ALL_TABS.includes(v) ? (v as SettingsTab) : DEFAULT_TAB;
+}
+
+const activeTab = ref<SettingsTab>(asTab(route.query.tab));
+// 同一路由内 query 变化（深链 / 前进后退）时同步分节。query 被清空（如已在设置页
+// 时再点一次导航栏「设置」）则保持当前分节，不把人踢回默认页。
+watch(
+  () => route.query.tab,
+  (v) => {
+    const tab = asTab(v);
+    if (v !== undefined && tab !== activeTab.value) activeTab.value = tab;
+  },
+);
+/** 内容区元素（切换分节时滚动回顶部）。 */
+const contentRef = ref<HTMLElement | null>(null);
 
 // --- 关于 / 更新 -----------------------------------------------------------
 
@@ -77,8 +130,11 @@ watch(activeTab, (tab) => {
   if (tab === "about") loadAbout();
   if (tab === "dataMigration" || tab === "configSync") void vaultStore.refresh();
   if (tab === "configSync") void loadSync();
-  // 切换 Tab 后回到内容区顶部，避免停留在上个 Tab 的滚动位置。
-  tabsRef.value?.$el.querySelector(".el-tabs__content")?.scrollTo(0, 0);
+  // 切换分节后回到内容区顶部，避免停留在上个分节的滚动位置。
+  contentRef.value?.scrollTo(0, 0);
+  // 当前分节同步到地址栏，便于刷新 / 深链回到同一处（replace：不为每次切换堆积
+  // 历史记录；同一路由内只改 query 不会触发下方 onBeforeRouteLeave 的离开确认）。
+  if (route.query.tab !== tab) void router.replace({ query: { tab } }).catch(() => {});
 });
 async function loadAbout() {
   await updater.loadInfo();
@@ -237,229 +293,6 @@ const ENCODING_OPTIONS: { label: string; value: string }[] = [
   { label: "EUC-KR（韩文）", value: "euc-kr" },
 ];
 
-// 添加/编辑 provider 弹窗
-const providerDialogVisible = ref(false);
-const providerFormRef = ref<FormInstance>();
-/** 编辑模式：正在编辑的 provider 下标；null 表示新增。 */
-const editingIndex = ref<number | null>(null);
-const providerForm = reactive<{
-  kind: ProviderKindType;
-  baseUrl: string;
-  apiKey: string;
-  model: string;
-  maxOutput: number;
-  contextWindow: number;
-  maxToolCalls: number;
-  temperature: number | null;
-  connectTimeoutSecs: number;
-  readTimeoutSecs: number;
-  multimodal: boolean;
-}>({
-  kind: ProviderKind.OpenAi,
-  baseUrl: defaultBaseUrl(ProviderKind.OpenAi),
-  apiKey: "",
-  model: "",
-  maxOutput: PROVIDER_DEFAULTS.maxOutput,
-  contextWindow: PROVIDER_DEFAULTS.contextWindow,
-  maxToolCalls: PROVIDER_DEFAULTS.maxToolCalls,
-  temperature: null,
-  connectTimeoutSecs: PROVIDER_DEFAULTS.connectTimeoutSecs,
-  readTimeoutSecs: PROVIDER_DEFAULTS.readTimeoutSecs,
-  multimodal: false,
-});
-
-const providerRules: FormRules = {
-  kind: [{ required: true, message: "请选择类型", trigger: "change" }],
-  baseUrl: [{ required: false }],
-  apiKey: [{ required: true, message: "请输入 API Key", trigger: "blur" }],
-  model: [{ required: true, message: "请输入模型名", trigger: "blur" }],
-  maxOutput: [
-    { required: true, message: "请输入最大输出", trigger: "blur" },
-    { type: "number", min: 1, max: 1000000, message: "1 ~ 1000000", trigger: "blur" },
-  ],
-  contextWindow: [
-    { required: true, message: "请输入上下文大小", trigger: "blur" },
-    { type: "number", min: 1, max: 10000000, message: "1 ~ 10000000", trigger: "blur" },
-  ],
-  maxToolCalls: [
-    { required: true, message: "请输入工具调用数", trigger: "blur" },
-    { type: "number", min: 1, max: 1000, message: "1 ~ 1000", trigger: "blur" },
-  ],
-  temperature: [
-    { type: "number", min: 0, max: 2, message: "0 ~ 2（留空则不发送）", trigger: "blur" },
-  ],
-  connectTimeoutSecs: [
-    { required: true, message: "请输入建连超时", trigger: "blur" },
-    { type: "number", min: 1, max: 3600, message: "1 ~ 3600 秒", trigger: "blur" },
-  ],
-  readTimeoutSecs: [
-    { required: true, message: "请输入读取超时", trigger: "blur" },
-    { type: "number", min: 1, max: 3600, message: "1 ~ 3600 秒", trigger: "blur" },
-  ],
-};
-
-// ProviderKind 选项
-const providerKindOptions: { value: ProviderKindType; label: string }[] = [
-  { value: ProviderKind.OpenAi, label: "OpenAI" },
-  { value: ProviderKind.DeepSeek, label: "DeepSeek" },
-  { value: ProviderKind.Zhipu, label: "智谱 (Zhipu)" },
-  { value: ProviderKind.Ollama, label: "Ollama" },
-  { value: ProviderKind.OpenAiCompatible, label: "OpenAI 兼容" },
-];
-
-function defaultBaseUrl(kind: ProviderKindType): string {
-  switch (kind) {
-    case ProviderKind.OpenAi:
-      return "https://api.openai.com/v1";
-    case ProviderKind.DeepSeek:
-      return "https://api.deepseek.com/v1";
-    case ProviderKind.Zhipu:
-      return "https://open.bigmodel.cn/api/paas/v4";
-    case ProviderKind.Ollama:
-      return "http://localhost:11434/v1";
-    case ProviderKind.OpenAiCompatible:
-    default:
-      return "";
-  }
-}
-
-function kindLabel(kind: string): string {
-  return providerKindOptions.find((o) => o.value === kind)?.label ?? kind;
-}
-
-// 当切换 provider 类型时，如果 baseUrl 为空或仍是上一个默认值，则自动填新默认值
-function onProviderKindChange(kind: ProviderKindType) {
-  const prev = providerForm.baseUrl;
-  // 若为空，或是任一已知默认值（即用户未自定义），自动更新
-  const allDefaults = new Set(providerKindOptions.map((o) => defaultBaseUrl(o.value)));
-  if (!prev || allDefaults.has(prev)) {
-    providerForm.baseUrl = defaultBaseUrl(kind);
-  }
-}
-
-function openProviderDialog() {
-  editingIndex.value = null;
-  providerForm.kind = ProviderKind.OpenAi;
-  providerForm.baseUrl = defaultBaseUrl(ProviderKind.OpenAi);
-  providerForm.apiKey = "";
-  providerForm.model = "";
-  providerForm.maxOutput = PROVIDER_DEFAULTS.maxOutput;
-  providerForm.contextWindow = PROVIDER_DEFAULTS.contextWindow;
-  providerForm.maxToolCalls = PROVIDER_DEFAULTS.maxToolCalls;
-  providerForm.temperature = null;
-  providerForm.connectTimeoutSecs = PROVIDER_DEFAULTS.connectTimeoutSecs;
-  providerForm.readTimeoutSecs = PROVIDER_DEFAULTS.readTimeoutSecs;
-  providerForm.multimodal = false;
-  providerDialogVisible.value = true;
-}
-
-/** 编辑已有 provider：回填表单（apiKey 为明文，方便修改）。 */
-function openEditProvider(p: ProviderConfig, index: number) {
-  editingIndex.value = index;
-  providerForm.kind = p.kind;
-  providerForm.baseUrl = p.baseUrl;
-  providerForm.apiKey = p.apiKey;
-  providerForm.model = p.model;
-  providerForm.maxOutput = p.maxOutput ?? PROVIDER_DEFAULTS.maxOutput;
-  providerForm.contextWindow = p.contextWindow ?? PROVIDER_DEFAULTS.contextWindow;
-  providerForm.maxToolCalls = p.maxToolCalls ?? PROVIDER_DEFAULTS.maxToolCalls;
-  providerForm.temperature = p.temperature ?? null;
-  providerForm.connectTimeoutSecs = p.connectTimeoutSecs ?? PROVIDER_DEFAULTS.connectTimeoutSecs;
-  providerForm.readTimeoutSecs = p.readTimeoutSecs ?? PROVIDER_DEFAULTS.readTimeoutSecs;
-  providerForm.multimodal = p.multimodal ?? false;
-  providerDialogVisible.value = true;
-}
-
-async function submitProvider() {
-  if (!providerFormRef.value) return;
-  try {
-    await providerFormRef.value.validate();
-  } catch {
-    return;
-  }
-  const cfg: ProviderConfig = {
-    kind: providerForm.kind,
-    baseUrl: providerForm.baseUrl.trim(),
-    apiKey: providerForm.apiKey.trim(),
-    model: providerForm.model.trim(),
-    maxOutput: providerForm.maxOutput,
-    contextWindow: providerForm.contextWindow,
-    maxToolCalls: providerForm.maxToolCalls,
-    temperature: providerForm.temperature,
-    connectTimeoutSecs: providerForm.connectTimeoutSecs,
-    readTimeoutSecs: providerForm.readTimeoutSecs,
-    multimodal: providerForm.multimodal,
-  };
-  if (editingIndex.value !== null) {
-    // 编辑模式：按下标覆盖。
-    const idx = editingIndex.value;
-    const old = settings.aiProviders[idx];
-    settings.aiProviders[idx] = cfg;
-    // 激活项标识是 `${kind}:${model}`，若编辑后变了则同步更新。
-    if (settings.aiActive === `${old.kind}:${old.model}`) {
-      settings.aiActive = `${cfg.kind}:${cfg.model}`;
-    }
-  } else {
-    // 新增模式：同 kind+model 视为重复，覆盖 apiKey/baseUrl 及参数
-    const idx = settings.aiProviders.findIndex(
-      (p) => p.kind === cfg.kind && p.model === cfg.model,
-    );
-    if (idx >= 0) {
-      settings.aiProviders[idx] = cfg;
-    } else {
-      settings.aiProviders.push(cfg);
-    }
-    // 若尚无激活模型，自动设为激活
-    if (!settings.aiActive) {
-      settings.aiActive = `${cfg.kind}:${cfg.model}`;
-    }
-  }
-  try {
-    await settings.save();
-    ElMessage.success(editingIndex.value !== null ? "已保存修改" : "已添加 provider");
-    providerDialogVisible.value = false;
-  } catch (e) {
-    ElMessage.error("保存失败：" + errorMessage(e));
-  }
-}
-
-async function removeProvider(p: ProviderConfig) {
-  try {
-    await ElMessageBox.confirm(
-      `确定删除 ${kindLabel(p.kind)} / ${p.model} 吗？`,
-      "删除确认",
-      { type: "warning", confirmButtonText: "删除", cancelButtonText: "取消" },
-    );
-  } catch {
-    return;
-  }
-  const key = `${p.kind}:${p.model}`;
-  settings.aiProviders = settings.aiProviders.filter(
-    (x) => !(x.kind === p.kind && x.model === p.model),
-  );
-  if (settings.aiActive === key) {
-    settings.aiActive = settings.aiProviders.length
-      ? `${settings.aiProviders[0].kind}:${settings.aiProviders[0].model}`
-      : null;
-  }
-  try {
-    await settings.save();
-    ElMessage.success("已删除");
-  } catch (e) {
-    ElMessage.error("保存失败：" + errorMessage(e));
-  }
-}
-
-async function setActive(p: ProviderConfig) {
-  settings.aiActive = `${p.kind}:${p.model}`;
-  try {
-    await settings.save();
-    ElMessage.success(`已设为默认模型：${kindLabel(p.kind)} / ${p.model}`);
-  } catch (e) {
-    ElMessage.error("保存失败：" + errorMessage(e));
-  }
-}
-
 // 终端主题切换：实时切换 documentElement 的 dark class（预览效果）
 watch(
   () => termForm.theme,
@@ -616,8 +449,6 @@ onMounted(async () => {
   Object.assign(termForm, settings.terminal);
   termForm.desktopClients = { ...settings.terminal.desktopClients };
   toggleDarkClass(termForm.theme);
-  // 同步 SSH 命令白名单到 textarea 文本（每行一条）。
-  whitelistText.value = settings.sshAgent.commandWhitelist.join("\n");
   // 同步应用快捷键到本地副本。
   Object.assign(appForm, defaultAppShortcuts(), settings.appShortcuts);
   // 检测本机可用的本地 shell（本地终端默认 Shell 下拉）。
@@ -627,19 +458,6 @@ onMounted(async () => {
     /* 检测失败则下拉为空，仅影响展示 */
   }
 });
-
-// --- SSH 智能体：命令白名单编辑 -------------------------------------------
-// 用多行文本编辑：每行一个命令前缀。失焦/保存时同步到 settings store。
-const whitelistText = ref("");
-
-/** SSH 开关（运行模式/终端可视化）切换后立即保存。 */
-async function saveSshSwitches() {
-  try {
-    await settings.save();
-  } catch (e: unknown) {
-    ElMessage.error("保存失败：" + String(e));
-  }
-}
 
 /** 安全开关（启用锁定）切换后立即保存。 */
 async function saveSecuritySwitches() {
@@ -651,6 +469,65 @@ async function saveSecuritySwitches() {
   } catch (e: unknown) {
     ElMessage.error("保存失败：" + String(e));
   }
+}
+
+// --- 日志审计 --------------------------------------------------------------
+/** 保留天数的默认值：输入框被清空时回落到它（否则会把 null 提交给后端导致保存失败）。 */
+const AUDIT_RETENTION_DEFAULT = defaultAuditSettings().retentionDays;
+
+/** 审计分类开关（绑定到 settings.audit 的对应字段）。 */
+const AUDIT_CATEGORY_SWITCHES: {
+  key: "aiTool" | "mcp" | "terminal" | "sql" | "security";
+  label: string;
+  tip: string;
+}[] = [
+  {
+    key: "aiTool",
+    label: "AI 工具调用",
+    tip: "AI 助手执行的工具调用：远程命令、SQL、文件读写、桌面操作。不论执行、拒绝、超时还是被策略拦截都记录。",
+  },
+  {
+    key: "mcp",
+    label: "MCP 调用",
+    tip: "外部 AI 客户端（Claude Desktop、Cursor 等）经 MCP 服务端发起的调用，含来源客户端与审批方式。",
+  },
+  {
+    key: "terminal",
+    label: "终端命令",
+    tip: "在终端里回车执行的每一条命令。注意：命令里若带明文密码，也会被记下来。",
+  },
+  {
+    key: "sql",
+    label: "SQL 执行",
+    tip: "SQL 控制台里执行的语句（含被只读模式拦截的），记录耗时与影响行数。",
+  },
+  {
+    key: "security",
+    label: "安全事件",
+    tip: "保险库的创建 / 解锁 / 锁定、凭据增删改、终端与数据库的连接断开、文件传输、备份导入导出、配置同步、关键设置变更。",
+  },
+];
+
+/** 审计设置改动即时保存（分类开关 / 保留天数）。不弹成功提示，避免连点几个开关时刷屏。 */
+async function saveAuditSettings() {
+  try {
+    await settings.save();
+  } catch (e: unknown) {
+    ElMessage.error("保存失败：" + String(e));
+  }
+}
+
+/**
+ * 「终端输出日志」开关：直接写 store 并保存。
+ * 同时回写终端页表单的本地副本——那份副本要点「应用」才整体写回 store，
+ * 不同步的话下次在终端页点「应用」会把这里刚改的值覆盖回去。
+ */
+function setOutputLog(v: boolean) {
+  settings.setTerminal({ outputLog: v });
+  termForm.outputLog = v;
+  void settings.save().catch(() => {
+    /* 保存失败不阻断开关效果（内存已生效），下次保存会补写 */
+  });
 }
 
 /** 保存「常规」页开关（关闭到托盘）。后端随保存结果创建/移除托盘图标。 */
@@ -850,7 +727,7 @@ function emptySyncForm(): ConfigSyncSettings {
   };
 }
 /** 编辑中的同步配置（点"保存配置"才落盘）。 */
-const gitForm = reactive<ConfigSyncSettings>(emptySyncForm());
+const syncForm = reactive<ConfigSyncSettings>(emptySyncForm());
 /** 新输入的访问令牌 / 同步口令（留空 = 保持不变）。 */
 const syncToken = ref("");
 const syncPassphrase = ref("");
@@ -861,8 +738,8 @@ const syncLastAt = ref<string | null>(null);
 const syncing = ref(false);
 
 function applySyncView(view: ConfigSyncView) {
-  Object.assign(gitForm, emptySyncForm(), view.config);
-  if (!gitForm.branch) gitForm.branch = "main";
+  Object.assign(syncForm, emptySyncForm(), view.config);
+  if (!syncForm.branch) syncForm.branch = "main";
   syncHasToken.value = view.hasToken;
   syncHasPassphrase.value = view.hasPassphrase;
   syncLastAt.value = view.lastSyncAt;
@@ -903,7 +780,7 @@ async function doSyncSave() {
   syncing.value = true;
   try {
     applySyncView(
-      await syncApi.configSyncSave({ ...gitForm }, syncToken.value || undefined, pwd || undefined),
+      await syncApi.configSyncSave({ ...syncForm }, syncToken.value || undefined, pwd || undefined),
     );
     // 仓库配置属于应用设置的一部分：回灌 store，保持前后端一致。
     await settings.load();
@@ -980,116 +857,6 @@ async function doSyncDisconnect() {
     ElMessage.error("断开失败：" + errorMessage(e));
   }
 }
-
-/** 把 SSH 白名单 textarea 文本同步到 store（去空行/去空白）。 */
-async function saveWhitelist() {
-  const list = whitelistText.value
-    .split(/\r?\n/)
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
-  settings.sshAgent.commandWhitelist = list;
-  try {
-    await settings.save();
-    ElMessage.success(`已保存 SSH 白名单（${list.length} 条）`);
-  } catch (e: unknown) {
-    ElMessage.error("保存失败：" + String(e));
-  }
-}
-
-/** 恢复内置默认 SSH 白名单（唯一来源在后端，避免前后端默认值漂移）。 */
-async function resetWhitelist() {
-  try {
-    const defaults = await aiDefaultCommandWhitelist();
-    whitelistText.value = defaults.join("\n");
-  } catch (e: unknown) {
-    ElMessage.error("读取默认白名单失败：" + errorMessage(e));
-  }
-}
-
-// --- SQL 智能体：执行模式开关 --------------------------------------------
-/** SQL 开关（模式/运行模式/可视化）切换后立即保存。 */
-async function saveSqlSwitches() {
-  try {
-    await settings.save();
-  } catch (e: unknown) {
-    ElMessage.error("保存失败：" + String(e));
-  }
-}
-
-/** 运行模式针对各智能体的说明文案（下拉下方显示当前模式的具体行为）。 */
-function runModeDesc(mode: ToolRunMode, agent: "ssh" | "sql"): string {
-  const map: Record<string, Record<ToolRunMode, string>> = {
-    ssh: {
-      manual: "所有命令执行都需人工确认，批准后才执行。",
-      auto: "所有命令自动执行（含 rm/mkfs/dd 等危险命令），完全无人值守，风险自负。",
-      whitelist:
-        "命令落在白名单内且非危险时免确认直接执行，其余（含危险命令）弹人工确认。",
-    },
-    sql: {
-      manual: "所有 SQL 都需人工确认，批准后才执行。",
-      auto: "所有 SQL 自动执行（含 DROP/TRUNCATE 等危险语句），完全无人值守，风险自负。",
-      whitelist:
-        "只读查询（SELECT/SHOW/EXPLAIN 等）免确认直接执行，写操作与危险语句弹人工确认。",
-    },
-  };
-  return map[agent][mode];
-}
-
-/** 运行模式 / SQL 模式当前值的说明（悬浮帮助，随选择动态变化）。 */
-const sshRunModeHint = computed(() => runModeDesc(settings.sshAgent.runMode, "ssh"));
-const sqlRunModeHint = computed(() => runModeDesc(settings.sqlAgent.runMode, "sql"));
-const sqlModeHint = computed(
-  () => SQL_MODE_OPTIONS.find((o) => o.value === settings.sqlAgent.sqlMode)?.desc ?? "",
-);
-
-// --- 本地文件读写：开关 + 工作目录 ----------------------------------------
-/** 文件读写开关切换后立即保存。 */
-async function saveFileAccessSwitch() {
-  try {
-    await settings.save();
-    ElMessage.success(
-      settings.fileAccess.enabled ? "已启用本地文件读写" : "已关闭本地文件读写"
-    );
-  } catch (e: unknown) {
-    ElMessage.error("保存失败：" + String(e));
-  }
-}
-
-/** 为某个助手域选择工作目录（弹系统目录选择器）。 */
-async function pickWorkspaceDir(domain: "ssh" | "db") {
-  const picked = await open({
-    title: `选择${domain === "ssh" ? "终端助手" : "数据库助手"}工作目录`,
-    directory: true,
-    multiple: false,
-  });
-  if (typeof picked !== "string" || !picked) return; // 用户取消
-  try {
-    await setWorkspaceDir(domain, picked);
-    // 回写本地 store 并持久化（settings.json 由后端写入，这里同步前端状态）。
-    settings.fileAccess.workspaceDirs = {
-      ...settings.fileAccess.workspaceDirs,
-      [domain]: picked,
-    };
-    await settings.save();
-    ElMessage.success("工作目录已设置");
-  } catch (e: unknown) {
-    ElMessage.error("设置失败：" + String(e));
-  }
-}
-
-/** 清除某个助手域的工作目录。 */
-async function clearWorkspaceDir(domain: "ssh" | "db") {
-  try {
-    await setWorkspaceDir(domain, "");
-    const dirs = { ...settings.fileAccess.workspaceDirs };
-    delete dirs[domain];
-    settings.fileAccess.workspaceDirs = dirs;
-    await settings.save();
-    ElMessage.success("已清除工作目录");
-  } catch (e: unknown) {
-    ElMessage.error("清除失败：" + String(e));
-  }
-}
 </script>
 
 <template>
@@ -1102,9 +869,58 @@ async function clearWorkspaceDir(domain: "ssh" | "db") {
       :gutter="28"
     />
 
-    <el-tabs v-model="activeTab" ref="tabsRef" class="settings-tabs">
-      <!-- ============ 常规 ============ -->
-      <el-tab-pane label="常规" name="general">
+    <div class="settings-body">
+      <!-- 左侧分组导航：常规 / AI 自上而下排，「关于」单独固定在底部 -->
+      <nav class="settings-nav" aria-label="设置分类">
+        <div v-for="group in navGroups" :key="group.label" class="settings-nav-group">
+          <div class="settings-nav-heading">{{ group.label }}</div>
+          <div role="tablist" aria-orientation="vertical" :aria-label="group.label">
+            <button
+              v-for="item in group.items"
+              :key="item.key"
+              type="button"
+              role="tab"
+              class="settings-nav-item"
+              :class="{ active: activeTab === item.key }"
+              :aria-selected="activeTab === item.key"
+              @click="activeTab = item.key"
+            >
+              <HelpTip v-if="item.key === 'shortcuts'">
+                <span>{{ item.label }}</span>
+                <template #content>
+                  配置终端底部快捷命令栏与全局快捷键。点击按钮或按下快捷键即向当前活动终端发送命令。
+                  <br />支持占位符：<code>{"{host}"}</code>、<code>{"{user}"}</code>、<code>{"{port}"}</code>（按当前会话替换）。
+                </template>
+              </HelpTip>
+              <HelpTip v-else-if="item.key === 'appShortcuts'">
+                <span>{{ item.label }}</span>
+                <template #content>
+                  自定义应用级快捷键。点击右侧输入框开始录制，按下组合键即可绑定；
+                  <b>Esc</b> 取消录制，<b>Backspace</b> 清除当前绑定。冲突会高亮提示。
+                </template>
+              </HelpTip>
+              <span v-else>{{ item.label }}</span>
+            </button>
+          </div>
+        </div>
+        <div class="settings-nav-footer" role="tablist" aria-orientation="vertical">
+          <button
+            type="button"
+            role="tab"
+            class="settings-nav-item"
+            :class="{ active: activeTab === navFooter.key }"
+            :aria-selected="activeTab === navFooter.key"
+            @click="activeTab = navFooter.key"
+          >
+            <span>{{ navFooter.label }}</span>
+          </button>
+        </div>
+      </nav>
+
+      <!-- 右侧内容区：全部分节一次渲染、按当前分节显隐（各分节里未保存的输入不会因切换丢失） -->
+      <div ref="contentRef" class="settings-content">
+      <!-- ============ 常规 › 窗口与托盘 ============ -->
+      <section v-show="activeTab === 'general'" class="settings-section">
         <div class="form-card">
           <div class="card-title">
             <HelpTip content="控制关闭窗口时的行为。开启后点击标题栏关闭按钮只隐藏到系统托盘，终端 / 数据库连接保持，适合长期挂机运维。">窗口与托盘</HelpTip>
@@ -1122,10 +938,10 @@ async function clearWorkspaceDir(domain: "ssh" | "db") {
             右键菜单的「退出 X-Term」，或关闭本开关后再关闭窗口。
           </div>
         </div>
-      </el-tab-pane>
+      </section>
 
-      <!-- ============ 终端 ============ -->
-      <el-tab-pane label="终端" name="terminal">
+      <!-- ============ 常规 › 终端 ============ -->
+      <section v-show="activeTab === 'terminal'" class="settings-section">
         <div class="card-grid">
           <div class="form-card">
             <div class="card-title">外观</div>
@@ -1201,20 +1017,6 @@ async function clearWorkspaceDir(domain: "ssh" | "db") {
 
               <el-form-item label="启用WebGL">
                 <el-switch v-model="termForm.enableWebgl" />
-              </el-form-item>
-
-              <el-form-item>
-                <template #label>
-                  <HelpTip content="把终端输出以可读文本记入 logs 目录（去除颜色码，进度条只留最终状态）。对之后新建的会话生效">
-                    输出日志
-                  </HelpTip>
-                </template>
-                <div class="output-log-row">
-                  <el-switch v-model="termForm.outputLog" />
-                  <el-button size="small" plain :icon="'FolderOpened'" @click="onOpenLogsDir">
-                    打开日志目录
-                  </el-button>
-                </div>
               </el-form-item>
             </el-form>
           </div>
@@ -1349,20 +1151,11 @@ async function clearWorkspaceDir(domain: "ssh" | "db") {
           <el-button type="primary" @click="applyTerminal">应用</el-button>
           <el-button @click="resetTerminal">重置</el-button>
         </div>
-      </el-tab-pane>
+      </section>
 
-      <!-- ============ 快捷命令 / 快捷键 ============ -->
-      <el-tab-pane name="shortcuts">
-        <template #label>
-          <HelpTip>
-            <span>快捷命令</span>
-            <template #content>
-              配置终端底部快捷命令栏与全局快捷键。点击按钮或按下快捷键即向当前活动终端发送命令。
-              <br />支持占位符：<code>{"{host}"}</code>、<code>{"{user}"}</code>、<code>{"{port}"}</code>（按当前会话替换）。
-            </template>
-          </HelpTip>
-        </template>
-          <!-- 快捷命令表：名称 / 命令 / 快捷键 / 分组 / 操作 -->
+      <!-- ============ 常规 › 快捷命令 ============ -->
+      <section v-show="activeTab === 'shortcuts'" class="settings-section">
+        <!-- 快捷命令表：名称 / 命令 / 快捷键 / 分组 / 操作 -->
           <div class="sc-cmd-list">
             <div class="sc-cmd-row sc-cmd-head">
               <div>名称</div>
@@ -1425,20 +1218,11 @@ async function clearWorkspaceDir(domain: "ssh" | "db") {
               保存快捷命令
             </el-button>
           </div>
-      </el-tab-pane>
+      </section>
 
-      <!-- ============ 快捷命令 / 快捷键 ============ -->
-      <el-tab-pane name="appShortcuts">
-        <template #label>
-          <HelpTip>
-            <span>快捷键</span>
-            <template #content>
-              自定义应用级快捷键。点击右侧输入框开始录制，按下组合键即可绑定；
-              <b>Esc</b> 取消录制，<b>Backspace</b> 清除当前绑定。冲突会高亮提示。
-            </template>
-          </HelpTip>
-        </template>
-          <!-- 快捷键表：三列（标题 / 描述 / 快捷键），卡片化表格 -->
+      <!-- ============ 常规 › 快捷键 ============ -->
+      <section v-show="activeTab === 'appShortcuts'" class="settings-section">
+        <!-- 快捷键表：三列（标题 / 描述 / 快捷键），卡片化表格 -->
           <div class="app-shortcut-list">
             <div class="app-shortcut-row app-shortcut-head">
               <div class="sc-col-label">标题</div>
@@ -1551,368 +1335,30 @@ async function clearWorkspaceDir(domain: "ssh" | "db") {
               />
             </div>
           </div>
-      </el-tab-pane>
+      </section>
 
-      <!-- ============ AI 助手 ============ -->
-      <el-tab-pane label="AI 助手" name="ai" class="ai-pane">
-        <div class="form-card no-pad span-full">
-          <div class="table-head">
-            <div class="table-head-left">
-              <span class="table-title">模型列表</span>
-              <span class="table-warn-tip">
-                <el-icon><WarningFilled /></el-icon>
-                AI 数据会上传到所选模型服务，请勿输入敏感信息
-              </span>
-            </div>
-            <el-button size="small" type="primary" plain :icon="'Plus'" @click="openProviderDialog">
-              添加 Provider
-            </el-button>
-          </div>
-          <el-table
-            :data="settings.aiProviders"
-            empty-text="尚未添加任何 provider"
-            max-height="460"
-          >
-            <el-table-column label="模型" min-width="200">
-              <template #default="{ row }">
-                <span class="mono">{{ row.model }}</span>
-                <el-tag v-if="row.multimodal" type="warning" size="small" effect="plain" class="mm-tag">
-                  多模态
-                </el-tag>
-              </template>
-            </el-table-column>
+      <!-- ============ AI › 模型 ============ -->
+      <section v-show="activeTab === 'aiModels'" class="settings-section">
+        <AiModelsSection />
+      </section>
 
-            <el-table-column label="状态" width="90" align="center">
-              <template #default="{ row }">
-                <el-tag
-                  v-if="settings.aiActive === `${row.kind}:${row.model}`"
-                  type="success"
-                  size="small"
-                  effect="dark"
-                >
-                  激活
-                </el-tag>
-                <span v-else class="muted">-</span>
-              </template>
-            </el-table-column>
+      <!-- ============ AI › 智能体 ============ -->
+      <section v-show="activeTab === 'aiAgent'" class="settings-section">
+        <AiAgentSection />
+      </section>
 
-            <el-table-column label="操作" width="240" align="center" fixed="right">
-              <template #default="{ row, $index }">
-                <el-button
-                  size="small"
-                  :type="settings.aiActive === `${row.kind}:${row.model}` ? 'success' : 'primary'"
-                  :disabled="settings.aiActive === `${row.kind}:${row.model}`"
-                  @click="setActive(row)"
-                >
-                  {{ settings.aiActive === `${row.kind}:${row.model}` ? "已激活" : "设为激活" }}
-                </el-button>
-                <el-button size="small" @click="openEditProvider(row, $index)">
-                  编辑
-                </el-button>
-                <el-button size="small" type="danger" @click="removeProvider(row)">
-                  删除
-                </el-button>
-              </template>
-            </el-table-column>
-          </el-table>
-        </div>
+      <!-- ============ AI › 技能 ============ -->
+      <section v-show="activeTab === 'aiSkills'" class="settings-section">
+        <SkillsSection />
+      </section>
 
-        <!-- SSH 智能体配置 -->
-        <div class="form-card">
-          <div class="card-title">
-            <HelpTip content="控制 AI 在 SSH 终端上执行命令的行为：运行模式、白名单、可视化。">SSH 智能体（终端命令执行）</HelpTip>
-          </div>
-          <div class="switch-row">
-            <div class="switch-label">
-              <div>
-                <HelpTip :content="sshRunModeHint">运行模式</HelpTip>
-              </div>
-            </div>
-            <el-select
-              v-model="settings.sshAgent.runMode"
-              style="width: 140px"
-              @change="saveSshSwitches"
-            >
-              <el-option
-                v-for="opt in RUN_MODE_OPTIONS"
-                :key="opt.value"
-                :label="opt.label"
-                :value="opt.value"
-              />
-            </el-select>
-          </div>
-          <div class="switch-row">
-            <div class="switch-label">
-              <div>
-                <HelpTip content="开启后，AI 执行的命令会写入活动终端，命令和输出实时显示在终端窗口（像 AI 在终端里敲命令）。关闭则走后台独立执行，输出只在 AI 面板。">终端可视化执行</HelpTip>
-              </div>
-            </div>
-            <el-switch v-model="settings.sshAgent.terminalVisualization" @change="saveSshSwitches" />
-          </div>
-          <div class="card-title sub">
-            <HelpTip content="允许 AI 在服务器上免确认执行的命令前缀（每行一条）。">命令白名单</HelpTip>
-          </div>
-          <!-- 安全规则：保持直接展示，不收进 tooltip -->
-          <div class="card-desc warn">
-            含元字符（<code>; &amp; | &gt; &lt; ` $()</code>）的命令 永不算白名单内——防止 <code>ls; rm -rf /</code> 绕过
-          </div>
-          <div class="card-desc warn">
-            涉及 <code>.ssh</code>、<code>/etc/shadow</code>、云凭据等敏感路径的命令 永不算白名单内——防止凭据被读进 AI 上下文；危险命令（如 <code>rm -rf /</code>）同样仍需每次确认
-          </div>
-          <el-input
-            v-model="whitelistText"
-            type="textarea"
-            :autosize="{ minRows: 6, maxRows: 16 }"
-            placeholder="每行一个命令前缀，例如：&#10;df&#10;free&#10;ps&#10;systemctl status"
-            style="margin-top: 8px"
-          />
-          <div class="table-actions">
-            <el-button type="primary" @click="saveWhitelist">保存白名单</el-button>
-            <el-button @click="resetWhitelist">恢复默认</el-button>
-          </div>
-        </div>
-
-        <!-- SQL 智能体配置 -->
-        <div class="form-card">
-          <div class="card-title">
-            <HelpTip content="控制 AI 在数据库（MySQL / PostgreSQL）上执行 SQL 的行为：执行模式与运行模式。">SQL 智能体（数据库语句执行）</HelpTip>
-          </div>
-            <div class="switch-row">
-              <div class="switch-label">
-                <div>
-                  <HelpTip :content="sqlRunModeHint">运行模式</HelpTip>
-                </div>
-              </div>
-              <el-select
-                v-model="settings.sqlAgent.runMode"
-                style="width: 140px"
-                @change="saveSqlSwitches"
-              >
-                <el-option
-                  v-for="opt in RUN_MODE_OPTIONS"
-                  :key="opt.value"
-                  :label="opt.label"
-                  :value="opt.value"
-                />
-              </el-select>
-            </div>
-            <div class="switch-row">
-              <div class="switch-label">
-                <div>
-                  <HelpTip content="开启后，AI 执行的 SQL 及其结果回显到 SQL 控制台（命令行模式），就像你手动执行一样。关闭则结果只在 AI 面板。与终端助手的可视化独立设置。">终端可视化执行</HelpTip>
-                </div>
-              </div>
-              <el-switch v-model="settings.sqlAgent.terminalVisualization" @change="saveSqlSwitches" />
-            </div>
-            <div class="switch-row">
-              <div class="switch-label">
-                <div>
-                  <HelpTip :content="sqlModeHint">SQL 执行模式</HelpTip>
-                </div>
-              </div>
-              <el-select
-                v-model="settings.sqlAgent.sqlMode"
-                style="width: 140px"
-                @change="saveSqlSwitches"
-              >
-                <el-option
-                  v-for="opt in SQL_MODE_OPTIONS"
-                  :key="opt.value"
-                  :label="opt.label"
-                  :value="opt.value"
-                />
-              </el-select>
-            </div>
-        </div>
-
-        <!-- 本地文件读写 -->
-        <div class="form-card span-full">
-          <div class="card-title">
-            <HelpTip content="开启后，AI 可在各助手的工作目录内自动读写文件（读取数据文件、导出查询结果为 CSV/SQL 等）。AI 只能访问工作目录及子目录（沙箱），写文件覆盖已有文件仍需人工确认。关闭时 AI 无法访问本地文件。">本地文件读写</HelpTip>
-          </div>
-          <div class="switch-row">
-            <div class="switch-label">
-              <div>
-                <HelpTip content="关闭时 AI 行为与之前完全一致。">启用本地文件读写</HelpTip>
-              </div>
-            </div>
-            <el-switch v-model="settings.fileAccess.enabled" @change="saveFileAccessSwitch" />
-          </div>
-          <template v-if="settings.fileAccess.enabled">
-            <div
-              v-for="d in (['ssh', 'db'] as const)"
-              :key="d"
-              class="workspace-row"
-            >
-              <div class="switch-label">
-                <div>
-                  <HelpTip content="AI 读写文件的根目录（可读写其子目录）。未设置时 AI 无法使用文件工具。">{{ d === "ssh" ? "终端助手" : "数据库助手" }}工作目录</HelpTip>
-                </div>
-              </div>
-              <div class="workspace-picker">
-                <el-tag
-                  class="workspace-path"
-                  :type="settings.fileAccess.workspaceDirs[d] ? 'info' : 'warning'"
-                  effect="plain"
-                  :closable="!!settings.fileAccess.workspaceDirs[d]"
-                  :close-icon="'Delete'"
-                  @close="clearWorkspaceDir(d)"
-                >
-                  <span class="path-text">{{ settings.fileAccess.workspaceDirs[d] ?? "未设置" }}</span>
-                </el-tag>
-                <el-button size="small" :icon="'Folder'" @click="pickWorkspaceDir(d)">
-                  {{ settings.fileAccess.workspaceDirs[d] ? "更改" : "选择目录" }}
-                </el-button>
-              </div>
-            </div>
-          </template>
-        </div>
-
-        <!-- 添加/编辑 Provider 弹窗 -->
-        <el-dialog
-          v-model="providerDialogVisible"
-          :title="editingIndex !== null ? '编辑 Provider' : '添加 Provider'"
-          width="620px"
-          :close-on-click-modal="false"
-        >
-          <el-form
-            ref="providerFormRef"
-            :model="providerForm"
-            :rules="providerRules"
-            label-width="120px"
-            label-position="right"
-          >
-            <el-form-item label="类型" prop="kind">
-              <el-select
-                v-model="providerForm.kind"
-                style="width: 100%"
-                @change="onProviderKindChange"
-              >
-                <el-option
-                  v-for="o in providerKindOptions"
-                  :key="o.value"
-                  :label="o.label"
-                  :value="o.value"
-                />
-              </el-select>
-            </el-form-item>
-
-            <el-form-item label="Base URL" prop="baseUrl">
-              <el-input v-model="providerForm.baseUrl" placeholder="自动填充，可修改" />
-            </el-form-item>
-
-            <el-form-item label="API Key" prop="apiKey">
-              <el-input v-model="providerForm.apiKey" type="password" show-password placeholder="sk-..." />
-            </el-form-item>
-
-            <el-form-item label="Model" prop="model">
-              <el-input v-model="providerForm.model" placeholder="例如 gpt-4o-mini" />
-            </el-form-item>
-
-            <el-form-item label="多模态">
-              <el-switch v-model="providerForm.multimodal" />
-              <span class="muted form-hint">开启后终端助手 / 数据库助手可附带图片提问</span>
-            </el-form-item>
-
-            <el-divider content-position="left">模型参数</el-divider>
-
-            <div class="provider-params-grid">
-              <el-form-item prop="contextWindow">
-                <template #label>
-                  <HelpTip content="tokens，超出部分的历史消息会被裁剪">上下文大小</HelpTip>
-                </template>
-                <el-input-number
-                  v-model="providerForm.contextWindow"
-                  :min="1"
-                  :max="10000000"
-                  :step="4096"
-                  :controls="false"
-                  style="width: 100%"
-                />
-              </el-form-item>
-
-              <el-form-item prop="maxOutput">
-                <template #label>
-                  <HelpTip content="tokens（请求体 max_tokens）">最大输出</HelpTip>
-                </template>
-                <el-input-number
-                  v-model="providerForm.maxOutput"
-                  :min="1"
-                  :max="1000000"
-                  :step="1024"
-                  :controls="false"
-                  style="width: 100%"
-                />
-              </el-form-item>
-
-              <el-form-item prop="maxToolCalls">
-                <template #label>
-                  <HelpTip content="智能体模式单次对话的最大工具调用数">工具调用数</HelpTip>
-                </template>
-                <el-input-number
-                  v-model="providerForm.maxToolCalls"
-                  :min="1"
-                  :max="1000"
-                  :controls="false"
-                  style="width: 100%"
-                />
-              </el-form-item>
-
-              <el-form-item prop="temperature">
-                <template #label>
-                  <HelpTip content="采样温度，留空表示不发送">温度</HelpTip>
-                </template>
-                <el-input-number
-                  v-model="providerForm.temperature"
-                  :min="0"
-                  :max="2"
-                  :step="0.1"
-                  :precision="1"
-                  :controls="false"
-                  placeholder="留空由服务端默认"
-                  style="width: 100%"
-                />
-              </el-form-item>
-
-              <el-form-item prop="connectTimeoutSecs">
-                <template #label>
-                  <HelpTip content="秒，DNS 解析/建连最长等待">建连超时</HelpTip>
-                </template>
-                <el-input-number
-                  v-model="providerForm.connectTimeoutSecs"
-                  :min="1"
-                  :max="3600"
-                  :controls="false"
-                  style="width: 100%"
-                />
-              </el-form-item>
-
-              <el-form-item prop="readTimeoutSecs">
-                <template #label>
-                  <HelpTip content="秒，流式响应间隔最长等待；长思考模型需调大">读取超时</HelpTip>
-                </template>
-                <el-input-number
-                  v-model="providerForm.readTimeoutSecs"
-                  :min="1"
-                  :max="3600"
-                  :controls="false"
-                  style="width: 100%"
-                />
-              </el-form-item>
-            </div>
-          </el-form>
-
-          <template #footer>
-            <el-button @click="providerDialogVisible = false">取消</el-button>
-            <el-button type="primary" @click="submitProvider">
-              {{ editingIndex !== null ? "保存修改" : "添加" }}
-            </el-button>
-          </template>
-        </el-dialog>
-      </el-tab-pane>
+      <!-- ============ AI › MCP 客户端 ============ -->
+      <section v-show="activeTab === 'aiMcp'" class="settings-section">
+        <McpClientSection />
+      </section>
 
       <!-- ============ 安全 ============ -->
-      <el-tab-pane label="安全" name="security">
+      <section v-show="activeTab === 'security'" class="settings-section">
         <div class="form-card">
           <div class="card-title">
             <HelpTip content="凭据保险库用主密码保护所有保存的密码与私钥，解锁状态保存在应用进程内。">保险库与锁定</HelpTip>
@@ -1931,10 +1377,78 @@ async function clearWorkspaceDir(domain: "ssh" | "db") {
             关闭本开关仅隐藏锁定按钮，重启后仍需解锁（主密钥从不落盘）。
           </div>
         </div>
-      </el-tab-pane>
+
+        <div class="form-card">
+          <div class="card-title">
+            <HelpTip content="把 AI 工具调用、外部 MCP 调用、终端命令、SQL 执行和安全事件记入本机的审计库，在「审计」页查看与导出。记录只在本机留存：不进加密备份，也不随配置同步。">日志审计</HelpTip>
+          </div>
+          <div class="switch-row">
+            <div class="switch-label">
+              <div>
+                <HelpTip content="关闭后所有分类都不再记录（已有记录保留）。">启用审计</HelpTip>
+              </div>
+            </div>
+            <el-switch v-model="settings.audit.enabled" @change="saveAuditSettings" />
+          </div>
+          <template v-if="settings.audit.enabled">
+            <div v-for="c in AUDIT_CATEGORY_SWITCHES" :key="c.key" class="switch-row">
+              <div class="switch-label">
+                <div>
+                  <HelpTip :content="c.tip">{{ c.label }}</HelpTip>
+                </div>
+              </div>
+              <el-switch v-model="settings.audit[c.key]" @change="saveAuditSettings" />
+            </div>
+          </template>
+          <div class="card-title sub">
+            <HelpTip content="记录里会包含执行过的命令、SQL 和工具参数（只留存开头部分，密码类字段已打码），仍可能带有敏感信息；按需关闭个别分类。">留存内容</HelpTip>
+          </div>
+          <div class="card-desc warn">
+            命令、SQL 与参数只保留开头 500 个字符，名为 password / token / secret 的字段会被替换为 ***。
+          </div>
+          <div class="card-title sub">保留与清理</div>
+          <div class="switch-row">
+            <div class="switch-label">
+              <div>
+                <HelpTip content="超过这个天数的记录在应用启动后自动清理；0 = 永不清理。">保留天数</HelpTip>
+              </div>
+            </div>
+            <el-input-number
+              v-model="settings.audit.retentionDays"
+              :min="0"
+              :max="3650"
+              :step="30"
+              :value-on-clear="AUDIT_RETENTION_DEFAULT"
+              controls-position="right"
+              style="width: 130px"
+              @change="saveAuditSettings"
+            />
+          </div>
+          <div class="card-title sub">终端输出日志</div>
+          <div class="switch-row">
+            <div class="switch-label">
+              <div>
+                <HelpTip content="开启后，新连接的会话会把屏幕上实际出现的文本记成日志文件（去掉颜色和控制字符，进度条只留最终状态），可在「审计 › 会话日志」里查看。对已经连接的会话不生效。">终端输出日志落盘</HelpTip>
+              </div>
+            </div>
+            <div class="output-log-row">
+              <el-switch
+                :model-value="settings.terminal.outputLog"
+                @update:model-value="setOutputLog($event as boolean)"
+              />
+              <el-button size="small" plain :icon="'FolderOpened'" @click="onOpenLogsDir">
+                打开日志目录
+              </el-button>
+            </div>
+          </div>
+          <div class="table-actions">
+            <el-button :icon="'Tickets'" @click="router.push({ name: 'audit' })">打开审计页</el-button>
+          </div>
+        </div>
+      </section>
 
       <!-- ============ 数据迁移 ============ -->
-      <el-tab-pane label="数据迁移" name="dataMigration">
+      <section v-show="activeTab === 'dataMigration'" class="settings-section">
         <div class="card-grid">
           <!-- 导出 -->
           <div class="form-card">
@@ -1999,33 +1513,33 @@ async function clearWorkspaceDir(domain: "ssh" | "db") {
             </div>
           </div>
         </div>
-      </el-tab-pane>
+      </section>
 
       <!-- ============ 配置同步 ============ -->
-      <el-tab-pane label="配置同步" name="configSync">
+      <section v-show="activeTab === 'configSync'" class="settings-section">
         <div class="card-grid">
           <!-- Git 仓库 -->
           <div class="form-card">
             <div class="card-title">
               <HelpTip content="把会话、数据库连接、凭据（密码/私钥）、TOTP、转发规则、桌面连接、文件账号、应用设置与 MCP 配置加密后同步到一个 Git 仓库，多台设备之间保持一致。需要本机已安装 Git。">Git 仓库</HelpTip>
             </div>
-            <el-form :model="gitForm" label-width="96px" label-position="right" @submit.prevent>
+            <el-form :model="syncForm" label-width="96px" label-position="right" @submit.prevent>
               <el-form-item label="仓库地址">
                 <el-input
-                  v-model="gitForm.repoUrl"
-                  placeholder="https://github.com/user/repo.git 或 git@github.com:user/repo.git"
+                  v-model="syncForm.repoUrl"
+                  placeholder="GitHub / GitLab 等仓库地址，也支持 SSH 或本地裸仓库"
                 />
               </el-form-item>
               <el-form-item label="分支">
-                <el-input v-model="gitForm.branch" placeholder="main" style="width: 200px" />
+                <el-input v-model="syncForm.branch" placeholder="main" style="width: 200px" />
               </el-form-item>
               <el-form-item label="HTTPS 鉴权">
-                <el-radio-group v-model="gitForm.authType">
+                <el-radio-group v-model="syncForm.authType">
                   <el-radio value="token">访问令牌</el-radio>
                   <el-radio value="none">无（公开仓库 / 系统凭据）</el-radio>
                 </el-radio-group>
               </el-form-item>
-              <el-form-item v-if="gitForm.authType === 'token'" label="访问令牌">
+              <el-form-item v-if="syncForm.authType === 'token'" label="访问令牌">
                 <el-input
                   v-model="syncToken"
                   type="password"
@@ -2035,19 +1549,19 @@ async function clearWorkspaceDir(domain: "ssh" | "db") {
               </el-form-item>
               <el-form-item label="提交者">
                 <div class="sync-inline-row">
-                  <el-input v-model="gitForm.gitName" placeholder="名称（默认 X-Term）" />
-                  <el-input v-model="gitForm.gitEmail" placeholder="邮箱（默认 x-term@localhost）" />
+                  <el-input v-model="syncForm.gitName" placeholder="名称（默认 X-Term）" />
+                  <el-input v-model="syncForm.gitEmail" placeholder="邮箱（默认 x-term@localhost）" />
                 </div>
               </el-form-item>
               <el-form-item label="设备名称">
-                <el-input v-model="gitForm.deviceName" placeholder="留空使用主机名（用于分辨是哪台设备同步的）" />
+                <el-input v-model="syncForm.deviceName" placeholder="留空使用主机名（用于分辨是哪台设备同步的）" />
               </el-form-item>
               <el-form-item>
                 <template #label>
                   <HelpTip content="按间隔自动执行一次同步（拉取远端配置并推送本机修改）。需要保险库处于解锁状态，否则该次跳过。">自动同步</HelpTip>
                 </template>
                 <el-input-number
-                  v-model="gitForm.autoSyncMinutes"
+                  v-model="syncForm.autoSyncMinutes"
                   :min="0"
                   :max="1440"
                   controls-position="right"
@@ -2089,7 +1603,7 @@ async function clearWorkspaceDir(domain: "ssh" | "db") {
                 立即同步
               </el-button>
               <el-button
-                v-if="gitForm.repoUrl"
+                v-if="syncForm.repoUrl"
                 text
                 type="danger"
                 :disabled="syncing"
@@ -2105,20 +1619,24 @@ async function clearWorkspaceDir(domain: "ssh" | "db") {
             </div>
           </div>
         </div>
-      </el-tab-pane>
+      </section>
 
       <!-- ============ 关于 ============ -->
-      <el-tab-pane label="关于" name="about">
+      <section v-show="activeTab === 'about'" class="settings-section">
         <div class="about-page">
           <AboutPanel variant="page" />
         </div>
-      </el-tab-pane>
-    </el-tabs>
+      </section>
+      </div>
+    </div>
   </div>
 </template>
 
 <style scoped lang="scss">
-/* ============ 页面骨架：浅底衬托卡片，头部 + 顶部 Tab + 滚动内容 ============ */
+/* 卡片 / 开关行 / 按钮行等分节共用样式（各分节组件同样引入这一份） */
+@use "../styles/settings-form";
+
+/* ============ 页面骨架：浅底衬托卡片，页头 +（左侧分组导航 | 右侧滚动内容） ============ */
 .settings-view {
   display: flex;
   flex-direction: column;
@@ -2128,69 +1646,116 @@ async function clearWorkspaceDir(domain: "ssh" | "db") {
   background: var(--el-bg-color-page);
 }
 
-/* 顶部 Tab 导航 + 下方内容区滚动（左右留白与 PageHeader 对齐） */
-.settings-tabs {
+/* 主体：左侧分组导航 + 右侧内容区（左右留白与 PageHeader 对齐） */
+.settings-body {
   flex: 1;
   min-height: 0;
   display: flex;
   padding: 0 28px;
 }
-.settings-tabs :deep(.el-tabs__header) {
-  margin: 10px 0 14px;
+
+/* 左侧分组导航 */
+.settings-nav {
+  width: 150px;
   flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 12px 16px 0;
+  border-right: 1px solid var(--el-border-color-lighter);
+  overflow-y: auto;
+  scrollbar-width: thin;
 }
-.settings-tabs :deep(.el-tabs__nav-wrap::after) {
-  height: 1px;
-  background-color: var(--el-border-color-lighter);
+.settings-nav::-webkit-scrollbar {
+  width: var(--app-scrollbar-narrow);
 }
-.settings-tabs :deep(.el-tabs__item) {
-  height: 38px;
-  line-height: 38px;
-  padding: 0 20px;
-  font-size: 14px;
+.settings-nav::-webkit-scrollbar-thumb {
+  background: var(--el-border-color);
+  border-radius: 2px;
+}
+.settings-nav::-webkit-scrollbar-track {
+  background: transparent;
+}
+.settings-nav-group + .settings-nav-group {
+  margin-top: 14px;
+}
+.settings-nav-heading {
+  padding: 4px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.5px;
   color: var(--el-text-color-secondary);
-  transition: color 0.15s ease;
+  user-select: none;
 }
-.settings-tabs :deep(.el-tabs__item:hover) {
+/* 导航项：视觉沿用主导航栏（悬停浅底，激活项浅色底 + 左侧指示条） */
+.settings-nav-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 32px;
+  padding: 0 10px 0 13px;
+  border: none;
+  border-radius: var(--app-radius-sm);
+  background: transparent;
+  color: var(--el-text-color-regular);
+  font-family: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+.settings-nav-item:hover {
+  background: var(--el-fill-color-light);
   color: var(--el-text-color-primary);
 }
-.settings-tabs :deep(.el-tabs__item.is-active) {
+.settings-nav-item.active {
+  background: var(--el-color-primary-light-9);
   color: var(--el-color-primary);
   font-weight: 600;
 }
-.settings-tabs :deep(.el-tabs__active-bar) {
-  height: 3px;
-  border-radius: 3px 3px 0 0;
+.settings-nav-item.active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 16px;
+  border-radius: 2px;
+  background: var(--el-color-primary);
 }
-.settings-tabs :deep(.el-tabs__content) {
+/* 键盘焦点环（click 由背景反馈，focus-visible 用内描边） */
+.settings-nav-item:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--el-color-primary-light-5);
+}
+/* 底部固定项（关于）：空间充足时贴底，矮窗口下随导航整体滚动 */
+.settings-nav-footer {
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--el-border-color-lighter);
+}
+
+/* 右侧内容区（整体滚动；各分节在其中显隐） */
+.settings-content {
   flex: 1;
-  min-height: 0;
+  min-width: 0;
   overflow-y: auto;
-  padding: 0 6px 36px 0;
+  padding: 12px 6px 36px 24px;
 }
 /* 内容限宽：宽屏下表单不至于被拉得稀疏 */
-.settings-tabs :deep(.el-tab-pane) {
+.settings-section {
   max-width: 1080px;
 }
-.settings-tabs :deep(.el-tabs__content)::-webkit-scrollbar {
+.settings-content::-webkit-scrollbar {
   width: var(--app-scrollbar);
 }
-.settings-tabs :deep(.el-tabs__content)::-webkit-scrollbar-thumb {
+.settings-content::-webkit-scrollbar-thumb {
   background: var(--el-border-color-light);
   border-radius: var(--app-radius-xs);
 }
-.settings-tabs :deep(.el-tabs__content)::-webkit-scrollbar-track {
+.settings-content::-webkit-scrollbar-track {
   background: transparent;
-}
-
-/* 卡片：浅底页面上的浮层卡片，轻投影 + 圆角 */
-.form-card {
-  background: var(--el-bg-color-overlay);
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: var(--app-radius-lg);
-  padding: 18px 22px 20px;
-  margin-bottom: 16px;
-  box-shadow: var(--app-shadow-1);
 }
 
 /* 输出日志开关 + 打开目录按钮同行 */
@@ -2200,41 +1765,12 @@ async function clearWorkspaceDir(domain: "ssh" | "db") {
   gap: 12px;
 }
 
-/* 多卡片网格布局（两列并排，窄屏回退单列）。AI 助手 Tab 复用同一网格。 */
-.card-grid,
-.ai-pane {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(400px, 1fr));
-  gap: 16px;
-}
-.card-grid {
-  margin-bottom: 16px;
-}
-.card-grid .form-card,
-.ai-pane .form-card {
-  margin-bottom: 0;
-}
 /* 操作按钮行：右对齐（应用/重置类动作惯例） */
 .card-actions {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
   padding-top: 4px;
-}
-
-/* 卡片标题：独立分区头（标题 + 细分隔线） */
-.card-title {
-  font-size: 13px;
-  font-weight: 600;
-  letter-spacing: 0.5px;
-  color: var(--el-text-color-primary);
-  padding-bottom: 10px;
-  margin-bottom: 14px;
-  border-bottom: 1px solid var(--el-border-color-extra-light);
-}
-/* 卡片内的二级标题（如命令白名单） */
-.card-title.sub {
-  margin-top: 18px;
 }
 
 /* 表单：统一行距与标签字色，控件宽度视觉对齐 */
@@ -2249,57 +1785,7 @@ async function clearWorkspaceDir(domain: "ssh" | "db") {
   color: var(--el-text-color-regular);
 }
 
-/* AI 助手 Tab：SSH / SQL 配置卡片两列并排，其余横跨整行 */
-.ai-pane .span-full {
-  grid-column: 1 / -1;
-}
-
-.form-card.no-pad {
-  padding: 0;
-  overflow: hidden;
-}
-
-/* 表格卡片头部（标题 + 操作按钮） */
-.table-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 14px 16px;
-  border-bottom: 1px solid var(--el-border-color-lighter);
-}
-.table-title {
-  font-size: 13px;
-  font-weight: 600;
-  letter-spacing: 0.5px;
-  color: var(--el-text-color-primary);
-}
-/* 表头左侧：标题 + 内联提示 */
-.table-head-left {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  min-width: 0;
-}
-/* 标题右侧的警示提示（替代原独立 alert 条） */
-.table-warn-tip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 12px;
-  font-weight: 400;
-  letter-spacing: normal;
-  color: var(--el-color-warning);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.table-warn-tip .el-icon {
-  font-size: 14px;
-  flex-shrink: 0;
-}
-
-/* 模型列表表格：皮肤由 main.css 的全局 .el-table 规则统一提供 */
-
+/* 快捷命令的命令列：等宽字体 */
 .mono {
   font-family: var(--app-font-mono);
   font-size: 13px;
@@ -2309,43 +1795,6 @@ async function clearWorkspaceDir(domain: "ssh" | "db") {
 .secret {
   color: var(--el-text-color-secondary);
   letter-spacing: 1px;
-}
-
-.muted {
-  color: var(--el-text-color-placeholder);
-}
-
-/* 表单行内辅助说明（如多模态开关旁的解释文字）。 */
-.form-hint {
-  margin-left: 10px;
-  font-size: 12px;
-}
-
-/* Provider 弹窗：模型参数两列并排（上下文/最大输出、工具调用数/温度、建连超时/读取超时）。 */
-.provider-params-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  column-gap: 16px;
-}
-.provider-params-grid :deep(.el-form-item) {
-  margin-bottom: 14px;
-}
-.provider-params-grid :deep(.el-form-item__label) {
-  white-space: nowrap;
-  /* el-form-item__label 默认 align-items: flex-start，问号图标会被顶到顶部；
-     改为 center 让图标与文字垂直居中对齐 */
-  align-items: center;
-}
-/* el-tooltip 触发器 span 默认行高 32px 且图标基线对齐，会产生偏移；
-   改成 inline-flex 后图标以自身高度居中 */
-.provider-params-grid :deep(.el-tooltip__trigger) {
-  display: inline-flex;
-  align-items: center;
-}
-
-/* 模型列表中的「多模态」标签。 */
-.mm-tag {
-  margin-left: 6px;
 }
 
 /* 终端表单：输入框后的单位文字。 */
@@ -2380,27 +1829,12 @@ async function clearWorkspaceDir(domain: "ssh" | "db") {
   border: 1px solid rgba(0, 0, 0, 0.15);
 }
 
-.card-desc {
-  font-size: 12px;
-  line-height: 1.6;
-  color: var(--el-text-color-secondary);
-}
 /* SQL 模式说明 / 安全提示等段落说明。 */
 .mode-desc {
   font-size: 12px;
   color: var(--el-text-color-secondary);
   margin: 8px 0 0;
   line-height: 1.6;
-}
-.card-desc code {
-  background: var(--el-fill-color-light);
-  padding: 1px 4px;
-  border-radius: var(--app-radius-xs);
-  font-size: 11px;
-}
-/* 安全规则类说明：保持直接展示。 */
-.card-desc.warn {
-  color: var(--el-color-warning);
 }
 /* 数据迁移：密码输入行与操作按钮行。 */
 .backup-pwd-row {
@@ -2445,54 +1879,6 @@ async function clearWorkspaceDir(domain: "ssh" | "db") {
 .sync-note {
   margin-top: 14px;
 }
-.switch-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 13px 2px;
-}
-/* 分隔线只出现在相邻开关行之间（卡片标题后的首行无线） */
-.switch-row + .switch-row {
-  border-top: 1px solid var(--el-border-color-lighter);
-}
-.switch-label > div:first-child {
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--el-text-color-primary);
-}
-
-/* 本地文件读写：工作目录选择行 */
-.workspace-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 10px 0;
-  border-top: 1px solid var(--el-border-color-lighter);
-}
-.workspace-picker {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-  max-width: 55%;
-}
-.workspace-path {
-  max-width: 320px;
-  font-family: var(--app-font-mono);
-  font-size: 12px;
-}
-/* el-tag 是 inline-flex，text-overflow 在它身上不生效；截断放到内部 span。
-   限宽 300px 为关闭按钮留空间。 */
-.workspace-path .path-text {
-  display: block;
-  max-width: 300px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 /* --- 表格类列表（快捷命令 / 快捷键 共用视觉）：单卡片 + 分隔线 + 整行 hover --- */
 .sc-cmd-list,
 .app-shortcut-list {
@@ -2528,9 +1914,12 @@ async function clearWorkspaceDir(domain: "ssh" | "db") {
   color: var(--el-text-color-secondary);
   letter-spacing: 0.5px;
 }
-/* 快捷命令表列宽：名称 / 命令 / 快捷键 / 分组 / 操作 */
+/* 快捷命令表列宽：名称 / 命令 / 快捷键 / 分组 / 操作。
+   除操作列外都用 minmax：宽屏下取上限（与原固定列宽一致），窗口较窄时依次收缩，
+   保证命令列（弹性列）至少有 140px——左侧分组导航占用宽度后，最小窗口
+   （900px）下内容区只有约 600px，全固定列会把命令列挤到只剩几十像素。 */
 .sc-cmd-row {
-  grid-template-columns: 150px minmax(0, 1fr) 140px 120px 40px;
+  grid-template-columns: minmax(110px, 150px) minmax(140px, 1fr) minmax(110px, 140px) minmax(96px, 120px) 40px;
 }
 /* 分组分隔行 */
 .sc-cmd-group {
@@ -2546,13 +1935,6 @@ async function clearWorkspaceDir(domain: "ssh" | "db") {
 }
 .sc-command :deep(input) {
   font-family: var(--app-font-mono);
-}
-/* 表格底部操作行：右对齐（与终端 tab 的应用/重置一致） */
-.table-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-top: 12px;
 }
 .empty-tip {
   padding: 26px 18px;

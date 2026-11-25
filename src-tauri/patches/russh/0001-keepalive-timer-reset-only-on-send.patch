@@ -1,0 +1,30 @@
+From: X-Term maintainers
+Subject: [PATCH] russh 0.45.0: keepalive 定时器只在发包后重置
+
+原实现的定时器在「收到服务端数据」或「发送了 keepalive」时都会重置。服务器只要持续
+有输出，客户端就永不主动发包；JumpServer koko 这类按「客户端是否有数据」判定会话
+存活的堡垒机会在约 30 秒后踢掉空闲连接。改为只在发送 keepalive 后重置，与 OpenSSH
+的 ServerAliveInterval 语义一致。
+
+对应上游：无。上游在 0.51.0 改过又回退了 keepalive 行为（a98e84c8、77bf308c），
+升级前需要在 JumpServer 上实测。
+---
+diff --git a/src/client/mod.rs b/src/client/mod.rs
+index a2f9d8c..e40d0bf 100644
+--- a/src/client/mod.rs
++++ b/src/client/mod.rs
+@@ -956,7 +956,13 @@ impl Session {
+                 // data from it.
+                 self.common.alive_timeouts = 0;
+             }
+-            if self.common.received_data || sent_keepalive {
++            // 仅当"发送了 keepalive"时才重置 keepalive 定时器，**不因服务器有
++            // 数据而重置**——与 OpenSSH 的 ServerAliveInterval 语义一致：按固定
++            // 间隔主动发包，服务器能持续看到客户端的数据流。部分服务器
++            // （如 JumpServer koko）依赖"客户端是否有数据"判定会话存活，
++            // 原逻辑（收到服务器数据就重置定时器）会让客户端永不主动发包，
++            // 表现为"挂机 30 秒被踢下线"。
++            if sent_keepalive {
+                 if let (futures::future::Either::Right(ref mut sleep), Some(d)) = (
+                     keepalive_timer.as_mut().as_pin_mut(),
+                     self.common.config.keepalive_interval,

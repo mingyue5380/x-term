@@ -1,0 +1,595 @@
+From: X-Term maintainers
+Subject: [PATCH] russh 0.45.0: 回移 RUSTSEC-2026-0492（CVE-2026-102823）未确认 channel 的消息一律忽略
+
+客户端把服务端发来的 channel 消息（DATA/EOF/CLOSE/请求/窗口调整/成功失败）
+直接派发，不校验该 channel 号是否属于客户端已打开并获确认的 channel。恶意服务端
+可以凭任意 channel 号触发回调、伪造退出状态、提前关闭，或用未知 channel 的
+窗口调整（原来返回 WrongChannel）断开整条连接。新增 CommonSession::is_established_channel，
+各分支入口先行校验；OPEN_FAILURE 只要求 channel 存在（它针对的正是尚未确认的 channel）。
+
+对应上游：3430fd26（修复版本 0.63.1）。上游 2026-11-21 的后续加固
+（0e033c01、951bfb50）未回移，随升级一并取得。
+---
+diff --git a/src/client/encrypted.rs b/src/client/encrypted.rs
+index f4e41ea..0597cb2 100644
+--- a/src/client/encrypted.rs
++++ b/src/client/encrypted.rs
+@@ -17,6 +17,8 @@ use std::convert::TryInto;
+ use std::num::Wrapping;
+ 
+ use log::{debug, error, info, trace, warn};
++// `remaining_len` 定义在 ssh-encoding 的 Reader 上（与 russh-keys 的 Reader 同名）。
++use ssh_encoding::Reader as _;
+ 
+ use crate::client::{Handler, Msg, Prompt, Reply, Session};
+ use crate::key::PubKey;
+@@ -442,6 +444,12 @@ impl Session {
+                 debug!("channel_close");
+                 let mut r = buf.reader(1);
+                 let channel_num = ChannelId(r.read_u32().map_err(crate::Error::from)?);
++                // 回移 RUSTSEC-2026-0492（上游 3430fd2）：未确认的 channel 一律忽略，
++                // 下同。否则恶意服务端可以凭任意 channel 号触发回调、伪造退出状态
++                // 或提前关闭，把「下一个将被分配的 id」提前打上状态。
++                if !self.common.is_established_channel(channel_num) {
++                    return Ok(());
++                }
+                 if let Some(ref mut enc) = self.common.encrypted {
+                     // The CHANNEL_CLOSE message must be sent to the server at this point or the session
+                     // will not be released.
+@@ -454,6 +462,9 @@ impl Session {
+                 debug!("channel_eof");
+                 let mut r = buf.reader(1);
+                 let channel_num = ChannelId(r.read_u32().map_err(crate::Error::from)?);
++                if !self.common.is_established_channel(channel_num) {
++                    return Ok(());
++                }
+                 if let Some(chan) = self.channels.get(&channel_num) {
+                     let _ = chan.send(ChannelMsg::Eof);
+                 }
+@@ -470,8 +481,15 @@ impl Session {
+                     .map_err(crate::Error::from)?;
+                 let language = std::str::from_utf8(r.read_string().map_err(crate::Error::from)?)
+                     .map_err(crate::Error::from)?;
+-                if let Some(ref mut enc) = self.common.encrypted {
+-                    enc.channels.remove(&channel_num);
++                // 回移 RUSTSEC-2026-0492（上游 3430fd2）：这条消息针对的是「本地已
++                // 发起、尚未确认」的 channel，所以这里只要求它在加密态 channel
++                // 表里存在，而不是要求 is_established_channel（后者要求已确认）。
++                let known = match self.common.encrypted {
++                    Some(ref mut enc) => enc.channels.remove(&channel_num).is_some(),
++                    None => false,
++                };
++                if !known {
++                    return Ok(());
+                 }
+ 
+                 if let Some(sender) = self.channels.remove(&channel_num) {
+@@ -489,6 +507,9 @@ impl Session {
+                 let mut r = buf.reader(1);
+                 let channel_num = ChannelId(r.read_u32().map_err(crate::Error::from)?);
+                 let data = r.read_string().map_err(crate::Error::from)?;
++                if !self.common.is_established_channel(channel_num) {
++                    return Ok(());
++                }
+                 let target = self.common.config.window_size;
+                 if let Some(ref mut enc) = self.common.encrypted {
+                     if enc.adjust_window_size(channel_num, data, target) {
+@@ -514,6 +535,9 @@ impl Session {
+                 let channel_num = ChannelId(r.read_u32().map_err(crate::Error::from)?);
+                 let extended_code = r.read_u32().map_err(crate::Error::from)?;
+                 let data = r.read_string().map_err(crate::Error::from)?;
++                if !self.common.is_established_channel(channel_num) {
++                    return Ok(());
++                }
+                 let target = self.common.config.window_size;
+                 if let Some(ref mut enc) = self.common.encrypted {
+                     if enc.adjust_window_size(channel_num, data, target) {
+@@ -545,6 +569,9 @@ impl Session {
+                     channel_num,
+                     std::str::from_utf8(req)
+                 );
++                if !self.common.is_established_channel(channel_num) {
++                    return Ok(());
++                }
+                 match req {
+                     b"xon-xoff" => {
+                         r.read_byte().map_err(crate::Error::from)?; // should be 0.
+@@ -653,14 +680,18 @@ impl Session {
+                 let mut r = buf.reader(1);
+                 let channel_num = ChannelId(r.read_u32().map_err(crate::Error::from)?);
+                 let amount = r.read_u32().map_err(crate::Error::from)?;
++                if !self.common.is_established_channel(channel_num) {
++                    // 回移 RUSTSEC-2026-0492：未知 channel 的窗口调整直接丢弃。
++                    // （原实现在这里返回 WrongChannel，恶意服务端可以用它断开
++                    // 整条连接。）
++                    return Ok(());
++                }
+                 let mut new_size = 0;
+                 debug!("amount: {:?}", amount);
+                 if let Some(ref mut enc) = self.common.encrypted {
+                     if let Some(ref mut channel) = enc.channels.get_mut(&channel_num) {
+                         channel.recipient_window_size += amount;
+                         new_size = channel.recipient_window_size;
+-                    } else {
+-                        return Err(crate::Error::WrongChannel.into());
+                     }
+                 }
+ 
+@@ -731,6 +762,9 @@ impl Session {
+             Some(&msg::CHANNEL_SUCCESS) => {
+                 let mut r = buf.reader(1);
+                 let channel_num = ChannelId(r.read_u32().map_err(crate::Error::from)?);
++                if !self.common.is_established_channel(channel_num) {
++                    return Ok(());
++                }
+                 if let Some(chan) = self.channels.get(&channel_num) {
+                     let _ = chan.send(ChannelMsg::Success);
+                 }
+@@ -739,6 +773,9 @@ impl Session {
+             Some(&msg::CHANNEL_FAILURE) => {
+                 let mut r = buf.reader(1);
+                 let channel_num = ChannelId(r.read_u32().map_err(crate::Error::from)?);
++                if !self.common.is_established_channel(channel_num) {
++                    return Ok(());
++                }
+                 if let Some(chan) = self.channels.get(&channel_num) {
+                     let _ = chan.send(ChannelMsg::Failure);
+                 }
+@@ -1079,3 +1116,434 @@ impl Encrypted {
+         Ok(())
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use std::collections::HashMap;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    use std::sync::Arc;
++
++    use async_trait::async_trait;
++    use tokio::sync::mpsc::{self, unbounded_channel, UnboundedReceiver};
++
++    use super::*;
++    use crate::channels::ChannelRef;
++    use crate::cipher::{clear, CipherPair};
++    use crate::client::Config;
++    use crate::compression::{Compress, Compression, Decompress};
++    use crate::kex::{KEXES, NONE};
++    use crate::mac;
++    use crate::session::{CommonSession, Exchange};
++    use crate::sshbuffer::SSHBuffer;
++
++    /// 构造一个已完成密钥交换的会话：`state` 决定它停在认证阶段还是已认证。
++    fn new_session(
++        state: EncryptedState,
++        auth_method: Option<auth::Method>,
++    ) -> (
++        Session,
++        UnboundedReceiver<Reply>,
++        mpsc::Sender<Msg>,
++    ) {
++        let config = Arc::new(Config::default());
++        let (msg_sender, msg_receiver) = mpsc::channel(16);
++        let (reply_sender, reply_receiver) = unbounded_channel();
++        let session = Session::new(
++            config.window_size,
++            CommonSession {
++                write_buffer: SSHBuffer::new(),
++                kex: None,
++                auth_user: "user".to_owned(),
++                auth_attempts: 0,
++                auth_method,
++                cipher: CipherPair {
++                    local_to_remote: Box::new(clear::Key),
++                    remote_to_local: Box::new(clear::Key),
++                },
++                encrypted: Some(Encrypted {
++                    exchange: Some(Exchange::new()),
++                    kex: KEXES.get(&NONE).unwrap().make(),
++                    key: 0,
++                    client_mac: mac::NONE,
++                    server_mac: mac::NONE,
++                    session_id: CryptoVec::new(),
++                    state,
++                    rekey: None,
++                    channels: HashMap::new(),
++                    last_channel_id: Wrapping(1),
++                    write: CryptoVec::new(),
++                    write_cursor: 0,
++                    last_rekey: std::time::Instant::now(),
++                    server_compression: Compression::None,
++                    client_compression: Compression::None,
++                    compress: Compress::None,
++                    compress_buffer: CryptoVec::new(),
++                    decompress: Decompress::None,
++                }),
++                config,
++                wants_reply: false,
++                disconnected: false,
++                buffer: CryptoVec::new(),
++                strict_kex: false,
++                alive_timeouts: 0,
++                received_data: false,
++                remote_sshid: b"SSH-2.0-test".to_vec(),
++            },
++            msg_receiver,
++            reply_sender,
++        );
++        (session, reply_receiver, msg_sender)
++    }
++
++    fn authenticated_session() -> Session {
++        let (session, _replies, _msg_tx) =
++            new_session(EncryptedState::Authenticated, None);
++        session
++    }
++
++    /// 走真实代码路径发起一个 channel：CHANNEL_OPEN 已写入发送缓冲，
++    /// 应用侧的流接收端返回给测试。
++    fn open_pending(session: &mut Session) -> (ChannelId, UnboundedReceiver<ChannelMsg>) {
++        let (sender, receiver) = unbounded_channel();
++        let id = session.channel_open_session().unwrap();
++        session.channels.insert(id, ChannelRef::new(sender));
++        (id, receiver)
++    }
++
++    /// 只带 recipient channel 号的单字段消息（EOF / CLOSE / SUCCESS / FAILURE）。
++    fn channel_msg(message: u8, channel: u32) -> Vec<u8> {
++        let mut p = vec![message];
++        p.extend_from_slice(&channel.to_be_bytes());
++        p
++    }
++
++    fn ssh_string(buf: &mut Vec<u8>, s: &[u8]) {
++        buf.extend_from_slice(&(s.len() as u32).to_be_bytes());
++        buf.extend_from_slice(s);
++    }
++
++    /// `CHANNEL_REQUEST`：recipient、请求名、want_reply，随后是请求专属字段。
++    fn channel_request(channel: u32, request: &str, want_reply: bool, rest: &[u8]) -> Vec<u8> {
++        let mut p = vec![msg::CHANNEL_REQUEST];
++        p.extend_from_slice(&channel.to_be_bytes());
++        ssh_string(&mut p, request.as_bytes());
++        p.push(u8::from(want_reply));
++        p.extend_from_slice(rest);
++        p
++    }
++
++    fn exit_status(channel: u32, status: u32) -> Vec<u8> {
++        channel_request(channel, "exit-status", false, &status.to_be_bytes())
++    }
++
++    fn data(channel: u32, payload: &[u8]) -> Vec<u8> {
++        let mut p = vec![msg::CHANNEL_DATA];
++        p.extend_from_slice(&channel.to_be_bytes());
++        ssh_string(&mut p, payload);
++        p
++    }
++
++    fn window_adjust(channel: u32, amount: u32) -> Vec<u8> {
++        let mut p = vec![msg::CHANNEL_WINDOW_ADJUST];
++        p.extend_from_slice(&channel.to_be_bytes());
++        p.extend_from_slice(&amount.to_be_bytes());
++        p
++    }
++
++    fn open_confirmation(channel: u32, server_id: u32) -> Vec<u8> {
++        let mut p = vec![msg::CHANNEL_OPEN_CONFIRMATION];
++        p.extend_from_slice(&channel.to_be_bytes());
++        p.extend_from_slice(&server_id.to_be_bytes());
++        p.extend_from_slice(&1u32.to_be_bytes()); // initial window size
++        p.extend_from_slice(&1u32.to_be_bytes()); // maximum packet size
++        p
++    }
++
++    fn open_failure(channel: u32, reason: u32, description: &str) -> Vec<u8> {
++        let mut p = vec![msg::CHANNEL_OPEN_FAILURE];
++        p.extend_from_slice(&channel.to_be_bytes());
++        p.extend_from_slice(&reason.to_be_bytes());
++        ssh_string(&mut p, description.as_bytes());
++        ssh_string(&mut p, b"en");
++        p
++    }
++
++    /// 取出发送缓冲里的第一个报文负载，并把它移出缓冲。这里的发送缓冲是
++    /// `push_packet!` 的输出：`u32 负载长度 + 负载`（填充到加密层才加）。
++    fn next_packet_payload(write: &mut CryptoVec) -> Vec<u8> {
++        let mut pending: Vec<u8> = std::mem::replace(write, CryptoVec::new()).to_vec();
++        let packet_len = u32::from_be_bytes(pending[0..4].try_into().unwrap()) as usize;
++        let payload = pending[4..4 + packet_len].to_vec();
++        pending.drain(..4 + packet_len);
++        write.extend(&pending);
++        payload
++    }
++
++    /// 发送缓冲的当前长度，供「不得回包」断言做前后对比。
++    fn queued_bytes(session: &Session) -> usize {
++        session.common.encrypted.as_ref().unwrap().write.len()
++    }
++
++    /// 记录被触发的 channel 回调次数的 handler（X-Term 只覆写 check_server_key
++    /// 与 server_channel_open_forwarded_tcpip，其余都是库默认的空实现）。
++    #[derive(Debug, Default)]
++    struct Probe {
++        callbacks: Arc<AtomicUsize>,
++    }
++
++    impl Probe {
++        fn hit(&mut self) -> Result<(), crate::Error> {
++            self.callbacks.fetch_add(1, Ordering::SeqCst);
++            Ok(())
++        }
++    }
++
++    #[async_trait]
++    impl Handler for Probe {
++        type Error = crate::Error;
++
++        async fn check_server_key(
++            &mut self,
++            _: &crate::keys::key::PublicKey,
++        ) -> Result<bool, Self::Error> {
++            Ok(true)
++        }
++        async fn channel_open_confirmation(
++            &mut self,
++            _: ChannelId,
++            _: u32,
++            _: u32,
++            _: &mut Session,
++        ) -> Result<(), Self::Error> {
++            self.hit()
++        }
++        async fn channel_open_failure(
++            &mut self,
++            _: ChannelId,
++            _: ChannelOpenFailure,
++            _: &str,
++            _: &str,
++            _: &mut Session,
++        ) -> Result<(), Self::Error> {
++            self.hit()
++        }
++        async fn channel_success(
++            &mut self,
++            _: ChannelId,
++            _: &mut Session,
++        ) -> Result<(), Self::Error> {
++            self.hit()
++        }
++        async fn channel_failure(
++            &mut self,
++            _: ChannelId,
++            _: &mut Session,
++        ) -> Result<(), Self::Error> {
++            self.hit()
++        }
++        async fn channel_close(&mut self, _: ChannelId, _: &mut Session) -> Result<(), Self::Error> {
++            self.hit()
++        }
++        async fn channel_eof(&mut self, _: ChannelId, _: &mut Session) -> Result<(), Self::Error> {
++            self.hit()
++        }
++        async fn data(&mut self, _: ChannelId, _: &[u8], _: &mut Session) -> Result<(), Self::Error> {
++            self.hit()
++        }
++        async fn extended_data(
++            &mut self,
++            _: ChannelId,
++            _: u32,
++            _: &[u8],
++            _: &mut Session,
++        ) -> Result<(), Self::Error> {
++            self.hit()
++        }
++        async fn xon_xoff(
++            &mut self,
++            _: ChannelId,
++            _: bool,
++            _: &mut Session,
++        ) -> Result<(), Self::Error> {
++            self.hit()
++        }
++        async fn exit_status(
++            &mut self,
++            _: ChannelId,
++            _: u32,
++            _: &mut Session,
++        ) -> Result<(), Self::Error> {
++            self.hit()
++        }
++        async fn exit_signal(
++            &mut self,
++            _: ChannelId,
++            _: Sig,
++            _: bool,
++            _: &str,
++            _: &str,
++            _: &mut Session,
++        ) -> Result<(), Self::Error> {
++            self.hit()
++        }
++        async fn window_adjusted(
++            &mut self,
++            _: ChannelId,
++            _: u32,
++            _: &mut Session,
++        ) -> Result<(), Self::Error> {
++            self.hit()
++        }
++    }
++
++    // ---- RUSTSEC-2026-0492：channel 限定消息只对「已打开」的 channel 生效 ----
++
++    /// 恶意服务端在客户端发起 channel 之后、确认之前发来的各种「已打开」消息：
++    /// 整体忽略——不投递到 channel 流、不触发回调、不动 channel 表、不回包。
++    #[tokio::test]
++    async fn messages_for_unconfirmed_channel_are_ignored() {
++        let mut session = authenticated_session();
++        let mut probe = Probe::default();
++        let (id, mut stream) = open_pending(&mut session);
++        let queued_before = queued_bytes(&session);
++
++        let xon_xoff = channel_request(id.0, "xon-xoff", false, &[0, 1]);
++        let keepalive = channel_request(id.0, "keepalive@openssh.com", true, &[]);
++        let forged = [
++            data(id.0, b"pwned"),
++            window_adjust(id.0, 1),
++            channel_request(id.0, "exit-signal", false, &[]),
++            exit_status(id.0, 0),
++            xon_xoff,
++            keepalive,
++            channel_msg(msg::CHANNEL_EOF, id.0),
++            channel_msg(msg::CHANNEL_CLOSE, id.0),
++            channel_msg(msg::CHANNEL_SUCCESS, id.0),
++            channel_msg(msg::CHANNEL_FAILURE, id.0),
++        ];
++        for packet in &forged {
++            session
++                .client_read_authenticated(&mut probe, packet)
++                .await
++                .unwrap();
++        }
++
++        assert_eq!(probe.callbacks.load(Ordering::SeqCst), 0, "no callback may run");
++        assert!(
++            stream.try_recv().is_err(),
++            "nothing may reach the channel stream"
++        );
++        assert!(!session.common.is_established_channel(id));
++        assert_eq!(queued_bytes(&session), queued_before, "no reply may be queued");
++    }
++
++    /// 从未打开过的 channel 号同理；OPEN_FAILURE 也不处理（不发 Reply、不回调）。
++    #[tokio::test]
++    async fn messages_for_unknown_channel_are_ignored() {
++        let (mut session, mut replies, _msg_tx) =
++            new_session(EncryptedState::Authenticated, None);
++        let mut probe = Probe::default();
++
++        for packet in [
++            window_adjust(4242, 1),
++            exit_status(4242, 1),
++            open_failure(4242, 2, "refused"),
++            vec![msg::CHANNEL_CLOSE, 0, 0, 16, 144],
++        ] {            session
++                .client_read_authenticated(&mut probe, &packet)
++                .await
++                .unwrap();
++        }
++
++        assert_eq!(probe.callbacks.load(Ordering::SeqCst), 0);
++        assert!(replies.try_recv().is_err(), "no Reply may be sent");
++        assert!(session.common.encrypted.as_ref().unwrap().channels.is_empty());
++    }
++
++    /// 对照：确认之后的同类消息照常投递到 channel 流、照常触发回调。
++    #[tokio::test]
++    async fn messages_for_confirmed_channel_are_delivered() {
++        let mut session = authenticated_session();
++        let mut probe = Probe::default();
++        let (id, mut stream) = open_pending(&mut session);
++
++        session
++            .client_read_authenticated(&mut probe, &open_confirmation(id.0, 100))
++            .await
++            .unwrap();
++        assert!(session.common.is_established_channel(id));
++        assert!(matches!(stream.recv().await, Some(ChannelMsg::Open { .. })));
++
++        for packet in [
++            data(id.0, b"hello"),
++            exit_status(id.0, 3),
++            window_adjust(id.0, 4096),
++        ] {
++            session
++                .client_read_authenticated(&mut probe, &packet)
++                .await
++                .unwrap();
++        }
++        assert!(matches!(stream.recv().await, Some(ChannelMsg::Data { data }) if &data[..] == b"hello"));
++        assert!(matches!(
++            stream.recv().await,
++            Some(ChannelMsg::ExitStatus { exit_status: 3 })
++        ));
++        assert!(matches!(stream.recv().await, Some(ChannelMsg::WindowAdjusted { .. })));
++        assert_eq!(probe.callbacks.load(Ordering::SeqCst), 4);
++
++        // 对端正常关闭：流被显式结束，channel 表清掉，回调一次。
++        session
++            .client_read_authenticated(&mut probe, &channel_msg(msg::CHANNEL_CLOSE, id.0))
++            .await
++            .unwrap();
++        assert!(stream.recv().await.is_none());
++        assert!(!session.common.is_established_channel(id));
++        assert_eq!(probe.callbacks.load(Ordering::SeqCst), 5);
++    }
++
++    /// 对照：对「本地已发起、尚未确认」的 channel，OPEN_FAILURE 照常完成这次打开。
++    #[tokio::test]
++    async fn open_failure_completes_a_pending_open() {
++        let mut session = authenticated_session();
++        let mut probe = Probe::default();
++        let (id, mut stream) = open_pending(&mut session);
++
++        session
++            .client_read_authenticated(&mut probe, &open_failure(id.0, 2, "refused"))
++            .await
++            .unwrap();
++
++        assert!(matches!(stream.recv().await, Some(ChannelMsg::OpenFailure(_))));
++        assert!(stream.recv().await.is_none());
++        assert!(session.common.encrypted.as_ref().unwrap().channels.is_empty());
++        assert!(session.channels.is_empty());
++        assert_eq!(probe.callbacks.load(Ordering::SeqCst), 1);
++    }
++
++    /// 本地补丁 0002 的回归：校验加在 CHANNEL_REQUEST 分支入口，确认之后的
++    /// keepalive 请求仍要回包，且回的是服务端视角的 channel 号。
++    #[tokio::test]
++    async fn keepalive_on_confirmed_channel_is_answered_with_recipient_id() {
++        let mut session = authenticated_session();
++        let mut probe = Probe::default();
++        let (id, _stream) = open_pending(&mut session);
++        session
++            .client_read_authenticated(&mut probe, &open_confirmation(id.0, 100))
++            .await
++            .unwrap();
++        let _ = next_packet_payload(&mut session.common.encrypted.as_mut().unwrap().write);
++
++        session
++            .client_read_authenticated(
++                &mut probe,
++                &channel_request(id.0, "keepalive@openssh.com", true, &[]),
++            )
++            .await
++            .unwrap();
++
++        let payload = next_packet_payload(&mut session.common.encrypted.as_mut().unwrap().write);
++        assert_eq!(payload, vec![msg::CHANNEL_SUCCESS, 0, 0, 0, 100]);
++    }
++    }
++}
+diff --git a/src/session.rs b/src/session.rs
+index c837982..73c7a66 100644
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -168,6 +168,18 @@ impl<C> CommonSession<C> {
+             self.write_buffer.seqn = Wrapping(0);
+         }
+     }
++
++    /// 回移 RUSTSEC-2026-0492（上游 3430fd2）：按 channel 限定大小的消息
++    /// （`CHANNEL_DATA`、`CHANNEL_EOF`、`CHANNEL_CLOSE`、`CHANNEL_REQUEST` …）
++    /// 只对「已打开」的 channel 有意义。对端不得对「从未打开」或「本地已发起、
++    /// 仍在等对端确认」的 recipient id 驱动 channel 回调；加密态的 channel 表
++    /// 才是 SSH 协议状态的权威来源。
++    pub(crate) fn is_established_channel(&self, channel: ChannelId) -> bool {
++        self.encrypted
++            .as_ref()
++            .and_then(|enc| enc.channels.get(&channel))
++            .is_some_and(|channel| channel.confirmed)
++    }
+ }
+ 
+ impl Encrypted {

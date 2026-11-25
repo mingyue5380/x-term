@@ -12,15 +12,28 @@ use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use smb2::{ClientConfig, SmbClient, Tree};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use smb2::{ClientConfig, FileDownload, SmbClient, Tree};
+use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 
 use super::{
-    format_modified, join_relative, normalize_input_relative, normalize_relative, FileBackend,
-    FileEntry, FileMeta, ProgressCb,
+    format_modified, join_relative, normalize_input_relative, normalize_relative, ChunkSource,
+    FileBackend, FileEntry, FileMeta, ProgressCb, download_to_local, ensure_local_writable,
+    never_cancel,
 };
 use crate::error::{AppError, AppResult};
+
+/// SMB 下载的数据源：逐块拉取，适配 [`ChunkSource`]。
+struct SmbReadSource {
+    inner: FileDownload<'static>,
+}
+
+#[async_trait]
+impl ChunkSource for SmbReadSource {
+    async fn next_chunk(&mut self) -> AppResult<Option<Vec<u8>>> {
+        self.inner.next_chunk().await.transpose().map_err(smb_err)
+    }
+}
 
 /// SMB 连接配置（由命令层从 `FileAccount` 构造）。
 pub struct SmbConfig {
@@ -134,32 +147,22 @@ impl FileBackend for SmbBackend {
         progress: ProgressCb,
     ) -> AppResult<()> {
         let p = normalize_relative(remote);
+        // 先确认目标可写，再开始传。
+        ensure_local_writable(local_path).await?;
         // 打开下载后释放会话锁：FileDownload 自带连接克隆，可以边传输边响应其他操作。
-        let mut download = {
+        let download = {
             let mut guard = self.session.lock().await;
             let SmbSession { client, tree } = &mut *guard;
             client.open_file_download(tree, &p).await.map_err(smb_err)?
         };
         let total = download.size();
 
-        let result: AppResult<()> = async {
-            let mut file = tokio::fs::File::create(local_path).await?;
-            let mut transferred = 0u64;
-            while let Some(chunk) = download.next_chunk().await {
-                let chunk = chunk.map_err(smb_err)?;
-                file.write_all(&chunk).await?;
-                transferred += chunk.len() as u64;
-                progress(transferred, total);
-            }
-            file.flush().await?;
-            Ok(())
-        }
-        .await;
-
-        if result.is_err() {
-            let _ = tokio::fs::remove_file(local_path).await;
-        }
-        result
+        // 落盘走各后端共用的「临时文件 → 改名」：传输期间目标原封不动，
+        // 出错时不再留下半截文件、也不会删掉原来那份（#23）。
+        let mut source = SmbReadSource { inner: download };
+        download_to_local(local_path, total, &progress, &never_cancel(), &mut source)
+            .await
+            .map(|_| ())
     }
 
     async fn upload(&self, local_path: &Path, remote: &str, progress: ProgressCb) -> AppResult<()> {

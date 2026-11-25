@@ -146,7 +146,7 @@ fn row_to_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<DbProfile> {
         name: row.get(1)?,
         kind: row.get(2)?,
         host: row.get(3)?,
-        port: row.get::<_, i64>(4)? as u16,
+        port: crate::storage::db::port_col(row, 4)?,
         username: row.get(5)?,
         default_database: row.get(6)?,
         credential_id: row.get(7)?,

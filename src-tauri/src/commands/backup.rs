@@ -20,6 +20,7 @@ use crate::backup::{
 };
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
+use crate::storage::json_store::StagedWrites;
 use crate::storage::secure::CredentialVault;
 
 /// `settings.json` / `mcp.json` 文件名（位于应用数据目录下）。
@@ -39,6 +40,30 @@ pub async fn backup_export(
     path: String,
     password: String,
     state: State<'_, AppState>,
+) -> AppResult<BackupSummary> {
+    let file = path.clone();
+    let result = backup_export_impl(path, password, state.inner()).await;
+    // 审计：导出会把全部数据（含凭据）写进一个文件，成功与失败都留痕；备份密码不进审计。
+    crate::audit::security(
+        state.inner(),
+        "backup",
+        "backup_export",
+        "加密备份",
+        format!("导出加密备份：{file}"),
+        serde_json::json!({
+            "path": file,
+            "counts": result.as_ref().ok().map(|s| &s.counts),
+        }),
+        &result,
+    );
+    result
+}
+
+/// [`backup_export`] 的实现（审计包装见命令本体）。
+async fn backup_export_impl(
+    path: String,
+    password: String,
+    state: &AppState,
 ) -> AppResult<BackupSummary> {
     if password.len() < 6 {
         return Err(AppError::InvalidInput("备份密码至少 6 位".into()));
@@ -275,7 +300,10 @@ pub async fn backup_inspect(path: String, password: String) -> AppResult<BackupI
 /// 从加密备份文件导入数据。
 ///
 /// - `mode = "merge"`（默认）：按 id upsert，保留本机已有数据；
-/// - `mode = "overwrite"`：清空全部相关表后写入（同一事务，失败自动回滚）。
+/// - `mode = "overwrite"`：清空全部相关表后写入。
+///
+/// 数据库与两个配置文件（`settings.json` / `mcp.json`）要么全部生效、要么全部不变，
+/// 见 [`apply_payload_whole`]。
 ///
 /// 文件包含凭据 / TOTP 且保险库未解锁时**报错中止**（不会静默丢弃凭据）。
 ///
@@ -289,6 +317,35 @@ pub async fn backup_import(
     mode: String,
     force: bool,
     state: State<'_, AppState>,
+) -> AppResult<BackupSummary> {
+    let file = path.clone();
+    let result = backup_import_impl(path, password, mode.clone(), force, state.inner()).await;
+    // 审计：导入会改写本机的会话 / 凭据 / 设置，覆盖模式还会先清空原有数据。
+    let how = if mode == "overwrite" { "覆盖" } else { "合并" };
+    crate::audit::security(
+        state.inner(),
+        "backup",
+        "backup_import",
+        "加密备份",
+        format!("导入加密备份（{how}）：{file}"),
+        serde_json::json!({
+            "path": file,
+            "mode": mode,
+            "force": force,
+            "counts": result.as_ref().ok().map(|s| &s.counts),
+        }),
+        &result,
+    );
+    result
+}
+
+/// [`backup_import`] 的实现（审计包装见命令本体）。
+async fn backup_import_impl(
+    path: String,
+    password: String,
+    mode: String,
+    force: bool,
+    state: &AppState,
 ) -> AppResult<BackupSummary> {
     // async + spawn_blocking：解密 + 事务写入 + 配置文件写回均为重操作。
     let app = state.app.clone();
@@ -327,15 +384,14 @@ fn backup_import_inner(
 
     let vault = vault_for_payload(state, &payload)?;
 
-    // 事务内写入全部表（覆盖模式失败自动回滚，不会留下半套数据）。
-    {
-        let mut conn = state.conn()?;
-        let tx = conn.transaction()?;
-        apply_payload(&tx, &payload, overwrite, vault.as_ref())?;
-        tx.commit()?;
-    }
-
-    write_settings_and_mcp(state, payload.settings.as_ref(), payload.mcp.as_ref())?;
+    apply_payload_whole(
+        state,
+        &payload,
+        overwrite,
+        vault.as_ref(),
+        payload.settings.as_ref(),
+        payload.mcp.as_ref(),
+    )?;
 
     Ok(BackupSummary {
         path: path.to_string(),
@@ -368,53 +424,115 @@ pub(crate) fn vault_for_payload(
     Ok(Some(v))
 }
 
-/// 把载荷里的 settings.json / mcp.json 写回磁盘并让后端生效。
+/// 把一份载荷落到本机：数据库、`settings.json`、`mcp.json` **要么全部生效，要么
+/// 全部不变**。备份导入与配置同步共用。
 ///
-/// `settings` / `mcp` 为 None 时对应文件保持不动。
+/// 历史缺陷（11-10 #35）：数据库事务提交之后才去写两个配置文件，写盘失败时数据库
+/// 已经是新数据、配置还是旧的，留下半套。现在的顺序：
+/// 1. 预备：新配置内容写成临时文件；数据库在事务里写完但不提交。这两步都可能
+///    失败，此时磁盘上什么都没变。
+/// 2. 提交点：配置文件改名就位，然后提交事务。任何一步失败，已就位的文件回退、
+///    事务回滚，函数报错。
+/// 3. 生效：让后端的设置缓存、合并基线、托盘状态跟上新文件。
 ///
-/// 历史缺陷（2026-11-25 审查 A6）：只写盘、不失效内存缓存，前端重新加载拿到
-/// 的是启动时的旧快照，确认框里看不到导入的设置；之后任意一次保存设置又会
-/// 把旧快照整份写回，导入内容静默丢失（换机迁移必现）。这里写盘后同步
-/// 失效缓存并把导入值记为**合并基线**，后续保存不会被旧值覆盖。
-pub(crate) fn write_settings_and_mcp(
+/// 残余窗口：配置文件就位与事务提交之间进程被杀（毫秒级），会留下「配置新、
+/// 数据库旧」；重新导入一次即可对齐。
+///
+/// `settings` / `mcp` 为 `None` 时对应文件保持不动。
+pub(crate) fn apply_payload_whole(
     state: &AppState,
+    payload: &BackupPayload,
+    overwrite: bool,
+    vault: Option<&CredentialVault>,
     settings: Option<&Value>,
     mcp: Option<&Value>,
 ) -> AppResult<()> {
-    if let Some(raw) = settings {
-        let settings_path = state.settings_path.join(SETTINGS_FILENAME);
-        // 导入后的托盘状态（关闭到托盘）；结构不兼容时按原始 JSON 读取。
-        let mut tray_enabled = raw.get("closeToTray").and_then(|v| v.as_bool());
+    let settings = settings.map(PreparedSettings::from_raw);
+
+    // 1. 预备配置文件：目标不变。
+    let mut staged = StagedWrites::default();
+    if let Some(settings) = &settings {
+        let path = state.settings_path.join(SETTINGS_FILENAME);
+        match &settings.file {
+            SettingsFile::Parsed(parsed) => staged.stage(&path, parsed)?,
+            SettingsFile::Raw(raw) => staged.stage(&path, raw)?,
+        }
+    }
+    if let Some(mcp) = mcp {
+        staged.stage(&state.settings_path.join(MCP_CONFIG_FILENAME), mcp)?;
+    }
+
+    // 1. 预备数据库：事务里写入全部表，先不提交。
+    let mut conn = state.conn()?;
+    let tx = conn.transaction()?;
+    apply_payload(&tx, payload, overwrite, vault)?;
+
+    // 2. 提交点。
+    staged.install_and(|| tx.commit().map_err(AppError::from))?;
+
+    // 3. 生效。
+    if let Some(settings) = &settings {
+        settings.activate(state);
+    }
+    Ok(())
+}
+
+/// 导入的设置要写盘的内容：能按 [`crate::config::Settings`] 解析时是归一化之后的
+/// 结构，否则（更高版本导出的备份）是原始 JSON，避免丢字段。
+enum SettingsFile {
+    Parsed(crate::config::Settings),
+    Raw(Value),
+}
+
+/// 导入的设置：写盘由 [`apply_payload_whole`] 安排，后端状态在落盘成功后才生效。
+struct PreparedSettings {
+    file: SettingsFile,
+    /// 解析成功时记为合并基线；解析失败时为 `None`（下次保存按整份覆盖处理）。
+    base: Option<crate::config::Settings>,
+    /// 导入后的「关闭到托盘」；旧备份没有该键时为 `None`（保持现状）。
+    tray_enabled: Option<bool>,
+}
+
+impl PreparedSettings {
+    fn from_raw(raw: &Value) -> Self {
         match serde_json::from_value::<crate::config::Settings>(raw.clone()) {
             Ok(mut settings) => {
                 // 与正常加载同口径收敛（旧字段迁移 + 不安全默认白名单清理），
                 // 避免把旧备份里的 `find`/`awk` 等条目原样带进白名单。
                 crate::config::normalize_loaded_settings(&mut settings);
-                crate::storage::json_store::write_json(&settings_path, &settings)?;
-                crate::config::settings_mark_base(state, &settings);
-                tray_enabled = Some(settings.close_to_tray);
+                let tray_enabled = Some(settings.close_to_tray);
+                Self {
+                    base: Some(settings.clone()),
+                    tray_enabled,
+                    file: SettingsFile::Parsed(settings),
+                }
             }
             Err(e) => {
-                // 结构不兼容（更高版本导出的备份）：原样写回，避免丢字段；
-                // 基线清空 → 下次保存按整份覆盖处理（与旧行为一致）。
                 log::warn!("[backup] 导入的设置结构无法解析，按原始 JSON 写回: {e}");
-                crate::storage::json_store::write_json(&settings_path, raw)?;
-                *state.settings_base.write() = None;
+                Self {
+                    file: SettingsFile::Raw(raw.clone()),
+                    base: None,
+                    tray_enabled: raw.get("closeToTray").and_then(|v| v.as_bool()),
+                }
             }
         }
+    }
+
+    /// 让后端状态跟上已落盘的设置：合并基线、设置缓存、托盘。
+    ///
+    /// 历史缺陷（2026-11-25 审查 A6）：只写盘、不失效内存缓存，前端重新加载拿到
+    /// 的是启动时的旧快照；之后任意一次保存设置又会把旧快照整份写回，导入内容
+    /// 静默丢失（换机迁移必现）。导入值记为合并基线后，后续保存不会被旧值覆盖。
+    fn activate(&self, state: &AppState) {
+        match &self.base {
+            Some(settings) => crate::config::settings_mark_base(state, settings),
+            None => *state.settings_base.write() = None,
+        }
         crate::config::settings_invalidate_cache(state);
-        // 关闭到托盘随导入设置即时生效（旧备份无该键时保持现状）。
-        if let Some(enabled) = tray_enabled {
+        if let Some(enabled) = self.tray_enabled {
             crate::tray::sync(&state.app, enabled);
         }
     }
-    if let Some(mcp) = mcp {
-        crate::storage::json_store::write_json(
-            &state.settings_path.join(MCP_CONFIG_FILENAME),
-            mcp,
-        )?;
-    }
-    Ok(())
 }
 
 /// 把载荷写入数据库（事务内执行）。

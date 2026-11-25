@@ -1,0 +1,32 @@
+From: X-Term maintainers
+Subject: [PATCH] russh 0.45.0: 去掉仅 Unix 可编译的两个开发依赖
+
+termion 与 tokio-fd 只被 examples 使用，在 Windows 上让 vendored crate 自身
+无法编译测试（cargo test --lib）。去掉后 vendor 目录可以在 Windows 上跑单测。
+---
+diff --git a/Cargo.toml b/Cargo.toml
+index ace03c1..b7c380c 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -184,9 +184,8 @@ version = "2.0.0-beta.2"
+ [dev-dependencies.shell-escape]
+ version = "0.1"
+ 
+-[dev-dependencies.termion]
+-version = "2"
+-
++# termion / tokio-fd 为 Unix-only crate，Windows 下无法编译（仅 examples 使用）；
++# 本地 vendored 补丁库在 Windows 构建测试，故移除。
+ [dev-dependencies.tokio]
+ version = "1.17.0"
+ features = [
+@@ -199,9 +198,6 @@ features = [
+     "macros",
+ ]
+ 
+-[dev-dependencies.tokio-fd]
+-version = "0.3"
+-
+ [features]
+ default = ["flate2"]
+ legacy-ed25519-pkcs8-parser = ["russh-keys/legacy-ed25519-pkcs8-parser"]

@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 
 use crate::error::{AppError, AppResult};
@@ -66,6 +66,61 @@ pub async fn sftp_pwd(sftp_id: String, state: State<'_, AppState>) -> AppResult<
         .map(|(s, _)| s.clone());
     let sftp = sftp.ok_or_else(|| AppError::NotFound(format!("SFTP 会话 {} 不存在", sftp_id)))?;
     sftp.cwd().await
+}
+
+/// `sftp_read` 的返回：远程文件开头部分的预览内容。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpReadResult {
+    /// 解码后的文本（UTF-8，非法字节替换为 U+FFFD）；二进制文件为空串。
+    content: String,
+    /// 文件总大小（字节）。
+    size: u64,
+    /// 是否只读到了文件开头的一部分（文件超过 `maxBytes`）。
+    truncated: bool,
+    /// 是否判定为二进制文件（已读部分含 NUL 字节）。
+    binary: bool,
+}
+
+/// 预览读取的字节数上限：前端传入再大的 `maxBytes` 也按它截断，避免一次读进过多内存。
+const SFTP_READ_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// 读取远程文件的开头部分用于预览（终端页「文件树」的只读查看，不落盘）。
+///
+/// `maxBytes` 缺省 256 KiB。截断可能切在多字节字符中间，此时文本末尾会出现
+/// 一个替换符，属预期行为。
+#[tauri::command]
+pub async fn sftp_read(
+    sftp_id: String,
+    path: String,
+    max_bytes: Option<usize>,
+    state: State<'_, AppState>,
+) -> AppResult<SftpReadResult> {
+    let sftp = state
+        .sftp_sessions
+        .lock()
+        .get(&sftp_id)
+        .map(|(s, _)| s.clone());
+    let sftp = sftp.ok_or_else(|| AppError::NotFound(format!("SFTP 会话 {} 不存在", sftp_id)))?;
+    let max_bytes = max_bytes.unwrap_or(256 * 1024).clamp(1, SFTP_READ_MAX_BYTES);
+    let (bytes, size, truncated) = sftp.read_prefix(&path, max_bytes).await?;
+    let (content, binary) = decode_preview(&bytes);
+    Ok(SftpReadResult {
+        content,
+        size,
+        truncated,
+        binary,
+    })
+}
+
+/// 把读到的字节转成预览文本：含 NUL 字节判定为二进制文件（不返回内容）；
+/// 否则按 UTF-8 解码——GBK 等其它编码的文件会出现替换符，但 ASCII 部分仍可读。
+fn decode_preview(bytes: &[u8]) -> (String, bool) {
+    if bytes.contains(&0) {
+        (String::new(), true)
+    } else {
+        (String::from_utf8_lossy(bytes).into_owned(), false)
+    }
 }
 
 /// 创建远程目录。
@@ -185,6 +240,13 @@ pub async fn sftp_download(
         .await;
 
     state.sftp_transfers.lock().remove(&params.task_id);
+    audit_transfer(
+        state.inner(),
+        "download",
+        &params.remote_path,
+        &params.local_path,
+        &result,
+    );
 
     // 用户取消：前端已本地置 cancelled，不再 emit error（避免把"已取消"
     // 显示成"失败"）。
@@ -283,6 +345,13 @@ pub async fn sftp_upload(
         .await;
 
     state.sftp_transfers.lock().remove(&params.task_id);
+    audit_transfer(
+        state.inner(),
+        "upload",
+        &params.remote_path,
+        &params.local_path,
+        &result,
+    );
 
     if matches!(result, Ok(crate::ssh::sftp::TransferOutcome::Cancelled)) {
         return Ok(());
@@ -315,6 +384,53 @@ pub async fn sftp_upload(
             Err(e)
         }
     }
+}
+
+/// 审计：一次 SFTP 传输的结局——完成 / 用户取消 / 失败都留痕（见 [`crate::audit`]）。
+///
+/// 目标是远端路径：传输审计关心的是"哪台机器上的哪个文件被拉下来 / 推上去"。
+fn audit_transfer(
+    state: &AppState,
+    direction: &str,
+    remote_path: &str,
+    local_path: &str,
+    result: &AppResult<crate::ssh::sftp::TransferOutcome>,
+) {
+    use crate::audit::{self, category, Event};
+    use crate::ssh::sftp::TransferOutcome;
+    let (verb, arrow) = if direction == "upload" {
+        ("上传", "→")
+    } else {
+        ("下载", "←")
+    };
+    let summary = if direction == "upload" {
+        format!("{verb} {local_path} {arrow} {remote_path}")
+    } else {
+        format!("{verb} {remote_path} {arrow} {local_path}")
+    };
+    let outcome = match result {
+        Ok(TransferOutcome::Completed) => "ok",
+        Ok(TransferOutcome::Cancelled) => "cancelled",
+        Err(_) => "error",
+    };
+    audit::record(
+        state,
+        Event {
+            category: category::SECURITY,
+            source: "sftp".into(),
+            action: format!("sftp_{direction}"),
+            target: remote_path.to_string(),
+            summary,
+            detail: serde_json::json!({
+                "remotePath": remote_path,
+                "localPath": local_path,
+                "error": result.as_ref().err().map(|e| e.to_string()),
+            }),
+            result: outcome,
+            approval: None,
+            duration_ms: None,
+        },
+    );
 }
 
 /// 取消一个进行中的 SFTP 传输任务（前端传输队列"取消"按钮触发）。
@@ -360,3 +476,43 @@ pub async fn sftp_close(sftp_id: String, state: State<'_, AppState>) -> AppResul
 
 /// SFTP 会话关闭的超时（见 `sftp_close`）。
 const SFTP_DISCONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+#[cfg(test)]
+mod tests {
+    use super::decode_preview;
+
+    #[test]
+    fn utf8_text_passes_through() {
+        let (content, binary) = decode_preview("worker_processes 4;\n".as_bytes());
+        assert!(!binary);
+        assert_eq!(content, "worker_processes 4;\n");
+    }
+
+    /// NUL 字节出现在开头之外也算二进制（可执行文件常有 ASCII 头）。
+    #[test]
+    fn nul_anywhere_means_binary() {
+        let bytes = b"ELF\x02\x01\x01\x00rest";
+        let (content, binary) = decode_preview(bytes);
+        assert!(binary);
+        assert!(content.is_empty());
+    }
+
+    /// 非 UTF-8 文本（如 GBK）不判为二进制：按有损解码，ASCII 部分保持可读。
+    #[test]
+    fn non_utf8_text_is_decoded_lossily() {
+        // "cd " + GBK 编码的中文目录名
+        let bytes = b"cd \xd6\xd0\xce\xc4\n";
+        let (content, binary) = decode_preview(bytes);
+        assert!(!binary);
+        assert!(content.starts_with("cd "));
+        assert!(content.contains('\u{FFFD}'));
+        assert!(content.ends_with('\n'));
+    }
+
+    #[test]
+    fn empty_file_is_empty_text() {
+        let (content, binary) = decode_preview(b"");
+        assert!(!binary);
+        assert!(content.is_empty());
+    }
+}

@@ -1,6 +1,6 @@
 //! 全局设置命令。
 
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 
 use crate::config::Settings;
 use crate::error::AppResult;
@@ -46,8 +46,14 @@ pub async fn settings_save(
             .settings_path
             .as_path()
             .join(crate::config::SETTINGS_FILENAME);
+        // 审计：关键设置项（AI 运行模式、审计开关等）变更前后要对比，旧值必须在
+        // 写盘之前取。
+        let before = crate::config::settings_load_from_disk(&state).ok();
         let merged = crate::config::merge_settings_on_save(&state, &settings);
         crate::storage::json_store::write_json(&path, &merged)?;
+        if let Some(before) = before {
+            crate::audit::record_settings_changes(&state, &before, &merged);
+        }
         // 基线推进到"已写盘的内容"：前端会把本函数的返回值应用到内存副本，
         // 之后 mine 与 base 始终同源，合并判据才成立。
         crate::config::settings_mark_base(&state, &merged);
@@ -55,6 +61,9 @@ pub async fn settings_save(
         crate::config::settings_invalidate_cache(&state);
         // 关闭到托盘即时生效：开启时补建托盘图标，关闭时移除（幂等）。
         crate::tray::sync(&state.app, merged.close_to_tray);
+        // 多窗口：每个窗口的 settings store 是独立副本，通知其它窗口重新加载
+        // （主题、字体、侧栏宽度等即时生效）。
+        let _ = state.app.emit(crate::windows::EVENT_SETTINGS_CHANGED, ());
         Ok(merged)
     })
     .await

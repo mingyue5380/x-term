@@ -14,6 +14,26 @@ export function sftpPwd(sftpId: string): Promise<string> {
   return invoke<string>("sftp_pwd", { sftpId });
 }
 
+/** `sftpRead` 的返回：远程文件开头部分的预览内容。 */
+export interface SftpReadResult {
+  /** 解码后的文本（UTF-8）；二进制文件为空串。 */
+  content: string;
+  /** 文件总大小（字节）。 */
+  size: number;
+  /** 是否只读到了文件开头的一部分（文件超过 maxBytes）。 */
+  truncated: boolean;
+  /** 是否为二进制文件（已读部分含 NUL 字节）。 */
+  binary: boolean;
+}
+
+/**
+ * 读取远程文件的开头部分用于预览（只读，不落盘）。
+ * 后端对 maxBytes 另有 4 MiB 上限。
+ */
+export function sftpRead(sftpId: string, path: string, maxBytes: number): Promise<SftpReadResult> {
+  return invoke<SftpReadResult>("sftp_read", { sftpId, path, maxBytes });
+}
+
 export function sftpMkdir(sftpId: string, path: string): Promise<void> {
   return invoke<void>("sftp_mkdir", { sftpId, path });
 }

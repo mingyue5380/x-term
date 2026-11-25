@@ -5,13 +5,15 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { ElMessage } from "element-plus";
 import { useVaultStore } from "@/stores/vault";
 import { useSessionsStore } from "@/stores/sessions";
-import { useAiSshStore, useAiDbStore, useAiDesktopStore } from "@/stores/ai";
+import { flushAllAiPersist, useAiDbStore, useAiDesktopStore, useAiSshStore } from "@/stores/ai";
 import { useTransferStore } from "@/stores/transfer";
 import { useTerminalsStore } from "@/stores/terminals";
 import { useUiStore } from "@/stores/ui";
 import { useMcpStore } from "@/stores/mcp";
 import { useAppShortcuts, isEditableTarget } from "@/composables/useAppShortcuts";
+import { bindAiEventBridge } from "@/composables/useAiEventBridge";
 import { useSettingsStore } from "@/stores/settings";
+import * as windowsApi from "@/api/windows";
 import SessionSidebar from "@/components/SessionSidebar.vue";
 import McpApprovalToast from "@/components/McpApprovalToast.vue";
 import type { McpApprovalRequest } from "@/api/mcp";
@@ -28,8 +30,21 @@ const transfer = useTransferStore();
 const terminalsStore = useTerminalsStore();
 const ui = useUiStore();
 const settings = useSettingsStore();
+/**
+ * 是否主窗口。页签拖出成的新窗口是**附属窗口**：只保留终端工作区（会话侧栏、
+ * AI 面板、快捷命令都在），不显示导航栏。DB / 文件 / 网络 / 桌面页面持有后台
+ * 任务与连接（抓包、扫描、内嵌桌面的桥接、进行中的传输…），窗口销毁时没有
+ * 人回收它们——这些页面只在主窗口里使用，而主窗口的"关闭"是隐藏到托盘或
+ * 退出整个应用。
+ */
+const isMainWindow = windowsApi.isMainWindow();
 // MCP 服务端：外部客户端发来的 exec_ssh/exec_sql 确认请求全局可见，故在 layout 层订阅。
 const mcp = useMcpStore();
+
+// AI 流式事件（ai:*）在这里绑定一次、之后不再解绑：锁定跳 /unlock 时本组件会
+// 卸载，挂在 onMounted 里的监听会跟着注销，锁定期间后端仍在推送的回复就丢了
+//（11-10 #40）。见 useAiEventBridge。
+bindAiEventBridge();
 
 /** 会话侧栏组件引用（用于 focusSessions 快捷键聚焦搜索框）。 */
 const sidebarRef = ref<InstanceType<typeof SessionSidebar> | null>(null);
@@ -44,6 +59,8 @@ const navItems = [
   // 密钥管理与 MFA 合并为一个「凭据」入口（页内分段切换）。
   { key: "credentials", label: "凭据", icon: "Key" },
   { key: "mcp", label: "MCP", icon: "Link" },
+  // 日志审计：操作记录（AI / MCP / 终端 / SQL / 安全事件）+ 会话日志。
+  { key: "audit", label: "审计", icon: "Tickets" },
 ];
 const navFooterItems = [{ key: "settings", label: "设置", icon: "Setting" }];
 
@@ -57,6 +74,9 @@ const showLock = computed(() => vault.exists && vault.unlocked && settings.vault
  */
 async function onLock() {
   try {
+    // 锁定前把待写的 AI 对话落盘（各有 800ms 防抖）：锁定期间在途请求的回复
+    // 仍会进到 store，这里先冲刷已经完成的部分，进程若在锁定期间退出也不丢。
+    await flushAllAiPersist();
     await vault.lock();
     router.replace("/unlock");
   } catch (e) {
@@ -65,6 +85,8 @@ async function onLock() {
 }
 
 const activeNav = computed(() => {
+  // 附属窗口只有终端页（见 isMainWindow 的说明）。
+  if (!isMainWindow) return "terminals";
   if (
     route.name === "terminals" ||
     route.name === "files" ||
@@ -73,6 +95,7 @@ const activeNav = computed(() => {
     route.name === "remote" ||
     route.name === "credentials" ||
     route.name === "mcp" ||
+    route.name === "audit" ||
     route.name === "settings"
   ) {
     return route.name as string;
@@ -117,9 +140,9 @@ onMounted(async () => {
     console.error("加载 AI 会话历史失败:", e);
   }
 
-  // 订阅 AI 流式事件（多分发到 SSH / DB / desktop 三个 store）。
-  // 每个 store 的 convForRequest(requestId) 只在自己的 requestToCid 里命中，
-  // 找不到即静默 return，实现天然隔离路由。
+  // AI 流式事件（ai:*）已在 setup 顶层由 bindAiEventBridge 绑定，不随本组件
+  // 卸载（锁定期间后端仍在推送）。下面订阅的是随本组件生命周期走的
+  // transfer:* / mcp:* / 窗口同步事件。
   // unlistens / onBeforeUnmount 已在 setup 顶层声明（见上方 onMounted 之前），
   // 这里直接使用；track 配合 unmounted 标志：若组件在某个 await listen 尚未
   // resolve 时就被卸载（挂载后立刻锁定跳 /unlock），后续才 resolve 的监听必须
@@ -134,109 +157,6 @@ onMounted(async () => {
       console.error("事件订阅失败:", e);
     }
   };
-
-  await track(
-    listen<{ requestId: string; delta: string }>("ai:chunk", (e) => {
-      aiSsh.onChunk(e.payload.requestId, e.payload.delta);
-      aiDb.onChunk(e.payload.requestId, e.payload.delta);
-      aiDesktop.onChunk(e.payload.requestId, e.payload.delta);
-    }),
-  );
-  await track(
-    listen<{ requestId: string; fullText: string }>("ai:done", (e) => {
-      aiSsh.onDone(e.payload.requestId);
-      aiDb.onDone(e.payload.requestId);
-      aiDesktop.onDone(e.payload.requestId);
-    }),
-  );
-  await track(
-    listen<{ requestId: string; message: string }>("ai:error", (e) => {
-      aiSsh.onError(e.payload.requestId, e.payload.message);
-      aiDb.onError(e.payload.requestId, e.payload.message);
-      aiDesktop.onError(e.payload.requestId, e.payload.message);
-    }),
-  );
-  await track(
-    listen<{ requestId: string }>("ai:stopped", (e) => {
-      aiSsh.onStopped(e.payload.requestId);
-      aiDb.onStopped(e.payload.requestId);
-      aiDesktop.onStopped(e.payload.requestId);
-    }),
-  );
-
-  // 订阅 AI 工具调用事件（人确认执行机制；多分发）。
-  await track(
-    listen<{
-      requestId: string;
-      toolCallId: string;
-      name: string;
-      arguments: string;
-      description: string;
-      dangerous: boolean;
-      whitelisted: boolean;
-      autoApproved: boolean;
-      desktopId?: string | null;
-    }>("ai:tool_call", (e) => {
-      aiSsh.onToolCall(e.payload.requestId, e.payload);
-      aiDb.onToolCall(e.payload.requestId, e.payload);
-      aiDesktop.onToolCall(e.payload.requestId, e.payload);
-    }),
-  );
-  await track(
-    listen<{ requestId: string; toolCallId: string; ok: boolean; output: string }>(
-      "ai:tool_result",
-      (e) => {
-        aiSsh.onToolResult(e.payload.requestId, e.payload);
-        aiDb.onToolResult(e.payload.requestId, e.payload);
-        aiDesktop.onToolResult(e.payload.requestId, e.payload);
-      }
-    ),
-  );
-  // 订阅 AI 任务清单更新事件（todo_write 工具；多分发）。
-  await track(
-    listen<{
-      requestId: string;
-      todos: { content: string; status: string }[];
-    }>("ai:todo", (e) => {
-      const todos = e.payload.todos as {
-        content: string;
-        status: "pending" | "in_progress" | "completed";
-      }[];
-      aiSsh.onTodo(e.payload.requestId, todos);
-      aiDb.onTodo(e.payload.requestId, todos);
-      aiDesktop.onTodo(e.payload.requestId, todos);
-    }),
-  );
-  // 订阅 AI token 用量事件（单次请求用量；前端按会话累计展示，多分发）。
-  await track(
-    listen<{ requestId: string; promptTokens: number; completionTokens: number }>(
-      "ai:usage",
-      (e) => {
-        aiSsh.onUsage(e.payload.requestId, e.payload.promptTokens, e.payload.completionTokens);
-        aiDb.onUsage(e.payload.requestId, e.payload.promptTokens, e.payload.completionTokens);
-        aiDesktop.onUsage(e.payload.requestId, e.payload.promptTokens, e.payload.completionTokens);
-      }
-    ),
-  );
-  // 订阅自动重试事件（可重试错误后端退避重试时恢复会话状态，多分发）。
-  await track(
-    listen<{ requestId: string; attempt: number; maxAttempts: number; reason: string }>(
-      "ai:retrying",
-      (e) => {
-        aiSsh.onRetrying(e.payload.requestId);
-        aiDb.onRetrying(e.payload.requestId);
-        aiDesktop.onRetrying(e.payload.requestId);
-      }
-    ),
-  );
-  // 订阅编排层系统提示（重复调用守卫提醒等；前端灰色提示渲染，多分发）。
-  await track(
-    listen<{ requestId: string; text: string }>("ai:system_note", (e) => {
-      aiSsh.onSystemNote(e.payload.requestId, e.payload.text);
-      aiDb.onSystemNote(e.payload.requestId, e.payload.text);
-      aiDesktop.onSystemNote(e.payload.requestId, e.payload.text);
-    }),
-  );
 
   // 订阅传输进度事件。
   await track(
@@ -274,6 +194,16 @@ onMounted(async () => {
   await track(
     listen<{ requestId: string }>("mcp:approval_expired", (e) => {
       mcp.onApprovalExpired(e.payload.requestId);
+    }),
+  );
+
+  // 多窗口：别的窗口增删改了会话/分组配置时重新加载会话树；删除会话配置时还要
+  // 关掉本窗口里属于它的终端页签（配置没了就无法重连，与发起删除的窗口一致）。
+  await track(
+    listen<{ deletedSessionId?: string | null }>(windowsApi.SESSIONS_CHANGED_EVENT, (e) => {
+      void sessions.load().catch((err) => console.error("同步会话列表失败:", err));
+      const deleted = e.payload?.deletedSessionId;
+      if (deleted) void terminalsStore.closeBySessionId(deleted);
     }),
   );
 
@@ -384,8 +314,8 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onNumberKeydown));
 
 <template>
   <div class="main-layout">
-    <!-- 左侧导航栏 -->
-    <aside class="nav-rail">
+    <!-- 左侧导航栏（仅主窗口） -->
+    <aside v-if="isMainWindow" class="nav-rail">
       <!-- 中间导航项：超高时可滚动 -->
       <div class="nav-items" role="navigation" aria-label="主导航">
         <div

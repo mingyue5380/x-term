@@ -471,6 +471,17 @@ const DEFAULT_HOST_KEYS: &[russh::keys::key::Name] = &[
     russh::keys::key::SSH_RSA,
 ];
 
+/// 客户端通告的压缩算法表：只有 `none`。
+///
+/// vendored 的 russh 0.45 命中 RUSTSEC-2026-0493（解压后的报文没有大小上限，
+/// 恶意服务端可以用一个很小的包把客户端内存撑爆）。库的默认表是
+/// `none, zlib, zlib@openssh.com`，而协商按「客户端偏好顺序优先」，服务端只要
+/// 不提供 `none` 就能启用压缩。X-Term 没有压缩开关、终端会话也用不上它，所以
+/// 两份配置都只协商 `none`：只提供 zlib 的服务端会协商失败
+/// （`NoCommonCompression`），这是有意为之。vendor 里另回移了上游的解压封顶
+/// 作为纵深防御（见仓库根 `PATCHES.md`）。
+const NO_COMPRESSION: &[russh::compression::Name] = &[russh::compression::NONE];
+
 /// 构造默认的 SSH 客户端配置。
 ///
 /// `idle_timeout` 为客户端侧的空闲断开时长（与设置页"SSH 空闲断开时间"对应）：
@@ -499,6 +510,7 @@ pub fn default_config(
         preferred: russh::Preferred {
             key: Cow::Borrowed(DEFAULT_HOST_KEYS),
             kex: Cow::Borrowed(DEFAULT_KEX),
+            compression: Cow::Borrowed(NO_COMPRESSION),
             ..Default::default()
         },
         ..Default::default()
@@ -553,6 +565,9 @@ fn legacy_fallback_config(
                 russh::mac::HMAC_SHA256,
                 russh::mac::HMAC_SHA512,
             ]),
+            // 降级配置同样不协商压缩：恶意服务端不能靠「先让默认握手失败」
+            // 把连接引到一份允许 zlib 的算法表上。
+            compression: Cow::Borrowed(NO_COMPRESSION),
             ..Default::default()
         },
         ..Default::default()
@@ -635,7 +650,8 @@ impl ClientHandler {
         // 保证用户比对指纹有完整时间窗口（本函数自身有 120s 上限）。
         *self.host_key_pending.lock() = true;
 
-        events::emit(
+        // 多窗口下只弹给用户当前操作的窗口（单窗口时等同于广播）。
+        events::emit_focused(
             &self.app,
             events::SSH_HOST_KEY_CHALLENGE,
             events::SshHostKeyEvent {
@@ -1302,7 +1318,8 @@ async fn auth_keyboard_interactive(
                             echo,
                         })
                         .collect();
-                    events::emit(
+                    // 多窗口下只弹给用户当前操作的窗口（单窗口时等同于广播）。
+                    events::emit_focused(
                         &state.app,
                         events::SSH_AUTH_CHALLENGE,
                         events::SshAuthChallengeEvent {
@@ -1371,4 +1388,245 @@ pub fn load_private_key(path: &str, passphrase: Option<&str>) -> AppResult<KeyPa
 pub fn decode_private_key(text: &str, passphrase: Option<&str>) -> AppResult<KeyPair> {
     russh::keys::decode_secret_key(text, passphrase)
         .map_err(|e| AppError::Ssh(format!("解析私钥文本失败: {}", e)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::net::SocketAddr;
+
+    use async_trait::async_trait;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+
+    struct NullHandler;
+
+    #[async_trait]
+    impl russh::client::Handler for NullHandler {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            _key: &russh::keys::key::PublicKey,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn client_configs_offer_no_compression() {
+        for config in [
+            default_config(None, None),
+            legacy_fallback_config(None, None),
+        ] {
+            assert_eq!(config.preferred.compression.len(), 1);
+            assert_eq!(config.preferred.compression[0], russh::compression::NONE);
+        }
+    }
+
+    /// vendor 回移（RUSTSEC-2026-0493）的在场性：即使压缩被重新打开，解压输出
+    /// 也被封顶。把 vendor 目录换回干净的 upstream 0.45.0 时这条会失败。
+    #[test]
+    fn vendored_decompression_is_capped() {
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder
+            .write_all(&vec![0u8; 32 * 1024 * 1024])
+            .expect("compress");
+        let compressed = encoder.finish().expect("finish");
+
+        let mut decompressor =
+            russh::compression::Decompress::Zlib(flate2::Decompress::new(true));
+        let mut output = russh::CryptoVec::new();
+
+        let err = decompressor
+            .decompress(&compressed, &mut output)
+            .expect_err("a 32 MiB packet must be rejected");
+
+        assert!(
+            matches!(err, russh::Error::PacketSize(len) if len > 256 * 1024),
+            "unexpected error: {err:?}"
+        );
+        assert!(output.len() <= 256 * 1024 + 1, "output buffer must stay capped");
+    }
+
+    // ---- 线上实测：起一个只交换版本行和 KEXINIT 的假服务端 ----
+
+    async fn read_line(stream: &mut TcpStream) -> Vec<u8> {
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            stream.read_exact(&mut byte).await.unwrap();
+            if byte[0] == b'\n' {
+                break;
+            }
+            line.push(byte[0]);
+        }
+        line
+    }
+
+    /// 读一个明文 SSH 二进制报文，返回负载。
+    async fn read_clear_packet(stream: &mut TcpStream) -> Vec<u8> {
+        let mut len = [0u8; 4];
+        stream.read_exact(&mut len).await.unwrap();
+        let len = u32::from_be_bytes(len) as usize;
+        let mut rest = vec![0u8; len];
+        stream.read_exact(&mut rest).await.unwrap();
+        let padding_len = rest[0] as usize;
+        rest[1..len - padding_len].to_vec()
+    }
+
+    /// 写一个明文 SSH 二进制报文（未加密阶段：8 字节对齐，填充不少于 4 字节）。
+    async fn write_clear_packet(stream: &mut TcpStream, payload: &[u8]) {
+        let mut padding_len = 8 - (5 + payload.len()) % 8;
+        if padding_len < 4 {
+            padding_len += 8;
+        }
+        let mut packet = Vec::with_capacity(5 + payload.len() + padding_len);
+        packet.extend_from_slice(&((1 + payload.len() + padding_len) as u32).to_be_bytes());
+        packet.push(padding_len as u8);
+        packet.extend_from_slice(payload);
+        packet.extend(std::iter::repeat(0).take(padding_len));
+        stream.write_all(&packet).await.unwrap();
+    }
+
+    /// 假服务端的 KEXINIT：算法都取两份配置共有的，压缩表由调用方指定。
+    fn kexinit_payload(compression: &str) -> Vec<u8> {
+        let mut payload = vec![20u8]; // SSH_MSG_KEXINIT
+        payload.extend_from_slice(&[7u8; 16]); // cookie
+        for list in [
+            "curve25519-sha256",
+            "ssh-ed25519",
+            "aes128-ctr",
+            "aes128-ctr",
+            "hmac-sha2-256",
+            "hmac-sha2-256",
+            compression,
+            compression,
+            "",
+            "",
+        ] {
+            payload.extend_from_slice(&(list.len() as u32).to_be_bytes());
+            payload.extend_from_slice(list.as_bytes());
+        }
+        payload.push(0); // first_kex_packet_follows
+        payload.extend_from_slice(&[0; 4]); // reserved
+        payload
+    }
+
+    /// 解出 KEXINIT 里的 10 个 name-list（8 个算法表 + 2 个语言表）。
+    fn name_lists(payload: &[u8]) -> Vec<String> {
+        assert_eq!(payload[0], 20, "expected SSH_MSG_KEXINIT");
+        let mut rest = &payload[17..];
+        let mut lists = Vec::new();
+        for _ in 0..10 {
+            let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+            lists.push(String::from_utf8_lossy(&rest[4..4 + len]).into_owned());
+            rest = &rest[4 + len..];
+        }
+        lists
+    }
+
+    /// 起假服务端：回版本行和自己的 KEXINIT → 读客户端版本行和 KEXINIT → 不做
+    /// 密钥交换，直接关连接。返回监听地址和「客户端通告的算法表」的句柄。
+    ///
+    /// 监听器必须用 tokio 的异步 `bind`：经 `std` 监听器 accept 出来的连接在
+    /// Windows 上是阻塞模式，无数据可读时会同步卡住单线程的测试运行时。
+    async fn serve_kexinit_only(
+        server_compression: &'static str,
+    ) -> (SocketAddr, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket
+                .write_all(b"SSH-2.0-xterm-probe\r\n")
+                .await
+                .unwrap();
+            write_clear_packet(&mut socket, &kexinit_payload(server_compression)).await;
+            let banner = read_line(&mut socket).await;
+            assert!(banner.starts_with(b"SSH-2.0-"), "client banner: {banner:?}");
+            let offered = name_lists(&read_clear_packet(&mut socket).await);
+            socket.shutdown().await.unwrap();
+            offered
+        });
+        (addr, task)
+    }
+
+    /// 用给定配置连一次假服务端，返回（客户端通告的算法表, 连接结果）。
+    async fn connect_and_collect(
+        config: client::Config,
+        server_compression: &'static str,
+    ) -> (Vec<String>, Result<(), russh::Error>) {
+        let (addr, server) = serve_kexinit_only(server_compression).await;
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let connected = tokio::time::timeout(
+            Duration::from_secs(10),
+            russh::client::connect_stream(Arc::new(config), stream, NullHandler),
+        )
+        .await
+        .expect("connect_stream must settle")
+        .map(|_handle| ());
+        let offered = server.await.unwrap();
+        (offered, connected)
+    }
+
+    /// KEXINIT 里的两个压缩表（client-to-server、server-to-client）。
+    fn compression_lists(offered: &[String]) -> &[String] {
+        &offered[6..8]
+    }
+
+    #[tokio::test]
+    async fn kexinit_on_the_wire_offers_only_none() {
+        for config in [
+            default_config(None, None),
+            legacy_fallback_config(None, None),
+        ] {
+            let (offered, _) = connect_and_collect(config, "none").await;
+            assert_eq!(
+                compression_lists(&offered),
+                &["none".to_owned(), "none".to_owned()]
+            );
+        }
+    }
+
+    /// 只提供 zlib 的服务端：对库的默认配置能够启用压缩（前提成立），对 X-Term
+    /// 的两份配置都协商失败——压缩路径从协商层面关死。
+    #[tokio::test]
+    async fn zlib_only_server_cannot_force_compression() {
+        let (_, library_default) =
+            connect_and_collect(client::Config::default(), "zlib,zlib@openssh.com").await;
+        assert!(
+            !matches!(library_default, Err(russh::Error::NoCommonCompression)),
+            "premise: the library default must still negotiate zlib"
+        );
+
+        for config in [
+            default_config(None, None),
+            legacy_fallback_config(None, None),
+        ] {
+            let (_, result) = connect_and_collect(config, "zlib,zlib@openssh.com").await;
+            assert!(
+                matches!(result, Err(russh::Error::NoCommonCompression)),
+                "X-Term config must refuse a zlib-only server: {result:?}"
+            );
+        }
+    }
+
+    /// 对照：服务端同时提供 zlib 与 `none` 时照常协商，不会误伤普通服务器。
+    #[tokio::test]
+    async fn server_offering_none_still_negotiates() {
+        for config in [
+            default_config(None, None),
+            legacy_fallback_config(None, None),
+        ] {
+            let (_, result) = connect_and_collect(config, "zlib,zlib@openssh.com,none").await;
+            assert!(
+                !matches!(result, Err(russh::Error::NoCommonCompression)),
+                "{result:?}"
+            );
+        }
+    }
 }

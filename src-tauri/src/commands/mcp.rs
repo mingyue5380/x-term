@@ -446,13 +446,45 @@ pub async fn mcp_start(
         bastion,
     )
     .await?;
-    Ok(crate::mcp::mcp_server_status(kind))
+    let status = crate::mcp::mcp_server_status(kind);
+    // 审计：MCP 服务端一旦启动，外部 AI 客户端就能操作它绑定的服务器 / 数据库。
+    // 监听地址与端口一并留痕——它决定谁能连上来。
+    crate::audit::security(
+        state.inner(),
+        "mcp",
+        "mcp_start",
+        kind.label(),
+        format!(
+            "启动 MCP 服务端（{}）：{}:{}",
+            kind.label(),
+            status.host,
+            status.port
+        ),
+        serde_json::json!({
+            "kind": kind.label(),
+            "host": status.host,
+            "port": status.port,
+        }),
+        &Ok(()),
+    );
+    Ok(status)
 }
 
 /// 停止指定 kind 的 MCP 服务端。
 #[tauri::command]
-pub fn mcp_stop(kind: String) -> AppResult<()> {
-    stop_mcp_server(McpKind::parse(&kind))
+pub fn mcp_stop(kind: String, state: State<'_, AppState>) -> AppResult<()> {
+    let result = stop_mcp_server(McpKind::parse(&kind));
+    let label = McpKind::parse(&kind).label();
+    crate::audit::security(
+        state.inner(),
+        "mcp",
+        "mcp_stop",
+        label,
+        format!("停止 MCP 服务端（{label}）"),
+        serde_json::json!({ "kind": label }),
+        &result,
+    );
+    result
 }
 
 /// 查询指定 kind 的 MCP 服务端状态。
@@ -485,7 +517,35 @@ pub async fn mcp_save_config(
         let mut config = config;
         config.run_mode = normalize_run_mode(&config.run_mode);
         crate::mcp::server::set_run_mode(kind, &config.run_mode);
-        set_instance_config(state.inner(), kind, config)
+        let saved = set_instance_config(state.inner(), kind, config);
+        // 审计：运行模式（manual / whitelist / auto）决定外部调用是否免确认，监听地址
+        // 决定谁能连。token 不进审计。
+        if saved.is_ok() {
+            let cfg = instance_config(state.inner(), kind);
+            crate::audit::security(
+                state.inner(),
+                "mcp",
+                "mcp_config_change",
+                kind.label(),
+                format!(
+                    "保存 MCP 配置（{}）：运行模式 {}，监听 {}:{}",
+                    kind.label(),
+                    cfg.run_mode,
+                    cfg.host,
+                    cfg.port
+                ),
+                serde_json::json!({
+                    "kind": kind.label(),
+                    "enabled": cfg.enabled,
+                    "host": cfg.host,
+                    "port": cfg.port,
+                    "runMode": cfg.run_mode,
+                    "resourceMode": cfg.resource_mode,
+                }),
+                &Ok(()),
+            );
+        }
+        saved
     })
     .await
     .map_err(|e| AppError::Config(format!("保存 MCP 配置任务失败: {}", e)))?

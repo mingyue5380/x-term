@@ -1125,6 +1125,8 @@ const searchInputRef = ref<HTMLInputElement | null>(null);
 
 defineExpose({
   refit,
+  /** 是否正在 ZMODEM 传输（rz/sz）。传输中的页签不允许拖到别的窗口。 */
+  isTransferring: () => zmodemActive.value,
   search: (keyword: string) => searchAddon?.findNext(keyword),
   findNext: (keyword: string) => searchAddon?.findNext(keyword),
   findPrevious: (keyword: string) => searchAddon?.findPrevious(keyword),

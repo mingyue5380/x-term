@@ -7,7 +7,9 @@
 //! - [`json_store`]: 应用数据目录管理及小型 JSON 配置文件的原子读写。
 //! - [`secure`]: 基于 AES-256-GCM + Argon2id 的凭据保险库。
 //! - [`known_hosts`]: SSH 主机公钥指纹（known_hosts）持久化。
+//! - `audit_repo`: 日志审计事件的记录与检索。
 
+pub mod audit_repo;
 pub mod db;
 pub mod desktops_repo;
 pub mod file_accounts_repo;

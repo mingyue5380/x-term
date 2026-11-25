@@ -1,24 +1,28 @@
 <!--
   SkillDialog.vue — 单条 skill 的编辑/查看弹窗
 
-  字段：标题 / 内容（大文本框）/ 启用开关。domain 只读展示（由调用方决定，不可改）。
+  字段：标题 / 内容（大文本框）/ 启用开关。domain 默认只读展示（由调用方决定）；
+  传 pickDomain 时，新建可在弹窗里选择所属域（编辑时仍不可改）。
   新建时 skill=null；编辑时 skill=已有对象。保存后 emit saved。
 -->
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
 import type { FormInstance, FormRules } from "element-plus";
-import type { SkillConfig } from "@/api/types";
+import { SKILL_DOMAINS } from "@/api/types";
+import type { SkillConfig, SkillDomain } from "@/api/types";
 
 const props = withDefaults(
   defineProps<{
     visible: boolean;
     /** 传入则编辑，否则新建。新建时 domain 必填。 */
     skill?: SkillConfig | null;
-    /** 所属域："ssh" | "db" | "desktop"。新建时用；编辑时从 skill 取。 */
-    domain?: "ssh" | "db" | "desktop";
+    /** 所属域。新建时作为默认域；编辑时从 skill 取。 */
+    domain?: SkillDomain;
+    /** 新建时允许在弹窗里选择所属域（默认否：由 domain 决定，如「总结成技能」）。 */
+    pickDomain?: boolean;
   }>(),
-  { skill: null, domain: "ssh" },
+  { skill: null, domain: "ssh", pickDomain: false },
 );
 
 const emit = defineEmits<{
@@ -30,7 +34,7 @@ interface FormState {
   title: string;
   content: string;
   enabled: boolean;
-  domain: "ssh" | "db" | "desktop";
+  domain: SkillDomain;
 }
 
 const formRef = ref<FormInstance>();
@@ -43,6 +47,13 @@ const form = reactive<FormState>({
 
 const isEdit = computed(() => !!props.skill);
 const dialogTitle = computed(() => (isEdit.value ? "编辑技能" : "保存为技能"));
+/** 新建且调用方允许时，所属域改为下拉选择。 */
+const domainSelectable = computed(() => props.pickDomain && !isEdit.value);
+
+/** 所属域的展示名（SKILL_DOMAINS 的 label）。 */
+function domainLabel(domain: SkillDomain): string {
+  return SKILL_DOMAINS.find((d) => d.value === domain)?.label ?? domain;
+}
 
 const rules: FormRules = {
   title: [{ required: true, message: "请输入标题", trigger: "blur" }],
@@ -107,11 +118,20 @@ function submit() {
         <el-input v-model="form.title" placeholder="如：MySQL 慢查询排查 / 磁盘清理流程" />
       </el-form-item>
       <el-form-item label="所属域">
+        <el-select v-if="domainSelectable" v-model="form.domain" style="width: 160px">
+          <el-option
+            v-for="d in SKILL_DOMAINS"
+            :key="d.value"
+            :label="d.label"
+            :value="d.value"
+          />
+        </el-select>
         <el-tag
+          v-else
           size="small"
           :type="form.domain === 'ssh' ? 'primary' : form.domain === 'db' ? 'success' : 'warning'"
         >
-          {{ form.domain === "ssh" ? "终端助手" : form.domain === "db" ? "SQL 助手" : "桌面助手" }}
+          {{ domainLabel(form.domain) }}
         </el-tag>
       </el-form-item>
       <el-form-item label="内容" prop="content">

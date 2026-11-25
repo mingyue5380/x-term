@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { useRouter } from "vue-router";
 import { ElMessage, ElMessageBox, ElNotification } from "element-plus";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
@@ -482,13 +483,13 @@ const contextTip = computed(() => {
   }
   if (props.domain === "ssh") {
     if (parts.length) return parts.join("、");
-    // 当前页签是服务器监控（与终端同一 tab 列表）时，别把原因说成"未连接"——
-    // 用户可能开着终端，只是停在了监控页签上。
-    const onMonitorTab = terminals.tabs.some(
-      (t) => t.kind === "monitor" && t.id === terminals.activeTabId,
+    // 当前页签是服务器监控 / 文件树（与终端同一 tab 列表）时，别把原因说成
+    // "未连接"——用户可能开着终端，只是停在了别的页签上。
+    const onNonTerminalTab = terminals.tabs.some(
+      (t) => t.kind !== "terminal" && t.id === terminals.activeTabId,
     );
-    return onMonitorTab
-      ? "当前页签是服务器监控，不是终端。请切到终端页签，或用上方下拉绑定一个终端"
+    return onNonTerminalTab
+      ? "当前页签是服务器监控或文件树，不是终端。请切到终端页签，或用上方下拉绑定一个终端"
       : "无可用活动终端（未连接或已断开），请连接/重连后 AI 才能操作";
   }
   if (props.domain === "db") {
@@ -530,10 +531,16 @@ const hasActive = computed(() => !!settings.aiActive);
 
 const configBlocked = computed(() => !hasProviders.value || !hasActive.value);
 const configTip = computed(() => {
-  if (!hasProviders.value) return "未配置 AI provider，请到设置页添加";
+  if (!hasProviders.value) return "未配置 AI provider，请到「设置 › AI › 模型」添加";
   if (!hasActive.value) return "未选择激活模型";
   return "";
 });
+
+const router = useRouter();
+/** 配置提示里的跳转入口：设置页按 ?tab= 深链到「AI › 模型」分节。 */
+function goModelSettings() {
+  void router.push({ name: "settings", query: { tab: "aiModels" } });
+}
 
 // --- 底部工具行：模型选择 + 模式选择 + 执行模式 ------------------------------
 /** 模型下拉选项：只显示模型名（协议类型对使用者无意义，设置页可查）。 */
@@ -1206,14 +1213,14 @@ function buildSendContext(agent: boolean): {
         "用户绑定的终端尚未连接完成（或已断开未重连）。请告诉用户：绑定的终端未就绪，稍候重试或重新选择终端。不要调用任何工具。"
       );
     } else {
-      // 当前停在监控页签（非终端）时给出可执行的指引，别让模型笼统地说
-      // "请先连接终端"（用户可能本就有已连接的终端）。
-      const onMonitorTab = terminals.tabs.some(
-        (t) => t.kind === "monitor" && t.id === terminals.activeTabId,
+      // 当前停在监控 / 文件树页签（非终端）时给出可执行的指引，别让模型笼统地
+      // 说"请先连接终端"（用户可能本就有已连接的终端）。
+      const onNonTerminalTab = terminals.tabs.some(
+        (t) => t.kind !== "terminal" && t.id === terminals.activeTabId,
       );
       ctxParts.push(
-        onMonitorTab
-          ? "当前页签是服务器监控，不是终端。请告诉用户：切换到终端页签，或在上方下拉里绑定一个终端后再操作。不要调用任何工具。"
+        onNonTerminalTab
+          ? "当前页签是服务器监控或文件树，不是终端。请告诉用户：切换到终端页签，或在上方下拉里绑定一个终端后再操作。不要调用任何工具。"
           : "当前没有活动终端。请直接告诉用户：请先连接终端后再让我操作。不要调用任何工具。"
       );
     }
@@ -1282,7 +1289,7 @@ function buildSendContext(agent: boolean): {
       );
     } else {
       ctxParts.push(
-        "本地文件读写已开启，但当前助手尚未设置工作目录。请告诉用户去设置页配置，不要调用文件工具。"
+        "本地文件读写已开启，但当前助手尚未设置工作目录。请告诉用户到「设置 › AI › 智能体」配置工作目录，不要调用文件工具。"
       );
     }
   }
@@ -1435,6 +1442,11 @@ async function handleSummarizeSkill() {
     .join("\n\n");
 
   summarizing.value = true;
+  // 总结请求之前的状态。这次请求是借 send 发出的，会往会话里追加一条用户消息和
+  // 一条助手回复、并清空任务清单；结束后把它们拿掉——留着的话，之后每一轮请求
+  // 都会把总结提示词和总结结果当作对话历史带给模型（11-10 #47）。
+  const baseCount = conv.messages.length;
+  const todosBefore = conv.todos;
   // 用非 agent 模式发一条总结请求（不调工具，纯文本输出）。
   const prompt =
     "你是运维经验沉淀助手。请把以下运维对话总结成一条可复用的 skill，供未来处理同类任务时参考。\n" +
@@ -1504,6 +1516,9 @@ async function handleSummarizeSkill() {
   } catch (e) {
     ElMessage.error("总结失败: " + String(e));
   } finally {
+    // 无论成功、失败还是超时，总结请求都不留在会话里。
+    ai.discardMessagesFrom(conv.id, baseCount);
+    conv.todos = todosBefore;
     summarizing.value = false;
   }
 }
@@ -2231,9 +2246,13 @@ function renderMarkdown(text: string): string {
 
       <!-- 模式选择 + 智能体上下文提示已移至底部输入区（composer）上方 -->
 
-      <!-- 配置提示 -->
+      <!-- 配置提示（附跳转入口：直达「设置 › AI › 模型」） -->
       <div v-if="configBlocked" class="config-tip">
-        <el-alert :title="configTip" type="warning" :closable="false" show-icon />
+        <el-alert :title="configTip" type="warning" :closable="false" show-icon>
+          <el-link type="primary" :underline="false" @click="goModelSettings">
+            前往「设置 › AI › 模型」
+          </el-link>
+        </el-alert>
       </div>
 
       <!-- 智能体任务清单条（todo_write 维护；新回合自动清空）。

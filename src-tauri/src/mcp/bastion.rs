@@ -64,9 +64,9 @@ use crate::ssh::client::AuthMethod;
 use crate::ssh::session::{SharedTransport, SshSession};
 use crate::state::AppState;
 use crate::storage::sessions_repo::{get_session, Session};
+// 输出截断与 exec_ssh、AI 工具共用同一实现（按字节、在字符边界上截断）。
+use crate::ai::tools::truncate_output_for_mcp as truncate;
 
-/// 输出截断上限（16 KiB，与 exec_ssh 一致）。
-const EXEC_OUTPUT_CAP: usize = 16 * 1024;
 /// 登录菜单 / 连接目标主机的输出静默判定宽限。
 const SETTLE_GRACE: Duration = Duration::from_millis(1500);
 /// 登录菜单稳定的整体等待上限（慢堡垒机 banner 兜底）。
@@ -669,16 +669,6 @@ fn login_waiting_hint(out: &str) -> Option<&'static str> {
         .iter()
         .find(|(m, _)| lower.contains(m))
         .map(|(_, hint)| *hint)
-}
-
-/// 截断输出到 16 KiB，超出则尾部提示。
-fn truncate(s: &str) -> String {
-    if s.len() <= EXEC_OUTPUT_CAP {
-        return s.to_string();
-    }
-    let mut truncated: String = s.chars().take(EXEC_OUTPUT_CAP).collect();
-    truncated.push_str("\n... [输出已截断]");
-    truncated
 }
 
 /// 连接目标主机失败的回显特征（小写匹配）。

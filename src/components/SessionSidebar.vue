@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import type { TreeInstance } from "element-plus";
@@ -12,6 +12,7 @@ import { AuthType, type Group, type Session } from "@/api/types";
 import { credentialSave } from "@/api/vault";
 import { remoteDesktopLaunch, type Desktop } from "@/api/remote_desktop";
 import { parseQuickConnect, type QuickConnectTarget } from "@/utils/quickConnect";
+import { useMenuKeyboard } from "@/composables/useMenuKeyboard";
 import SessionDialog from "./SessionDialog.vue";
 import EmptyState from "./EmptyState.vue";
 
@@ -204,6 +205,12 @@ function openMonitor(s: Session) {
   terminalsStore.openMonitor(s);
 }
 
+/** 打开文件树页签（与监控同类的独立页签：浏览远程目录并只读查看文件）。 */
+function openFiles(s: Session) {
+  if (!isSshSession(s)) return;
+  terminalsStore.openFiles(s);
+}
+
 function openNewSession(groupId: string | null = null) {
   editingSession.value = null;
   defaultGroupId.value = groupId;
@@ -268,18 +275,127 @@ function onNodeClick(data: TreeNode) {
   }
 }
 
-// --- 右键菜单（el-dropdown 方式，更可控）--------------------------------
-// 每个节点 template 内嵌 el-dropdown，避免全局 contextmenu 定位问题。
+// --- 右键菜单（fixed 浮层，右键 / 悬停「更多」共用） ----------------------
+// 树节点与「最近」列表共用同一份菜单定义：右键在光标处打开，「更多」按钮在
+// 按钮下方打开；窗口右/下边缘按菜单估算尺寸钳制坐标，避免超出视口。
+type MenuCommand =
+  | "connect"
+  | "monitor"
+  | "files"
+  | "edit"
+  | "copy"
+  | "delete"
+  | "newChild"
+  | "rename";
 
-function onCommand(cmd: string, data: TreeNode) {
-  if (data.type === "session") {
-    const s = data.raw as Session;
+interface MenuItem {
+  key: MenuCommand;
+  label: string;
+  icon: string;
+  /** 与前一项之间画分隔线。 */
+  divided?: boolean;
+}
+
+/** 菜单宽度估算（钳制坐标用）。 */
+const MENU_W = 168;
+
+/** 菜单浮层状态（node 为 null 时关闭）。 */
+const menu = ref<{ x: number; y: number; node: TreeNode | null }>({
+  x: 0,
+  y: 0,
+  node: null,
+});
+/** 菜单根元素（键盘导航用）。 */
+const menuEl = ref<HTMLElement | null>(null);
+
+/** 按节点类型生成菜单项（会话：仅 SSH 会话提供监控/文件树）。 */
+function menuItemsFor(node: TreeNode): MenuItem[] {
+  if (node.type === "session") {
+    const items: MenuItem[] = [{ key: "connect", label: "连接", icon: "Link" }];
+    if (isSshSession(node.raw as Session)) {
+      items.push(
+        { key: "monitor", label: "服务器监控", icon: "DataLine" },
+        { key: "files", label: "文件树", icon: "FolderOpened" }
+      );
+    }
+    items.push(
+      { key: "edit", label: "编辑", icon: "Edit" },
+      { key: "copy", label: "复制", icon: "CopyDocument" },
+      { key: "delete", label: "删除", icon: "Delete", divided: true }
+    );
+    return items;
+  }
+  return [
+    { key: "newChild", label: "新建子会话", icon: "Plus" },
+    { key: "rename", label: "重命名", icon: "EditPen" },
+    { key: "delete", label: "删除", icon: "Delete", divided: true },
+  ];
+}
+
+/** 当前菜单项。 */
+const menuItems = computed<MenuItem[]>(() =>
+  menu.value.node ? menuItemsFor(menu.value.node) : []
+);
+
+/** 菜单高度估算：项 30px + 分隔线 9px + 容器上下内边距 8px。 */
+function estimateMenuHeight(node: TreeNode): number {
+  const items = menuItemsFor(node);
+  return items.length * 30 + (items.some((i) => i.divided) ? 9 : 0) + 8;
+}
+
+function openMenu(node: TreeNode, x: number, y: number) {
+  menu.value = {
+    x: Math.max(8, Math.min(x, window.innerWidth - MENU_W - 8)),
+    y: Math.max(8, Math.min(y, window.innerHeight - estimateMenuHeight(node) - 8)),
+    node,
+  };
+  void focusFirst();
+}
+
+function closeMenu() {
+  menu.value.node = null;
+}
+
+const {
+  focusFirst,
+  onKeydown: onMenuKeydown,
+  onItemKeydown: onMenuItemKeydown,
+} = useMenuKeyboard(menuEl, closeMenu);
+
+/** 最近列表会话节点的菜单数据（与树节点同构）。 */
+function recentNode(s: Session): TreeNode {
+  return { type: "session", id: s.id, label: s.name, raw: s };
+}
+
+function onRecentContextMenu(s: Session, e: MouseEvent) {
+  openMenu(recentNode(s), e.clientX, e.clientY);
+}
+
+function onNodeContextMenu(data: TreeNode, e: MouseEvent) {
+  openMenu(data, e.clientX, e.clientY);
+}
+
+/** 悬停「更多」按钮：在按钮下方打开同一菜单。 */
+function onMoreClick(node: TreeNode, e: MouseEvent) {
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+  openMenu(node, rect.left, rect.bottom + 4);
+}
+
+function onMenuCommand(cmd: MenuCommand) {
+  const node = menu.value.node;
+  closeMenu();
+  if (!node) return;
+  if (node.type === "session") {
+    const s = node.raw as Session;
     switch (cmd) {
       case "connect":
         connectSession(s);
         break;
       case "monitor":
         openMonitor(s);
+        break;
+      case "files":
+        openFiles(s);
         break;
       case "edit":
         openEditSession(s);
@@ -292,7 +408,7 @@ function onCommand(cmd: string, data: TreeNode) {
         break;
     }
   } else {
-    const g = data.raw as Group;
+    const g = node.raw as Group;
     switch (cmd) {
       case "newChild":
         openNewSession(g.id);
@@ -306,6 +422,22 @@ function onCommand(cmd: string, data: TreeNode) {
     }
   }
 }
+
+// 点击任意处 / Esc 关闭菜单（挂 window，随组件生命周期注销）。
+function onWindowClick() {
+  closeMenu();
+}
+function onWindowKeydown(e: KeyboardEvent) {
+  if (e.key === "Escape") closeMenu();
+}
+onMounted(() => {
+  window.addEventListener("click", onWindowClick);
+  window.addEventListener("keydown", onWindowKeydown);
+});
+onUnmounted(() => {
+  window.removeEventListener("click", onWindowClick);
+  window.removeEventListener("keydown", onWindowKeydown);
+});
 
 async function confirmDeleteSession(s: Session) {
   try {
@@ -519,7 +651,12 @@ async function onNodeDrop(
         <el-icon class="recent-icon"><Clock /></el-icon>
         <span>最近</span>
       </div>
-      <div v-for="s in sessionsStore.recentSessions" :key="s.id" class="recent-item">
+      <div
+        v-for="s in sessionsStore.recentSessions"
+        :key="s.id"
+        class="recent-item"
+        @contextmenu.prevent="onRecentContextMenu(s, $event)"
+      >
         <span
           class="recent-name"
           :style="s.color ? { borderLeftColor: s.color } : undefined"
@@ -530,32 +667,10 @@ async function onNodeDrop(
           @keydown.enter.prevent="connectSession(s)"
           >{{ s.name }}</span
         >
-        <el-dropdown
-          class="recent-menu"
-          size="small"
-          trigger="click"
-          placement="bottom-end"
-          @command="(cmd: string) => onCommand(cmd, { type: 'session', id: s.id, label: s.name, raw: s })"
-        >
-          <!-- stop 必须放在触发元素上：放在 el-dropdown 上不会阻止事件冒泡到树节点 -->
-          <el-icon class="node-menu-icon" @click.stop><MoreFilled /></el-icon>
-          <template #dropdown>
-            <el-dropdown-menu>
-              <el-dropdown-item command="connect" :icon="'Link'">连接</el-dropdown-item>
-              <!-- 服务器监控：仅 SSH 会话（走 SFTP 采集系统指标） -->
-              <el-dropdown-item
-                v-if="isSshSession(s)"
-                command="monitor"
-                :icon="'DataLine'"
-              >
-                服务器监控
-              </el-dropdown-item>
-              <el-dropdown-item command="edit" :icon="'Edit'">编辑</el-dropdown-item>
-              <el-dropdown-item command="copy" :icon="'CopyDocument'">复制</el-dropdown-item>
-              <el-dropdown-item command="delete" :icon="'Delete'" divided>删除</el-dropdown-item>
-            </el-dropdown-menu>
-          </template>
-        </el-dropdown>
+        <!-- 悬浮「更多」：打开与右键相同的菜单（stop 防止触发节点点击） -->
+        <span class="recent-menu" @click.stop="onMoreClick(recentNode(s), $event)">
+          <el-icon class="node-menu-icon"><MoreFilled /></el-icon>
+        </span>
       </div>
     </div>
 
@@ -578,7 +693,11 @@ async function onNodeDrop(
         @node-drop="onNodeDrop"
       >
         <template #default="{ data }">
-          <div class="tree-node" :class="{ 'is-group': data.type === 'group' }">
+          <div
+            class="tree-node"
+            :class="{ 'is-group': data.type === 'group' }"
+            @contextmenu.prevent="onNodeContextMenu(data, $event)"
+          >
             <span class="node-label">
               <el-icon v-if="data.type === 'group'" class="node-icon">
                 <Folder />
@@ -602,44 +721,10 @@ async function onNodeDrop(
               </span>
             </span>
 
-            <!-- 悬浮操作按钮（右键菜单等价物） -->
-            <el-dropdown
-              class="node-menu"
-              size="small"
-              trigger="click"
-              placement="bottom-end"
-              @command="(cmd: string) => onCommand(cmd, data)"
-            >
-              <!-- stop 必须放在触发元素上：放在 el-dropdown 上不会阻止事件冒泡到树节点 -->
-              <el-icon class="node-menu-icon" @click.stop><MoreFilled /></el-icon>
-              <template #dropdown>
-                <el-dropdown-menu v-if="data.type === 'session'">
-                  <el-dropdown-item command="connect" :icon="'Link'">连接</el-dropdown-item>
-                  <!-- 服务器监控：仅 SSH 会话（走 SFTP 采集系统指标） -->
-                  <el-dropdown-item
-                    v-if="isSshSession(data.raw as Session)"
-                    command="monitor"
-                    :icon="'DataLine'"
-                  >
-                    服务器监控
-                  </el-dropdown-item>
-                  <el-dropdown-item command="edit" :icon="'Edit'">编辑</el-dropdown-item>
-                  <el-dropdown-item command="copy" :icon="'CopyDocument'">复制</el-dropdown-item>
-                  <el-dropdown-item command="delete" :icon="'Delete'" divided>
-                    删除
-                  </el-dropdown-item>
-                </el-dropdown-menu>
-                <el-dropdown-menu v-else>
-                  <el-dropdown-item command="newChild" :icon="'Plus'">
-                    新建子会话
-                  </el-dropdown-item>
-                  <el-dropdown-item command="rename" :icon="'EditPen'">重命名</el-dropdown-item>
-                  <el-dropdown-item command="delete" :icon="'Delete'" divided>
-                    删除
-                  </el-dropdown-item>
-                </el-dropdown-menu>
-              </template>
-            </el-dropdown>
+            <!-- 悬浮「更多」：打开与右键相同的菜单（stop 防止触发节点点击/拖拽） -->
+            <span class="node-menu" @click.stop="onMoreClick(data, $event)">
+              <el-icon class="node-menu-icon"><MoreFilled /></el-icon>
+            </span>
           </div>
         </template>
       </el-tree>
@@ -656,6 +741,34 @@ async function onNodeDrop(
           新建会话
         </el-button>
       </EmptyState>
+    </div>
+
+    <!-- 会话/分组菜单（fixed 浮层，右键或「更多」按钮打开，视口钳制） -->
+    <div
+      v-if="menu.node"
+      ref="menuEl"
+      class="session-menu"
+      role="menu"
+      tabindex="-1"
+      :style="{ left: menu.x + 'px', top: menu.y + 'px' }"
+      @keydown="onMenuKeydown"
+      @click.stop
+    >
+      <template v-for="(item, i) in menuItems" :key="item.key">
+        <div v-if="item.divided && i > 0" class="session-menu-sep" />
+        <div
+          class="session-menu-item"
+          role="menuitem"
+          tabindex="-1"
+          @keydown="onMenuItemKeydown"
+          @click="onMenuCommand(item.key)"
+        >
+          <el-icon class="session-menu-icon">
+            <component :is="item.icon" />
+          </el-icon>
+          <span>{{ item.label }}</span>
+        </div>
+      </template>
     </div>
 
     <!-- 新建/编辑对话框 -->
@@ -901,6 +1014,54 @@ async function onNodeDrop(
 .node-menu-icon:hover {
   color: var(--el-color-primary);
   background: var(--el-fill-color);
+}
+
+/* --- 会话右键菜单（fixed 浮层，视觉对齐 TabBar 的 .tab-menu） --- */
+.session-menu {
+  position: fixed;
+  min-width: 168px;
+  background: var(--el-bg-color-overlay);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: var(--app-radius-md);
+  box-shadow: var(--app-shadow-2);
+  padding: 4px;
+  /* 与 TabBar / SqlConsoleView 菜单同层级（高于 el-dialog 遮罩）。 */
+  z-index: 3000;
+}
+
+.session-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--app-radius-xs);
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--el-text-color-primary);
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.session-menu-item:hover,
+.session-menu-item:focus-visible {
+  background: var(--el-color-primary-light-9);
+  color: var(--el-color-primary);
+  outline: none;
+}
+
+.session-menu-icon {
+  font-size: 14px;
+  color: var(--el-text-color-secondary);
+}
+
+.session-menu-item:hover .session-menu-icon {
+  color: inherit;
+}
+
+.session-menu-sep {
+  height: 1px;
+  background: var(--el-border-color-lighter);
+  margin: 4px 6px;
 }
 
 /* 空状态 */

@@ -10,6 +10,7 @@ import TerminalPane from "@/components/TerminalPane.vue";
 import SplitArea from "@/components/SplitArea.vue";
 import WorkspaceSplitLayout from "@/components/WorkspaceSplitLayout.vue";
 import MonitorPanel from "@/components/MonitorPanel.vue";
+import FileTreePanel from "@/components/FileTreePanel.vue";
 import AiPanel from "@/components/AiPanel.vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { eventToCombo, isModifierOnly, matchesCombo } from "@/utils/shortcut";
@@ -44,6 +45,14 @@ provide("xterm:registerPaneRef", (tabId: string, paneId: string, el: unknown) =>
   if (el) paneRefs.set(key, el as InstanceType<typeof TerminalPane>);
   else paneRefs.delete(key);
 });
+
+/**
+ * WorkspaceSplitLayout 经 inject 调用：页签里有没有搬不走的进行中会话（ZMODEM
+ * 传输的状态机在终端组件里）。把页签拖到别的窗口前用它把关。
+ */
+provide("xterm:isTabBusy", (tab: TerminalTab) =>
+  tab.panes.some((p) => !!paneRefs.get(`${tab.id}::${p.id}`)?.isTransferring?.()),
+);
 
 /** 当前活动窗格的 pane 引用（工具动作作用于它；监控页签时为 undefined）。 */
 const activePaneRef = computed(() => {
@@ -703,6 +712,11 @@ onBeforeUnmount(() => {
             <div v-if="tab.kind === 'monitor'" class="monitor-pane">
               <MonitorPanel :session-config-id="tab.session.id" />
             </div>
+            <!-- 文件树页签：自建 SFTP 连接浏览远程目录并只读查看文件，与终端
+                 实例无关；隐藏时保持挂载（连接不断），关闭页签即卸载断开 -->
+            <div v-else-if="tab.kind === 'files'" class="file-tree-pane">
+              <FileTreePanel :session-config-id="tab.session.id" />
+            </div>
             <!-- 终端页签：分屏窗格树 + 稳定挂载的窗格实例（连接中/失败/断开
                  重连等状态由各窗格内部渲染） -->
             <SplitArea
@@ -920,6 +934,11 @@ onBeforeUnmount(() => {
   overflow-y: auto;
   padding: 16px 20px 28px;
   box-sizing: border-box;
+}
+/* 文件树页签容器：撑满面板即可，内部（目录树 / 内容区）各自滚动 */
+.file-tree-pane {
+  height: 100%;
+  min-height: 0;
 }
 
 /* --- 终端底部快捷命令栏：收起时单行 = 分组标签 | 命令按钮 | ＋ | 展开 --- */

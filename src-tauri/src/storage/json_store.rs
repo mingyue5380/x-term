@@ -213,10 +213,256 @@ pub fn write_json<T: Serialize>(path: &Path, v: &T) -> AppResult<()> {
     Ok(())
 }
 
+/// 一组文件的「预备—提交」式替换，给「多处要么都换、要么都不换」的提交点用
+/// （备份导入 / 配置同步：`settings.json`、`mcp.json` 与数据库事务一起生效）。
+///
+/// - [`Self::stage`]：把新内容写成临时文件，目标不变。所有可能失败的写盘都在
+///   这一步做完，失败时磁盘上什么都没变。
+/// - [`Self::install_and`]：提交点。先把各文件两阶段替换到位（同 [`write_json`]），
+///   再执行调用方的最后一步（通常是提交数据库事务）。中间任何一步失败，已替换
+///   的文件全部回退成替换之前的样子，错误原样返回。
+///
+/// 整段持有 [`WRITE_LOCK`]，期间不会有别的 [`write_json`] 插进来。
+#[derive(Default)]
+pub struct StagedWrites {
+    /// `(目标路径, 已写好的临时文件)`。
+    items: Vec<(PathBuf, PathBuf)>,
+}
+
+/// 已经替换到位的一组文件：要么保留新文件，要么回退。
+struct Installed {
+    /// `(目标路径, 替换前旧文件的留底；原本不存在则为 None)`。
+    items: Vec<(PathBuf, Option<PathBuf>)>,
+}
+
+impl Installed {
+    /// 保留新文件，删除旧文件的留底。
+    fn keep(self) {
+        for (_, bak) in self.items {
+            if let Some(bak) = bak {
+                if let Err(e) = std::fs::remove_file(&bak) {
+                    // 删不掉只留一份 .bak 残件（内容为旧数据），不影响正确性。
+                    log::warn!("删除旧文件备份 `{}` 失败: {}", bak.display(), e);
+                }
+            }
+        }
+    }
+
+    /// 把文件恢复成替换之前的样子（尽力而为，失败只记日志）。
+    fn restore(&self) {
+        for (target, bak) in self.items.iter().rev() {
+            // Windows 上 rename 不能覆盖已存在的文件：先移走新文件，再把旧文件挪回。
+            if target.exists() {
+                if let Err(e) = std::fs::remove_file(target) {
+                    log::error!("回退 `{}` 时删除新文件失败: {}", target.display(), e);
+                }
+            }
+            if let Some(bak) = bak {
+                if let Err(e) = std::fs::rename(bak, target) {
+                    log::error!(
+                        "回退 `{}` 时恢复旧文件失败（旧内容留在 `{}`）: {}",
+                        target.display(),
+                        bak.display(),
+                        e
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl StagedWrites {
+    /// 预备一个文件：新内容写到 `<path>.tmp-<pid>-<seq>`，目标不变。
+    pub fn stage<T: Serialize>(&mut self, path: &Path, v: &T) -> AppResult<()> {
+        let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = path.with_extension(format!("tmp-{}-{}", std::process::id(), seq));
+        std::fs::write(&tmp_path, serde_json::to_string_pretty(v)?)?;
+        self.items.push((path.to_path_buf(), tmp_path));
+        Ok(())
+    }
+
+    /// 只替换文件、没有后续步骤的提交点（任一步失败全部回退）。
+    pub fn install(self) -> AppResult<()> {
+        self.install_and(|| Ok::<(), AppError>(()))
+    }
+
+    /// 提交点：文件替换到位后执行 `final_step`。它成功则保留新文件；失败则把
+    /// 文件回退成替换之前的样子，错误原样返回。文件替换本身失败时同样全部回退。
+    pub fn install_and<T>(self, final_step: impl FnOnce() -> AppResult<T>) -> AppResult<T> {
+        let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut installed = Installed {
+            items: Vec::with_capacity(self.items.len()),
+        };
+        for (target, tmp_path) in self.items {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let bak_path = target.with_extension(format!("bak-{}-{}", std::process::id(), seq));
+            let had_old = target.exists();
+            let replaced = (|| -> std::io::Result<()> {
+                if had_old {
+                    std::fs::rename(&target, &bak_path)?;
+                }
+                std::fs::rename(&tmp_path, &target)?;
+                Ok(())
+            })();
+            match replaced {
+                Ok(()) => installed.items.push((target, had_old.then_some(bak_path))),
+                Err(e) => {
+                    // 这个文件：旧文件挪回原位、临时文件清掉；之前已替换的全部回退。
+                    if had_old && bak_path.exists() {
+                        let _ = std::fs::rename(&bak_path, &target);
+                    }
+                    let _ = std::fs::remove_file(&tmp_path);
+                    installed.restore();
+                    return Err(e.into());
+                }
+            }
+        }
+
+        match final_step() {
+            Ok(value) => {
+                installed.keep();
+                Ok(value)
+            }
+            Err(e) => {
+                installed.restore();
+                Err(e)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::merge_three_way;
+    use std::path::{Path, PathBuf};
+
+    use super::{AppError, StagedWrites, merge_three_way};
     use serde_json::json;
+
+    /// 独立的临时目录，测试结束尽力删除。
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default();
+            let dir = std::env::temp_dir().join(format!(
+                "xterm-json-store-{tag}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+        /// 目录里的文件名（排序后），用来断言没有残留的 tmp / bak。
+        fn names(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(&self.0)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    /// 两个文件一起换：都变成新内容，不留 tmp / bak 残件。
+    #[test]
+    fn staged_replaces_every_file_on_success() {
+        let dir = TempDir::new("ok");
+        let (a, b) = (dir.path("a.json"), dir.path("b.json"));
+        std::fs::write(&a, r#"{"v":"old-a"}"#).unwrap();
+        std::fs::write(&b, r#"{"v":"old-b"}"#).unwrap();
+
+        let mut staged = StagedWrites::default();
+        staged.stage(&a, &json!({"v": "new-a"})).unwrap();
+        staged.stage(&b, &json!({"v": "new-b"})).unwrap();
+        staged.install().unwrap();
+
+        assert!(read(&a).contains("new-a"));
+        assert!(read(&b).contains("new-b"));
+        assert_eq!(dir.names(), ["a.json", "b.json"]);
+    }
+
+    /// #35：最后一步（数据库事务提交）失败时，文件必须回到替换之前。
+    #[test]
+    fn staged_rolls_back_when_final_step_fails() {
+        let dir = TempDir::new("final-fails");
+        let (a, b) = (dir.path("a.json"), dir.path("b.json"));
+        std::fs::write(&a, "old-a").unwrap();
+        std::fs::write(&b, "old-b").unwrap();
+
+        let mut staged = StagedWrites::default();
+        staged.stage(&a, &json!("new-a")).unwrap();
+        staged.stage(&b, &json!("new-b")).unwrap();
+        let err = staged
+            .install_and(|| Err::<(), AppError>(AppError::InvalidInput("commit failed".into())))
+            .unwrap_err();
+
+        assert!(err.to_string().contains("commit failed"));
+        assert_eq!(read(&a), "old-a");
+        assert_eq!(read(&b), "old-b");
+        assert_eq!(dir.names(), ["a.json", "b.json"]);
+    }
+
+    /// #35：替换到一半失败（这里让第二个文件的临时文件消失），第一个文件也要回退。
+    #[test]
+    fn staged_rolls_back_when_a_replace_fails_midway() {
+        let dir = TempDir::new("midway");
+        let (a, b) = (dir.path("a.json"), dir.path("b.json"));
+        std::fs::write(&a, "old-a").unwrap();
+        std::fs::write(&b, "old-b").unwrap();
+
+        let mut staged = StagedWrites::default();
+        staged.stage(&a, &json!("new-a")).unwrap();
+        staged.stage(&b, &json!("new-b")).unwrap();
+        // 同模块内可以碰私有字段：抽掉第二个文件的临时文件，制造改名失败。
+        std::fs::remove_file(&staged.items[1].1).unwrap();
+        assert!(staged.install().is_err());
+
+        assert_eq!(read(&a), "old-a");
+        assert_eq!(read(&b), "old-b");
+        assert_eq!(dir.names(), ["a.json", "b.json"]);
+    }
+
+    /// #35：替换前不存在的文件，回退后应当重新不存在，而不是留下新文件。
+    #[test]
+    fn staged_rollback_removes_file_that_did_not_exist() {
+        let dir = TempDir::new("fresh");
+        let c = dir.path("c.json");
+        assert!(!c.exists());
+
+        let mut staged = StagedWrites::default();
+        staged.stage(&c, &json!("new")).unwrap();
+        staged
+            .install_and(|| Err::<(), AppError>(AppError::InvalidInput("boom".into())))
+            .unwrap_err();
+
+        assert!(
+            !c.exists(),
+            "a file that did not exist before must be gone again"
+        );
+        assert!(dir.names().is_empty(), "{:?}", dir.names());
+    }
 
     /// 多开：两个实例各改各的字段，合并后两边的修改都保留（2026-11-25 审查 A5）。
     #[test]

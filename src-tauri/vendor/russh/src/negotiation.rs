@@ -20,7 +20,7 @@ use rand::RngCore;
 
 use crate::cipher::CIPHERS;
 use crate::kex::{EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT, EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER};
-use crate::keys::encoding::{Encoding, Reader};
+use crate::keys::encoding::{Encoding, Position, Reader};
 use crate::keys::key;
 use crate::keys::key::{KeyPair, PublicKey};
 use crate::server::Config;
@@ -168,6 +168,11 @@ impl Named for KeyPair {
     }
 }
 
+/// name-list 的字节上限（RUSTSEC-2026-0494）。
+const MAX_NAME_LIST_BYTES: usize = 16 * 1024;
+/// name-list 的条目上限（RUSTSEC-2026-0494）。
+const MAX_NAME_LIST_ENTRIES: usize = 1024;
+
 pub(crate) trait Select {
     fn is_server() -> bool;
 
@@ -188,14 +193,7 @@ pub(crate) trait Select {
         }
         Ok(list)
     }
-}
 
-/// name-list 的字节上限（RUSTSEC-2026-0494）。
-const MAX_NAME_LIST_BYTES: usize = 16 * 1024;
-/// name-list 的条目上限（RUSTSEC-2026-0494）。
-const MAX_NAME_LIST_ENTRIES: usize = 1024;
-
-impl Select {
     /// `available_host_keys`, if present, is used to limit the host key algorithms to the ones we have keys for.
     fn read_kex(
         buffer: &[u8],
@@ -239,7 +237,7 @@ impl Select {
 
         // Host key
 
-        let key_string: &[u8] = r.read_string()?;
+        let key_string: &[u8] = Self::read_name_list(&mut r)?;
         let possible_host_key_algos = match available_host_keys {
             Some(available_host_keys) => pref.possible_host_key_algos_for_keys(available_host_keys),
             None => pref.key.iter().map(ToOwned::to_owned).collect::<Vec<_>>(),
@@ -257,7 +255,7 @@ impl Select {
 
         // Cipher
 
-        let cipher_string = r.read_string()?;
+        let cipher_string = Self::read_name_list(&mut r)?;
         let (_cipher_both_first, cipher) =
             Self::select(&pref.cipher, cipher_string).ok_or_else(|| {
                 debug!(
@@ -267,21 +265,21 @@ impl Select {
             );
                 Error::NoCommonCipher
             })?;
-        r.read_string()?; // cipher server-to-client.
+        Self::read_name_list(&mut r)?; // cipher server-to-client.
         debug!("kex {}", line!());
 
         // MAC
 
         let need_mac = CIPHERS.get(&cipher).map(|x| x.needs_mac()).unwrap_or(false);
 
-        let client_mac = if let Some((_, m)) = Self::select(&pref.mac, r.read_string()?) {
+        let client_mac = if let Some((_, m)) = Self::select(&pref.mac, Self::read_name_list(&mut r)?) {
             m
         } else if need_mac {
             return Err(Error::NoCommonMac);
         } else {
             mac::NONE
         };
-        let server_mac = if let Some((_, m)) = Self::select(&pref.mac, r.read_string()?) {
+        let server_mac = if let Some((_, m)) = Self::select(&pref.mac, Self::read_name_list(&mut r)?) {
             m
         } else if need_mac {
             return Err(Error::NoCommonMac);
@@ -294,7 +292,7 @@ impl Select {
         debug!("kex {}", line!());
         // client-to-server compression.
         let client_compression =
-            if let Some((_, c)) = Self::select(&pref.compression, r.read_string()?) {
+            if let Some((_, c)) = Self::select(&pref.compression, Self::read_name_list(&mut r)?) {
                 compression::Compression::new(&c)
             } else {
                 return Err(Error::NoCommonCompression);
@@ -302,7 +300,7 @@ impl Select {
         debug!("kex {}", line!());
         // server-to-client compression.
         let server_compression =
-            if let Some((_, c)) = Self::select(&pref.compression, r.read_string()?) {
+            if let Some((_, c)) = Self::select(&pref.compression, Self::read_name_list(&mut r)?) {
                 compression::Compression::new(&c)
             } else {
                 return Err(Error::NoCommonCompression);
@@ -421,4 +419,125 @@ pub fn write_kex(
     buf.push(0); // doesn't follow
     buf.extend(&[0, 0, 0, 0]); // reserved
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 一份 KEXINIT 负载：消息号 + cookie + 8 个算法 name-list + 语言等尾部字段。
+    /// `lists` 依次是 kex、host key、cipher×2、mac×2、compression×2。
+    fn kexinit(lists: [&[u8]; 8]) -> CryptoVec {
+        let mut buf = CryptoVec::new();
+        buf.push(msg::KEXINIT);
+        buf.extend(&[0u8; 16]);
+        for list in lists {
+            buf.extend_ssh_string(list);
+        }
+        buf.extend_ssh_string(b""); // languages client-to-server
+        buf.extend_ssh_string(b""); // languages server-to-client
+        buf.push(0); // first_kex_packet_follows
+        buf.extend(&[0, 0, 0, 0]); // reserved
+        buf
+    }
+
+    /// 每个字段都能协商通过的基准 KEXINIT。
+    fn baseline() -> [&'static [u8]; 8] {
+        [
+            b"curve25519-sha256",
+            b"ssh-ed25519",
+            b"aes128-ctr",
+            b"aes128-ctr",
+            b"hmac-sha2-256",
+            b"hmac-sha2-256",
+            b"none",
+            b"none",
+        ]
+    }
+
+    fn read(buf: &CryptoVec) -> Result<Names, Error> {
+        Client::read_kex(buf, &Preferred::default(), None)
+    }
+
+    #[test]
+    fn well_formed_kexinit_is_negotiated() {
+        let names = read(&kexinit(baseline())).unwrap();
+
+        assert_eq!(names.kex, kex::CURVE25519);
+        assert_eq!(names.key, key::ED25519);
+        assert!(matches!(
+            names.client_compression,
+            compression::Compression::None
+        ));
+    }
+
+    /// 客户端自己写出的 KEXINIT 必须能被同一份偏好表读回。
+    #[test]
+    fn write_kex_output_round_trips_through_read_kex() {
+        let pref = Preferred::default();
+        let mut buf = CryptoVec::new();
+        write_kex(&pref, &mut buf, None).unwrap();
+
+        let names = Client::read_kex(&buf, &pref, None).unwrap();
+        assert_eq!(names.kex, pref.kex[0]);
+        assert_eq!(names.key, pref.key[0]);
+        assert_eq!(names.cipher, pref.cipher[0]);
+        assert_eq!(names.client_mac, pref.mac[0]);
+    }
+
+    /// RUSTSEC-2026-0494：name-list 恰好 16 KiB 时通过边界检查（之后因无公共
+    /// 算法而协商失败），多 1 个字节即被拒绝。
+    #[test]
+    fn oversized_name_list_is_rejected() {
+        let at_limit = vec![b'a'; MAX_NAME_LIST_BYTES];
+        let mut lists: [&[u8]; 8] = baseline();
+        lists[0] = &at_limit;
+        assert!(matches!(read(&kexinit(lists)), Err(Error::NoCommonKexAlgo)));
+
+        let over = vec![b'a'; MAX_NAME_LIST_BYTES + 1];
+        let mut lists: [&[u8]; 8] = baseline();
+        lists[0] = &over;
+        assert!(matches!(read(&kexinit(lists)), Err(Error::Inconsistent)));
+    }
+
+    /// RUSTSEC-2026-0494：1024 项在限内，1025 项被拒绝（两个列表都远小于 16 KiB）。
+    #[test]
+    fn name_list_with_too_many_entries_is_rejected() {
+        let joined = |entries: usize| vec![b"a".as_slice(); entries].join(&b',');
+        let at_limit = joined(MAX_NAME_LIST_ENTRIES);
+        let mut lists: [&[u8]; 8] = baseline();
+        lists[0] = &at_limit;
+        assert!(matches!(read(&kexinit(lists)), Err(Error::NoCommonKexAlgo)));
+
+        let over = joined(MAX_NAME_LIST_ENTRIES + 1);
+        let mut lists: [&[u8]; 8] = baseline();
+        lists[0] = &over;
+        assert!(matches!(read(&kexinit(lists)), Err(Error::Inconsistent)));
+    }
+
+    /// 8 个算法 name-list 字段逐个换成超长列表，每一个都必须被拦下。
+    #[test]
+    fn every_name_list_field_is_bounded() {
+        let over = vec![b'a'; MAX_NAME_LIST_BYTES + 1];
+        for field in 0..8 {
+            let mut lists: [&[u8]; 8] = baseline();
+            lists[field] = &over;
+            assert!(
+                matches!(read(&kexinit(lists)), Err(Error::Inconsistent)),
+                "field {} was not bounded",
+                field
+            );
+        }
+    }
+
+    /// 服务端一侧共用同一个 name-list 读取函数（X-Term 不用服务端，仅作对照）。
+    #[test]
+    fn server_side_reader_applies_the_same_bound() {
+        let over = vec![b'a'; MAX_NAME_LIST_BYTES + 1];
+        let mut lists: [&[u8]; 8] = baseline();
+        lists[0] = &over;
+
+        let err = Server::read_kex(&kexinit(lists), &Preferred::default(), None).unwrap_err();
+        assert!(matches!(err, Error::Inconsistent));
+    }
 }

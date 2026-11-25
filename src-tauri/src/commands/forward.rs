@@ -12,6 +12,7 @@ use crate::events::{self, ForwardStateEvent};
 use crate::ssh::session::resolve_credential;
 use crate::ssh::tunnel::{TunnelKind, TunnelSpec};
 use crate::state::AppState;
+use crate::storage::db::port_col;
 
 /// 连接存活监控的轮询间隔。
 const TUNNEL_MONITOR_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -52,22 +53,6 @@ fn spawn_tunnel_monitor(app: AppHandle, state: AppState, rule_id: String, tunnel
             }
         }
     });
-}
-
-/// 从查询结果读取端口列；越界（> 65535 或负数）报错而非 `as u16` 静默截断
-/// （截断会把 70000 静默变成 4464，绑定到错误的端口）。
-fn port_col(r: &rusqlite::Row, idx: usize) -> rusqlite::Result<u16> {
-    let v = r.get::<_, i64>(idx)?;
-    u16::try_from(v).map_err(|_| {
-        rusqlite::Error::FromSqlConversionFailure(
-            idx,
-            rusqlite::types::Type::Integer,
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("端口号超出 0-65535: {}", v),
-            )),
-        )
-    })
 }
 
 /// 转发规则（与数据库表对应）。

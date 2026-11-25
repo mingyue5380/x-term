@@ -26,6 +26,8 @@ const routes: RouteRecordRaw[] = [
       { path: "keys", redirect: { name: "credentials" } },
       { path: "mfa", redirect: { name: "credentials", query: { tab: "mfa" } } },
       { path: "mcp", name: "mcp", component: () => import("@/views/McpView.vue") },
+      // 日志审计（操作记录 + 会话日志）。
+      { path: "audit", name: "audit", component: () => import("@/views/AuditView.vue") },
       { path: "settings", name: "settings", component: () => import("@/views/Settings.vue") },
     ],
   },

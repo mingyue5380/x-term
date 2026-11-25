@@ -310,8 +310,10 @@ fn installer_file_name(url: &reqwest::Url, version: &str) -> String {
     let name = safe(last).trim_matches('.').to_string();
     let stem = name.split('.').next().unwrap_or("");
     if name.is_empty() || is_windows_reserved(stem) {
-        let version = safe(version).trim_matches('.');
-        return format!("X-Term_{}_setup.exe", version);
+        // `safe()` 返回临时 String，先落到局部变量再裁剪（否则借用挂在语句末尾
+        // 即释放的临时值上，E0716）。
+        let version = safe(version);
+        return format!("X-Term_{}_setup.exe", version.trim_matches('.'));
     }
     name
 }

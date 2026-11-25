@@ -45,18 +45,13 @@ impl TerminalSession {
 
     /// 带写完成确认的写入（背压用）。
     ///
-    /// SSH / 本地会话返回后台任务的写确认 receiver；Telnet 写是同步的，
-    /// 直接返回已完成的 receiver。见 [`SshSession::write_with_ack`]。
+    /// 三种会话都返回后台任务的写确认 receiver，数据真正写出去之后才完成。
+    /// 见 [`SshSession::write_with_ack`]、[`crate::telnet::session::TelnetSession::write_with_ack`]。
     pub fn write_with_ack(&self, data: Vec<u8>) -> AppResult<tokio::sync::oneshot::Receiver<()>> {
         match self {
             TerminalSession::Ssh(s) => s.write_with_ack(data),
             TerminalSession::Local(s) => s.write_with_ack(data),
-            TerminalSession::Telnet(s) => {
-                s.write(data)?;
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                let _ = tx.send(());
-                Ok(rx)
-            }
+            TerminalSession::Telnet(s) => s.write_with_ack(data),
         }
     }
     pub fn resize(&self, cols: u32, rows: u32) -> AppResult<()> {

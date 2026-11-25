@@ -9,6 +9,7 @@ import App from "./App.vue";
 import router from "./router";
 import "./styles/main.css";
 import { useSettingsStore } from "@/stores/settings";
+import { useTerminalsStore } from "@/stores/terminals";
 import { openExternalUrl } from "@/api/system";
 import { info, warn, error, debug } from "@tauri-apps/plugin-log";
 
@@ -88,14 +89,21 @@ for (const [key, component] of Object.entries(ElementPlusIconsVue)) {
   app.component(key, component as never);
 }
 
-app.use(createPinia());
+const pinia = createPinia();
+app.use(pinia);
 app.use(router);
 app.use(ElementPlus);
 
-// 挂载前预热加载设置：避免页面已可交互但设置仍为默认值的窗口期（启动早期
+// 挂载前预热加载设置：避免页面已可交互而设置仍为默认值的窗口期（启动早期
 // Vite 编译 / IPC 初始化竞态），否则桌面连接方式等会误用默认值直到有人重试。
 // 失败不阻塞渲染：App.vue 有重试兜底，使用方（如桌面连接）也有未加载补齐。
 const settings = useSettingsStore();
 await settings.load().catch(() => {});
+
+// 本窗口是由"拖出页签"新建的时，后端暂存了要接管的页签：必须在挂载前取走，
+// 首帧就渲染出页签与终端（主窗口与普通启动取到的是空列表）。
+await useTerminalsStore(pinia)
+  .takeHandoff()
+  .catch(() => {});
 
 app.mount("#app");

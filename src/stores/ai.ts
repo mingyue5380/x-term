@@ -225,8 +225,34 @@ export const makeAiStore = (id: string) =>
     return writePersist();
   }
 
-  /** 启动时从文件加载历史会话，替换默认的空对话。文件为空则保留默认。 */
-  async function loadPersisted() {
+  /** 首次加载的 promise；之后的 `loadPersisted()` 调用直接返回它。读盘失败时清空，下次调用重试。 */
+  let loaded: Promise<void> | null = null;
+
+  /**
+   * 加载历史会话。只在**首次调用成功时**真正读盘，之后直接返回（读盘失败则下次
+   * 调用重试）。
+   *
+   * 历史缺陷（11-10 #40 / #41）：以前每次调用都用磁盘版本整体替换会话，而调用点
+   * 在 MainLayout 的 onMounted 里——
+   * - 锁定再解锁后 MainLayout 重挂载，会再加载一次：锁定期间收到的那轮回复还在
+   *   防抖窗口里没落盘，被磁盘上的旧版本冲掉；
+   * - 启动时读盘还没返回，用户已经发了一条消息（或流式事件先到），加载完成后
+   *   这条消息连同整个会话被替换掉。
+   *
+   * 现在只加载一次；读盘期间内存里**已经有内容**的会话 / 归档（以及当前选中的
+   * 会话）都保留，不会被磁盘版本覆盖。
+   */
+  async function loadPersisted(): Promise<void> {
+    if (!loaded) {
+      loaded = loadFromDisk().then((ok) => {
+        if (!ok) loaded = null;
+      });
+    }
+    return loaded;
+  }
+
+  /** 读盘并合并进内存；返回是否读取成功。 */
+  async function loadFromDisk(): Promise<boolean> {
     try {
       const list = await aiApi.aiListConversations(domain);
       // 按 archived 标记拆分为「打开中的会话」与「历史归档」两个列表。
@@ -246,14 +272,26 @@ export const makeAiStore = (id: string) =>
         updatedAt: c.updatedAt,
         archivedAt: c.archivedAt,
       });
-      const open = list.filter((c) => !c.archived).map(restore);
-      archives.value = list.filter((c) => c.archived).map(restore);
+      // 读盘期间内存里已经有内容的会话 / 归档不在磁盘列表里，必须原样保留。
+      const diskIds = new Set(list.map((c) => c.id));
+      const localOpen = conversations.value.filter(
+        (c) => !diskIds.has(c.id) && (c.messages.length > 0 || c.sending),
+      );
+      const localArchived = archives.value.filter((c) => !diskIds.has(c.id));
+      const open = [...localOpen, ...list.filter((c) => !c.archived).map(restore)];
+      archives.value = [...localArchived, ...list.filter((c) => c.archived).map(restore)];
       if (open.length > 0) {
+        const previousActive = activeCid.value;
         conversations.value = open;
-        activeCid.value = conversations.value[0].id;
+        // 当前选中的会话仍然存在就保持选中，否则落到第一个。
+        activeCid.value = open.some((c) => c.id === previousActive)
+          ? previousActive
+          : open[0].id;
       }
+      return true;
     } catch {
-      /* 读失败保持默认 */
+      /* 读失败保持默认；下次调用 loadPersisted 时重试。 */
+      return false;
     }
   }
 
@@ -479,6 +517,21 @@ export const makeAiStore = (id: string) =>
       conv.activeRequestId = null;
       requestToCid.delete(requestId);
     }
+  }
+
+  /**
+   * 移除会话 `cid` 中下标 `keep` 及之后的消息。
+   *
+   * 给"不该留在上下文里的一次性请求"用（如把当前会话总结成 skill）：这类请求借用
+   * `send` 发出，结束后把这次加进会话的消息整段拿掉。留着的话，之后每一轮请求
+   * 都会把总结提示词和总结结果当作对话历史带给模型（11-10 #47），面板里也会多出
+   * 一轮与正事无关的问答。
+   */
+  function discardMessagesFrom(cid: string, keep: number) {
+    const conv = conversations.value.find((c) => c.id === cid);
+    if (!conv || keep < 0 || keep >= conv.messages.length) return;
+    conv.messages.splice(keep);
+    persist();
   }
 
   /** 根据 requestId 定位会话；找不到返回 null。 */
@@ -1087,6 +1140,7 @@ export const makeAiStore = (id: string) =>
     deleteMessage,
     regenerate,
     loadPersisted,
+    discardMessagesFrom,
     flushPersist,
   };
 });

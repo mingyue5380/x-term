@@ -24,7 +24,27 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::error::{AppError, AppResult};
-use crate::file_backend::{FileBackend, FileEntry, FileMeta, ProgressCb};
+use crate::file_backend::{
+    ChunkSource, FileBackend, FileEntry, FileMeta, ProgressCb, download_to_local,
+    ensure_local_writable, never_cancel,
+};
+
+/// S3 下载流的数据源，适配 [`ChunkSource`]。
+struct S3DownloadStream {
+    inner: futures::stream::BoxStream<'static, reqwest::Result<bytes::Bytes>>,
+}
+
+#[async_trait]
+impl ChunkSource for S3DownloadStream {
+    async fn next_chunk(&mut self) -> AppResult<Option<Vec<u8>>> {
+        use futures::StreamExt;
+        match self.inner.next().await {
+            None => Ok(None),
+            Some(Err(e)) => Err(AppError::Storage(format!("读取下载流失败: {}", e))),
+            Some(Ok(chunk)) => Ok(Some(chunk.to_vec())),
+        }
+    }
+}
 
 /// HMAC-SHA256 类型别名（SigV4 签名用）。
 type HmacSha256 = Hmac<Sha256>;
@@ -95,6 +115,22 @@ pub struct S3Backend {
     client: Client,
 }
 
+/// 解析后的 endpoint。
+///
+/// `host` 只含主机与端口；endpoint 里的路径前缀（如 `https://gw.example.com/s3/tenant1`
+/// 的 `/s3/tenant1`）单独放在 `prefix`——它是请求路径的一部分，不是 host。
+///
+/// 历史缺陷（10-13）：以前把前缀拼进了 host 串。path-style 下 `Host` 头因此带着
+/// 路径，而 canonical URI 是 `/<bucket>/<key>`、漏掉了前缀，两头都对不上，
+/// 带前缀的网关地址一律 `SignatureDoesNotMatch`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Endpoint {
+    scheme: String,
+    host: String,
+    /// 路径前缀：空串，或以 `/` 开头、不以 `/` 结尾。
+    prefix: String,
+}
+
 impl S3Backend {
     /// 创建一个新的 S3 后端实例（不发起连接，首次请求时建连）。
     ///
@@ -137,22 +173,30 @@ impl S3Backend {
         trimmed.to_string()
     }
 
-    /// 解析 endpoint 为 (scheme, host_with_port)。
-    /// 用 reqwest::Url 统一处理，兼容大小写 scheme、带端口/路径前缀的 endpoint。
-    /// 失败时回退到手工 trim 解析（兼容旧逻辑）。
-    fn parse_endpoint(&self) -> (String, String) {
+    /// 解析 endpoint。用 reqwest::Url 统一处理，兼容大小写 scheme、带端口/路径
+    /// 前缀的 endpoint。失败时回退到手工解析（兼容旧逻辑）。
+    fn parse_endpoint(&self) -> Endpoint {
         let ep = self.config.endpoint.trim();
         if let Ok(url) = reqwest::Url::parse(ep) {
             let scheme = url.scheme().to_lowercase();
-            let host = url.host_str().map(|h| h.to_lowercase()).unwrap_or_default();
-            let port = url.port();
-            // 保留 endpoint 里 path 前缀（部分自建存储 endpoint 带 /prefix）。
-            let path = url.path().trim_end_matches('/');
-            let host_with_port = match port {
-                Some(p) => format!("{}:{}{}", host, p, path),
-                None => format!("{}{}", host, path),
-            };
-            return (scheme, host_with_port);
+            // 没写 scheme 的 `minio.local:9000/pfx` 也会「解析成功」——`minio.local`
+            // 被当成 scheme、没有 host。只有 http / https 且解析出 host 才算数。
+            if matches!(scheme.as_str(), "http" | "https") {
+                if let Some(host) = url.host_str() {
+                    let host = match url.port() {
+                        // Url::parse 对默认端口（https 的 443、http 的 80）返回 None，
+                        // 与请求实际使用的端口一致。
+                        Some(p) => format!("{}:{}", host.to_lowercase(), p),
+                        None => host.to_lowercase(),
+                    };
+                    let prefix = url.path().trim_end_matches('/').to_string();
+                    return Endpoint {
+                        scheme,
+                        host,
+                        prefix,
+                    };
+                }
+            }
         }
         // 回退：手工解析（与旧逻辑一致）。
         let lower = ep.to_ascii_lowercase();
@@ -163,85 +207,72 @@ impl S3Backend {
         } else {
             ("https", ep)
         };
-        (scheme.into(), rest.trim_end_matches('/').to_string())
+        let rest = rest.trim_end_matches('/');
+        let (host, prefix) = match rest.find('/') {
+            Some(i) => (rest[..i].to_string(), rest[i..].to_string()),
+            None => (rest.to_string(), String::new()),
+        };
+        Endpoint {
+            scheme: scheme.into(),
+            host,
+            prefix,
+        }
     }
 
-    /// 签名用的 host 头值（含端口）。
+    /// 签名用的 host 头值（含端口，不含路径前缀）。
     /// - path-style：endpoint 的 host（如 `minio.local:9000`）。
     /// - virtual-hosted：`<bucket>.<host>`（如 `mybucket.s3.amazonaws.com`）。
     fn signing_host(&self) -> String {
-        let (_, host) = self.parse_endpoint();
+        let host = self.parse_endpoint().host;
         if self.config.path_style {
             host
         } else {
-            // virtual-hosted：去掉 endpoint 里的 path 前缀，bucket 插到 host 前。
-            let bare_host = host.split('/').next().unwrap_or(&host);
-            let path = host.strip_prefix(bare_host).unwrap_or("");
-            format!("{}.{}{}", self.config.bucket, bare_host, path)
+            format!("{}.{}", self.config.bucket, host)
         }
     }
 
-    /// 完整请求 URL（reqwest 发请求用）。
-    /// - path-style：`<endpoint>/<bucket>/<key>`。
-    /// - virtual-hosted：`<scheme>://<bucket>.<host>/<key>`。
-    fn object_url(&self, key: &str) -> String {
-        let (scheme, host) = self.parse_endpoint();
+    /// object key 的每个路径段分别做 SigV4 编码（`/` 保留为分隔符）。
+    fn encode_key(key: &str) -> String {
         let key = Self::normalize_key(key);
-        let encoded: String = if key.is_empty() {
-            String::new()
-        } else {
-            key.split('/')
-                .map(|seg| utf8_percent_encode(seg, S3_ENCODE_SET).to_string())
-                .collect::<Vec<_>>()
-                .join("/")
-        };
-        if self.config.path_style {
-            if encoded.is_empty() {
-                format!("{}://{}/{}", scheme, host, self.config.bucket)
-            } else {
-                format!("{}://{}/{}/{}", scheme, host, self.config.bucket, encoded)
-            }
-        } else {
-            // virtual-hosted：URL host 用 <bucket>.<host>，path 不含 bucket。
-            let bare_host = host.split('/').next().unwrap_or(&host);
-            let path = host.strip_prefix(bare_host).unwrap_or("");
-            if encoded.is_empty() {
-                format!("{}://{}.{}{}", scheme, self.config.bucket, bare_host, path)
-            } else {
-                format!(
-                    "{}://{}.{}{}/{}",
-                    scheme, self.config.bucket, bare_host, path, encoded
-                )
-            }
-        }
+        key.split('/')
+            .map(|seg| utf8_percent_encode(seg, S3_ENCODE_SET).to_string())
+            .collect::<Vec<_>>()
+            .join("/")
     }
 
-    /// SigV4 canonical URI（path-style 含 `/<bucket>`，virtual-hosted 仅 `/` + key）。
+    /// SigV4 canonical URI：endpoint 路径前缀 + （path-style 的 `/<bucket>`）+ `/<key>`。
+    /// virtual-hosted 的 bucket 在 host 里，路径中不出现。
     fn canonical_uri(&self, key: &str) -> String {
-        let key_norm = Self::normalize_key(key);
-        let encoded: String = if key_norm.is_empty() {
-            String::new()
-        } else {
-            key_norm
-                .split('/')
-                .map(|seg| utf8_percent_encode(seg, S3_ENCODE_SET).to_string())
-                .collect::<Vec<_>>()
-                .join("/")
-        };
+        let prefix = &self.parse_endpoint().prefix;
+        let encoded = Self::encode_key(key);
+        let mut path = String::from(prefix);
         if self.config.path_style {
-            if encoded.is_empty() {
-                format!("/{}", self.config.bucket)
-            } else {
-                format!("/{}/{}", self.config.bucket, encoded)
-            }
-        } else {
-            // virtual-hosted：bucket 已在 host 头里，canonical URI 不含 bucket。
-            if encoded.is_empty() {
-                "/".to_string()
-            } else {
-                format!("/{}", encoded)
-            }
+            path.push('/');
+            path.push_str(&self.config.bucket);
         }
+        if !encoded.is_empty() || !self.config.path_style {
+            path.push('/');
+            path.push_str(&encoded);
+        }
+        path
+    }
+
+    /// 完整请求 URL（reqwest 发请求用）。路径与 [`Self::canonical_uri`] 完全一致。
+    /// - path-style：`<scheme>://<host><prefix>/<bucket>/<key>`。
+    /// - virtual-hosted：`<scheme>://<bucket>.<host><prefix>/<key>`。
+    fn object_url(&self, key: &str) -> String {
+        let endpoint = self.parse_endpoint();
+        let authority = if self.config.path_style {
+            endpoint.host
+        } else {
+            format!("{}.{}", self.config.bucket, endpoint.host)
+        };
+        format!(
+            "{}://{}{}",
+            endpoint.scheme,
+            authority,
+            self.canonical_uri(key)
+        )
     }
 
     /// 发起一个已签名请求，返回 reqwest RequestBuilder（调用方负责 .send()）。
@@ -805,50 +836,16 @@ impl FileBackend for S3Backend {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
 
-        use tokio::io::AsyncWriteExt;
-        let mut file = tokio::fs::File::create(local_path).await.map_err(|e| {
-            AppError::Io(std::io::Error::new(
-                e.kind(),
-                format!("无法创建本地文件 `{}`: {}", local_path.display(), e),
-            ))
-        })?;
-
-        // 流式写盘；中途任意错误都清理已创建的残文件，避免留下半截文件误导用户。
-        let write_result: AppResult<()> = async {
-            let mut stream = resp.bytes_stream();
-            use futures::StreamExt;
-            let mut transferred: u64 = 0;
-            while let Some(chunk) = stream.next().await {
-                let chunk =
-                    chunk.map_err(|e| AppError::Storage(format!("读取下载流失败: {}", e)))?;
-                file.write_all(&chunk).await.map_err(|e| {
-                    AppError::Io(std::io::Error::new(
-                        e.kind(),
-                        format!("写入本地文件失败: {}", e),
-                    ))
-                })?;
-                transferred += chunk.len() as u64;
-                progress(transferred, total);
-            }
-            file.flush().await.map_err(|e| {
-                AppError::Io(std::io::Error::new(
-                    e.kind(),
-                    format!("刷新本地文件失败: {}", e),
-                ))
-            })?;
-            Ok(())
-        }
-        .await;
-
-        match write_result {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                // 关闭句柄后删除残文件（忽略删除自身的错误）。
-                drop(file);
-                let _ = tokio::fs::remove_file(local_path).await;
-                Err(e)
-            }
-        }
+        // 落盘走各后端共用的「临时文件 → 改名」：传输期间目标原封不动，出错时不再
+        // 留下半截文件、也不会删掉原来那份（#23）。
+        ensure_local_writable(local_path).await?;
+        use futures::StreamExt;
+        let mut source = S3DownloadStream {
+            inner: resp.bytes_stream().boxed(),
+        };
+        download_to_local(local_path, total, &progress, &never_cancel(), &mut source)
+            .await
+            .map(|_| ())
     }
 
     async fn upload(&self, local_path: &Path, remote: &str, progress: ProgressCb) -> AppResult<()> {
@@ -1141,4 +1138,100 @@ fn md5_hash(data: &[u8]) -> [u8; 16] {
     let mut out = [0u8; 16];
     out.copy_from_slice(&digest);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn backend(endpoint: &str, path_style: bool) -> S3Backend {
+        S3Backend::new(S3Config {
+            endpoint: endpoint.into(),
+            region: "us-east-1".into(),
+            bucket: "tenant-data".into(),
+            access_key: "AK".into(),
+            secret_key: "SK".into(),
+            path_style,
+        })
+        .unwrap()
+    }
+
+    fn parts(endpoint: &Endpoint) -> (&str, &str, &str) {
+        (endpoint.scheme.as_str(), endpoint.host.as_str(), endpoint.prefix.as_str())
+    }
+
+    /// 请求 URL 的路径必须与 canonical URI 逐字节一致，否则签名必失败。
+    #[test]
+    fn request_url_path_equals_canonical_uri() {
+        for (endpoint, path_style) in [
+            ("https://gw.example.com/s3/tenant1", true),
+            ("https://gw.example.com/s3/tenant1/", true),
+            ("http://minio.local:9000", true),
+            ("https://s3.amazonaws.com", false),
+            ("https://gw.example.com/s3", false),
+            ("minio.local:9000/pfx", true),
+        ] {
+            let s3 = backend(endpoint, path_style);
+            for key in ["", "k.txt", "logs/2026/a b.log", "目录/文件 名.txt", "a~b*c"] {
+                let url = reqwest::Url::parse(&s3.object_url(key)).unwrap();
+                assert_eq!(url.path(), s3.canonical_uri(key), "{endpoint} path_style={path_style} key={key:?}");
+                // Host 头与 URL 的 authority 一致（virtual-hosted 的 bucket 前缀除外）。
+                assert_eq!(url.host_str().unwrap(), s3.signing_host().split(':').next().unwrap(), "{endpoint}");
+            }
+        }
+    }
+
+    /// B16（10-13）：endpoint 带路径前缀时，Host 只含主机与端口，前缀进 canonical URI。
+    /// 以前前缀被拼进 host：Host 头带着路径、canonical URI 却漏了前缀，带前缀的
+    /// 网关地址一律 SignatureDoesNotMatch。
+    #[test]
+    fn endpoint_path_prefix_goes_into_the_path_not_the_host() {
+        let s3 = backend("https://gw.example.com/s3/tenant1/", true);
+        assert_eq!(parts(&s3.parse_endpoint()), ("https", "gw.example.com", "/s3/tenant1"));
+        assert_eq!(s3.signing_host(), "gw.example.com");
+        assert_eq!(s3.canonical_uri("logs/a b.log"), "/s3/tenant1/tenant-data/logs/a%20b.log");
+        assert_eq!(
+            s3.object_url("logs/a b.log"),
+            "https://gw.example.com/s3/tenant1/tenant-data/logs/a%20b.log"
+        );
+        // 列 bucket（key 为空）：路径到 bucket 为止。
+        assert_eq!(s3.canonical_uri(""), "/s3/tenant1/tenant-data");
+    }
+
+    /// 不带前缀、带端口、默认端口、大小写：与旧行为一致。
+    #[test]
+    fn endpoint_without_prefix_and_with_port() {
+        let s3 = backend("http://minio.local:9000", true);
+        assert_eq!(parts(&s3.parse_endpoint()), ("http", "minio.local:9000", ""));
+        assert_eq!(s3.signing_host(), "minio.local:9000");
+        assert_eq!(s3.object_url("k"), "http://minio.local:9000/tenant-data/k");
+        assert_eq!(s3.object_url(""), "http://minio.local:9000/tenant-data");
+
+        let s3 = backend("HTTPS://S3.Example.com:443/", true);
+        assert_eq!(parts(&s3.parse_endpoint()), ("https", "s3.example.com", ""));
+    }
+
+    /// virtual-hosted：bucket 进 host，前缀留在路径里。
+    #[test]
+    fn virtual_hosted_style_keeps_prefix_in_path() {
+        let s3 = backend("https://s3.amazonaws.com", false);
+        assert_eq!(s3.signing_host(), "tenant-data.s3.amazonaws.com");
+        assert_eq!(s3.object_url("a/k.txt"), "https://tenant-data.s3.amazonaws.com/a/k.txt");
+        assert_eq!(s3.canonical_uri(""), "/");
+
+        let s3 = backend("https://gw.example.com/s3", false);
+        assert_eq!(s3.signing_host(), "tenant-data.gw.example.com");
+        assert_eq!(s3.object_url("k"), "https://tenant-data.gw.example.com/s3/k");
+        assert_eq!(s3.canonical_uri("k"), "/s3/k");
+    }
+
+    /// 没写 scheme 的 endpoint 走手工解析：`minio.local:9000/pfx` 不会被当成
+    /// scheme 为 `minio.local` 的 URL。
+    #[test]
+    fn endpoint_without_scheme_is_parsed_by_hand() {
+        let s3 = backend("minio.local:9000/pfx", true);
+        assert_eq!(parts(&s3.parse_endpoint()), ("https", "minio.local:9000", "/pfx"));
+        let s3 = backend("minio.local", true);
+        assert_eq!(parts(&s3.parse_endpoint()), ("https", "minio.local", ""));
+    }
 }

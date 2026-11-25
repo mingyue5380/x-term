@@ -1,0 +1,382 @@
+From: X-Term maintainers
+Subject: [PATCH] russh 0.45.0: 回移 RUSTSEC-2026-0494（CVE-2026-48110）字段先校验再分配
+
+两部分：
+1. keyboard-interactive 应答的 num-prompts：原实现先按服务端声明的数量
+   Vec::with_capacity 再逐个读取，一个 u32::MAX 就让客户端尝试分配上百 GiB
+   （分配失败即 abort）。改为先校验「数量 <= 剩余字节数 / 5」。
+2. KEXINIT 的 8 个算法 name-list：超过 16 KiB 或 1024 项即拒绝。0.45 的
+   select 是原地按逗号切分、不逐项分配，不存在上游修复的那种放大，这里只是
+   让边界与上游一致。
+
+对应上游：311f6cf1（提示数）与 72b250aa（name-list，修复版本 0.61.0）。
+---
+diff --git a/src/client/encrypted.rs b/src/client/encrypted.rs
+index 0597cb2..259f726 100644
+--- a/src/client/encrypted.rs
++++ b/src/client/encrypted.rs
+@@ -290,7 +290,17 @@ impl Session {
+                             let n_prompts = r.read_u32().map_err(crate::Error::from)?;
+ 
+                             // read prompts
+-                            let mut prompts = Vec::with_capacity(n_prompts.try_into().unwrap_or(0));
++                            // 回移 RUSTSEC-2026-0494（上游 311f6cf）：每个提示至少占
++                            // 4 字节长度 + 1 字节回显标志，声明数量不可能超过「剩余
++                            // 字节数 / 5」。原实现先按服务端给的 n_prompts 分配、再
++                            // 逐个读取——回一个 u32::MAX 就能让客户端尝试分配上百 GiB
++                            // （分配失败即 abort，整个进程退出）。
++                            let max_prompts = r.remaining_len() / 5;
++                            let n_prompts = n_prompts as usize;
++                            if n_prompts > max_prompts {
++                                return Err(crate::Error::Inconsistent.into());
++                            }
++                            let mut prompts = Vec::with_capacity(n_prompts);
+                             for _i in 0..n_prompts {
+                                 let prompt = String::from_utf8_lossy(
+                                     r.read_string().map_err(crate::Error::from)?,
+@@ -1545,5 +1555,104 @@ mod tests {
+         let payload = next_packet_payload(&mut session.common.encrypted.as_mut().unwrap().write);
+         assert_eq!(payload, vec![msg::CHANNEL_SUCCESS, 0, 0, 0, 100]);
+     }
++
++    // ---- RUSTSEC-2026-0494：字段先校验再分配 ----
++
++    /// 处于「已发出 keyboard-interactive、等待服务器应答」状态的会话。
++    fn keyboard_interactive_session() -> (
++        Session,
++        UnboundedReceiver<Reply>,
++        mpsc::Sender<Msg>,
++    ) {
++        let auth_request = auth::AuthRequest {
++            methods: auth::MethodSet::all(),
++            partial_success: false,
++            current: Some(auth::CurrentRequest::KeyboardInteractive {
++                submethods: String::new(),
++            }),
++            rejection_count: 0,
++        };
++        new_session(
++            EncryptedState::WaitingAuthRequest(auth_request),
++            Some(auth::Method::KeyboardInteractive {
++                submethods: String::new(),
++            }),
++        )
++    }
++
++    /// `USERAUTH_INFO_REQUEST`：name、instructions、language、num-prompts、提示列表。
++    /// `declared_count` 可与实际提示数不一致，用来伪造声明数量。
++    fn info_request(prompts: &[(&str, bool)], declared_count: Option<u32>) -> Vec<u8> {
++        let mut p = vec![msg::USERAUTH_INFO_REQUEST_OR_USERAUTH_PK_OK];
++        ssh_string(&mut p, b"name");
++        ssh_string(&mut p, b"instructions");
++        ssh_string(&mut p, b"");
++        let count = declared_count.unwrap_or(prompts.len() as u32);
++        p.extend_from_slice(&count.to_be_bytes());
++        for (text, echo) in prompts {
++            ssh_string(&mut p, text.as_bytes());
++            p.push(u8::from(*echo));
++        }
++        p
++    }
++
++    /// 恶意服务端把 num-prompts 填成 u32::MAX：必须在分配之前被拒绝，
++    /// 且不向应用发出任何 Reply。
++    #[tokio::test]
++    async fn oversized_keyboard_interactive_prompt_count_is_rejected() {
++        let (mut session, mut replies, _msg_tx) = keyboard_interactive_session();
++        let mut probe = Probe::default();
++
++        for packet in [
++            info_request(&[], Some(u32::MAX)),
++            info_request(&[("Password: ", false)], Some(100)),
++        ] {
++            let err = session
++                .client_read_encrypted(&mut probe, &mut Wrapping(0), &packet)
++                .await
++                .expect_err("declared prompt count exceeding the packet must fail");
++            assert!(matches!(err, crate::Error::Inconsistent));
++        }
++
++        assert!(replies.try_recv().is_err(), "malformed packet must not emit a reply");
++    }
++
++    /// 对照：正常的键盘交互挑战照常转发给应用，应答照常写入发送缓冲。
++    #[tokio::test]
++    async fn keyboard_interactive_prompts_are_forwarded() {
++        let (mut session, mut replies, msg_tx) = keyboard_interactive_session();
++        let mut probe = Probe::default();
++        msg_tx
++            .send(Msg::AuthInfoResponse {
++                responses: vec!["a".to_owned(), "b".to_owned()],
++            })
++            .await
++            .unwrap();
++
++        session
++            .client_read_encrypted(
++                &mut probe,
++                &mut Wrapping(0),
++                &info_request(&[("Password: ", false), ("OTP: ", true)], None),
++            )
++            .await
++            .unwrap();
++
++        let reply = replies.try_recv().expect("AuthInfoRequest must be forwarded");
++        let (name, instructions, prompts) = match reply {
++            Reply::AuthInfoRequest {
++                name,
++                instructions,
++                prompts,
++            } => (name, instructions, prompts),
++            other => panic!("unexpected reply: {:?}", other),
++        };
++        assert_eq!((name.as_str(), instructions.as_str()), ("name", "instructions"));
++        let seen: Vec<_> = prompts.iter().map(|p| (p.prompt.as_str(), p.echo)).collect();
++        assert_eq!(seen, [("Password: ", false), ("OTP: ", true)]);
++
++        let payload = next_packet_payload(&mut session.common.encrypted.as_mut().unwrap().write);
++        assert_eq!(payload[0], msg::USERAUTH_INFO_RESPONSE);
++    }
+     }
+ }
+diff --git a/src/negotiation.rs b/src/negotiation.rs
+index 084d451..6f9b1d0 100644
+--- a/src/negotiation.rs
++++ b/src/negotiation.rs
+@@ -20,7 +20,7 @@ use rand::RngCore;
+ 
+ use crate::cipher::CIPHERS;
+ use crate::kex::{EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT, EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER};
+-use crate::keys::encoding::{Encoding, Reader};
++use crate::keys::encoding::{Encoding, Position, Reader};
+ use crate::keys::key;
+ use crate::keys::key::{KeyPair, PublicKey};
+ use crate::server::Config;
+@@ -168,11 +168,32 @@ impl Named for KeyPair {
+     }
+ }
+ 
++/// name-list 的字节上限（RUSTSEC-2026-0494）。
++const MAX_NAME_LIST_BYTES: usize = 16 * 1024;
++/// name-list 的条目上限（RUSTSEC-2026-0494）。
++const MAX_NAME_LIST_ENTRIES: usize = 1024;
++
+ pub(crate) trait Select {
+     fn is_server() -> bool;
+ 
+     fn select<S: AsRef<str> + Clone>(a: &[S], b: &[u8]) -> Option<(bool, S)>;
+ 
++    /// 读取一个算法 name-list，先校验再交给 [`Select::select`] 解析。
++    ///
++    /// 回移 RUSTSEC-2026-0494（上游 72b250aa）：name-list 超过 16 KiB 或 1024 项
++    /// 即拒绝。0.45 的 `select` 是原地按逗号切分、不逐项分配，不存在上游修复的
++    /// 那种放大；这里沿用同一上限，使 vendored 副本的边界解码与上游一致。
++    fn read_name_list<'a>(r: &mut Position<'a>) -> Result<&'a [u8], Error> {
++        let list = r.read_string()?;
++        if list.len() > MAX_NAME_LIST_BYTES {
++            return Err(Error::Inconsistent);
++        }
++        if list.split(|&b| b == b',').nth(MAX_NAME_LIST_ENTRIES).is_some() {
++            return Err(Error::Inconsistent);
++        }
++        Ok(list)
++    }
++
+     /// `available_host_keys`, if present, is used to limit the host key algorithms to the ones we have keys for.
+     fn read_kex(
+         buffer: &[u8],
+@@ -183,7 +204,7 @@ pub(crate) trait Select {
+ 
+         // Key exchange
+ 
+-        let kex_string = r.read_string()?;
++        let kex_string = Self::read_name_list(&mut r)?;
+         let (kex_both_first, kex_algorithm) = Self::select(&pref.kex, kex_string).ok_or_else(||
+         {
+             debug!(
+@@ -216,7 +237,7 @@ pub(crate) trait Select {
+ 
+         // Host key
+ 
+-        let key_string: &[u8] = r.read_string()?;
++        let key_string: &[u8] = Self::read_name_list(&mut r)?;
+         let possible_host_key_algos = match available_host_keys {
+             Some(available_host_keys) => pref.possible_host_key_algos_for_keys(available_host_keys),
+             None => pref.key.iter().map(ToOwned::to_owned).collect::<Vec<_>>(),
+@@ -234,7 +255,7 @@ pub(crate) trait Select {
+ 
+         // Cipher
+ 
+-        let cipher_string = r.read_string()?;
++        let cipher_string = Self::read_name_list(&mut r)?;
+         let (_cipher_both_first, cipher) =
+             Self::select(&pref.cipher, cipher_string).ok_or_else(|| {
+                 debug!(
+@@ -244,21 +265,21 @@ pub(crate) trait Select {
+             );
+                 Error::NoCommonCipher
+             })?;
+-        r.read_string()?; // cipher server-to-client.
++        Self::read_name_list(&mut r)?; // cipher server-to-client.
+         debug!("kex {}", line!());
+ 
+         // MAC
+ 
+         let need_mac = CIPHERS.get(&cipher).map(|x| x.needs_mac()).unwrap_or(false);
+ 
+-        let client_mac = if let Some((_, m)) = Self::select(&pref.mac, r.read_string()?) {
++        let client_mac = if let Some((_, m)) = Self::select(&pref.mac, Self::read_name_list(&mut r)?) {
+             m
+         } else if need_mac {
+             return Err(Error::NoCommonMac);
+         } else {
+             mac::NONE
+         };
+-        let server_mac = if let Some((_, m)) = Self::select(&pref.mac, r.read_string()?) {
++        let server_mac = if let Some((_, m)) = Self::select(&pref.mac, Self::read_name_list(&mut r)?) {
+             m
+         } else if need_mac {
+             return Err(Error::NoCommonMac);
+@@ -271,7 +292,7 @@ pub(crate) trait Select {
+         debug!("kex {}", line!());
+         // client-to-server compression.
+         let client_compression =
+-            if let Some((_, c)) = Self::select(&pref.compression, r.read_string()?) {
++            if let Some((_, c)) = Self::select(&pref.compression, Self::read_name_list(&mut r)?) {
+                 compression::Compression::new(&c)
+             } else {
+                 return Err(Error::NoCommonCompression);
+@@ -279,7 +300,7 @@ pub(crate) trait Select {
+         debug!("kex {}", line!());
+         // server-to-client compression.
+         let server_compression =
+-            if let Some((_, c)) = Self::select(&pref.compression, r.read_string()?) {
++            if let Some((_, c)) = Self::select(&pref.compression, Self::read_name_list(&mut r)?) {
+                 compression::Compression::new(&c)
+             } else {
+                 return Err(Error::NoCommonCompression);
+@@ -399,3 +420,124 @@ pub fn write_kex(
+     buf.extend(&[0, 0, 0, 0]); // reserved
+     Ok(())
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// 一份 KEXINIT 负载：消息号 + cookie + 8 个算法 name-list + 语言等尾部字段。
++    /// `lists` 依次是 kex、host key、cipher×2、mac×2、compression×2。
++    fn kexinit(lists: [&[u8]; 8]) -> CryptoVec {
++        let mut buf = CryptoVec::new();
++        buf.push(msg::KEXINIT);
++        buf.extend(&[0u8; 16]);
++        for list in lists {
++            buf.extend_ssh_string(list);
++        }
++        buf.extend_ssh_string(b""); // languages client-to-server
++        buf.extend_ssh_string(b""); // languages server-to-client
++        buf.push(0); // first_kex_packet_follows
++        buf.extend(&[0, 0, 0, 0]); // reserved
++        buf
++    }
++
++    /// 每个字段都能协商通过的基准 KEXINIT。
++    fn baseline() -> [&'static [u8]; 8] {
++        [
++            b"curve25519-sha256",
++            b"ssh-ed25519",
++            b"aes128-ctr",
++            b"aes128-ctr",
++            b"hmac-sha2-256",
++            b"hmac-sha2-256",
++            b"none",
++            b"none",
++        ]
++    }
++
++    fn read(buf: &CryptoVec) -> Result<Names, Error> {
++        Client::read_kex(buf, &Preferred::default(), None)
++    }
++
++    #[test]
++    fn well_formed_kexinit_is_negotiated() {
++        let names = read(&kexinit(baseline())).unwrap();
++
++        assert_eq!(names.kex, kex::CURVE25519);
++        assert_eq!(names.key, key::ED25519);
++        assert!(matches!(
++            names.client_compression,
++            compression::Compression::None
++        ));
++    }
++
++    /// 客户端自己写出的 KEXINIT 必须能被同一份偏好表读回。
++    #[test]
++    fn write_kex_output_round_trips_through_read_kex() {
++        let pref = Preferred::default();
++        let mut buf = CryptoVec::new();
++        write_kex(&pref, &mut buf, None).unwrap();
++
++        let names = Client::read_kex(&buf, &pref, None).unwrap();
++        assert_eq!(names.kex, pref.kex[0]);
++        assert_eq!(names.key, pref.key[0]);
++        assert_eq!(names.cipher, pref.cipher[0]);
++        assert_eq!(names.client_mac, pref.mac[0]);
++    }
++
++    /// RUSTSEC-2026-0494：name-list 恰好 16 KiB 时通过边界检查（之后因无公共
++    /// 算法而协商失败），多 1 个字节即被拒绝。
++    #[test]
++    fn oversized_name_list_is_rejected() {
++        let at_limit = vec![b'a'; MAX_NAME_LIST_BYTES];
++        let mut lists: [&[u8]; 8] = baseline();
++        lists[0] = &at_limit;
++        assert!(matches!(read(&kexinit(lists)), Err(Error::NoCommonKexAlgo)));
++
++        let over = vec![b'a'; MAX_NAME_LIST_BYTES + 1];
++        let mut lists: [&[u8]; 8] = baseline();
++        lists[0] = &over;
++        assert!(matches!(read(&kexinit(lists)), Err(Error::Inconsistent)));
++    }
++
++    /// RUSTSEC-2026-0494：1024 项在限内，1025 项被拒绝（两个列表都远小于 16 KiB）。
++    #[test]
++    fn name_list_with_too_many_entries_is_rejected() {
++        let joined = |entries: usize| vec![b"a".as_slice(); entries].join(&b',');
++        let at_limit = joined(MAX_NAME_LIST_ENTRIES);
++        let mut lists: [&[u8]; 8] = baseline();
++        lists[0] = &at_limit;
++        assert!(matches!(read(&kexinit(lists)), Err(Error::NoCommonKexAlgo)));
++
++        let over = joined(MAX_NAME_LIST_ENTRIES + 1);
++        let mut lists: [&[u8]; 8] = baseline();
++        lists[0] = &over;
++        assert!(matches!(read(&kexinit(lists)), Err(Error::Inconsistent)));
++    }
++
++    /// 8 个算法 name-list 字段逐个换成超长列表，每一个都必须被拦下。
++    #[test]
++    fn every_name_list_field_is_bounded() {
++        let over = vec![b'a'; MAX_NAME_LIST_BYTES + 1];
++        for field in 0..8 {
++            let mut lists: [&[u8]; 8] = baseline();
++            lists[field] = &over;
++            assert!(
++                matches!(read(&kexinit(lists)), Err(Error::Inconsistent)),
++                "field {} was not bounded",
++                field
++            );
++        }
++    }
++
++    /// 服务端一侧共用同一个 name-list 读取函数（X-Term 不用服务端，仅作对照）。
++    #[test]
++    fn server_side_reader_applies_the_same_bound() {
++        let over = vec![b'a'; MAX_NAME_LIST_BYTES + 1];
++        let mut lists: [&[u8]; 8] = baseline();
++        lists[0] = &over;
++
++        let err = Server::read_kex(&kexinit(lists), &Preferred::default(), None).unwrap_err();
++        assert!(matches!(err, Error::Inconsistent));
++    }
++}

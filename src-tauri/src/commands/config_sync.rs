@@ -43,7 +43,7 @@ use crate::storage::json_store;
 use crate::storage::secure::CredentialVault;
 
 use super::backup::{
-    apply_payload, collect_payload, read_json_value, vault_for_payload, write_settings_and_mcp,
+    apply_payload_whole, collect_payload, read_json_value, vault_for_payload,
 };
 
 /// 仓库中的配置文件名（加密备份格式）。
@@ -602,19 +602,15 @@ fn sync_inner(state: &AppState, dry_run: bool) -> AppResult<SyncReport> {
     if pulled && !dry_run {
         if let Some(remote) = &remote_payload {
             let vault = vault_for_payload(state, remote)?;
-            {
-                let mut conn = state.conn()?;
-                let tx = conn.transaction()?;
-                apply_payload(&tx, remote, false, vault.as_ref())?;
-                tx.commit()?;
-            }
+            // 先算好要写的设置（本机设置此时还没被改动），再和数据库一起落盘：
+            // 两者要么全部生效、要么全部不变（#35）。
             let local_settings = serde_json::to_value(settings_load_from_disk(state)?)?;
             let mut merged = remote.settings.clone().unwrap_or(Value::Null);
             if merged.is_object() {
                 restore_local_keys(&mut merged, &local_settings);
             }
             let settings_value = if merged.is_object() { Some(&merged) } else { None };
-            write_settings_and_mcp(state, settings_value, remote.mcp.as_ref())?;
+            apply_payload_whole(state, remote, false, vault.as_ref(), settings_value, remote.mcp.as_ref())?;
         }
     }
 
@@ -754,6 +750,29 @@ pub async fn config_sync_save(
 /// 执行一次同步。`dry_run = true` 只连接远端并比对，不写本机数据、不提交。
 #[tauri::command]
 pub async fn config_sync_run(dry_run: bool, state: State<'_, AppState>) -> AppResult<SyncReport> {
+    let result = config_sync_run_impl(dry_run, state.inner()).await;
+    // 审计：同步会让本机数据与远端仓库互换；试运行只比对不写，不记。
+    if !dry_run {
+        let ok = result.is_ok();
+        crate::audit::security(
+            state.inner(),
+            "config-sync",
+            "config_sync",
+            "配置同步",
+            if ok {
+                "执行配置同步（拉取 + 推送）".to_string()
+            } else {
+                "配置同步失败".to_string()
+            },
+            serde_json::json!({ "report": result.as_ref().ok() }),
+            &result,
+        );
+    }
+    result
+}
+
+/// [`config_sync_run`] 的实现（审计包装见命令本体）。
+async fn config_sync_run_impl(dry_run: bool, state: &AppState) -> AppResult<SyncReport> {
     let app = state.app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();

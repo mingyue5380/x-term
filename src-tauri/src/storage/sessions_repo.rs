@@ -212,18 +212,8 @@ pub fn delete_session(conn: &DbConn, id: &str) -> AppResult<()> {
 fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
     let auth_type_str: String = row.get(6)?;
     let auth_type = AuthType::from_str(&auth_type_str).unwrap_or(AuthType::Password);
-    let port: i64 = row.get(4)?;
     // 端口越界（>65535 或负数）报错而不是 `as u16` 静默截断（截断会连到错误端口）。
-    let port = u16::try_from(port).map_err(|_| {
-        rusqlite::Error::FromSqlConversionFailure(
-            4,
-            rusqlite::types::Type::Integer,
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("端口号超出 0-65535: {}", port),
-            )),
-        )
-    })?;
+    let port = crate::storage::db::port_col(row, 4)?;
     Ok(Session {
         id: row.get(0)?,
         name: row.get(1)?,

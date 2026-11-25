@@ -454,6 +454,17 @@ pub async fn ai_add_to_whitelist(
             // 写盘后失效内存缓存（与 settings_save 同款）：settings_load_inner 命中
             // 缓存时返回的是修改前的设置，不失效则新增条目要等下次保存或重启才生效。
             crate::config::settings_invalidate_cache(state.inner());
+            // 审计：这里绕过 settings_save 直接写盘，「关键设置变更」的钩子看不到它；
+            // 而加白名单等于授予免确认执行权，必须单独留痕。
+            crate::audit::security(
+                state.inner(),
+                "ai",
+                "whitelist_add",
+                "SSH 命令白名单",
+                format!("加入 SSH 命令白名单：{prefix}（之后匹配该前缀且非危险的命令免确认执行）"),
+                serde_json::json!({ "prefix": prefix, "command": command }),
+                &Ok(()),
+            );
         }
         Ok(prefix)
     })
@@ -589,6 +600,112 @@ enum CallSlot {
     Desktop(tokio::sync::oneshot::Receiver<DesktopToolOutcome>),
     /// 向用户提问的回执（ask_user_question，执行体在前端表单）。
     AskUser(tokio::sync::oneshot::Receiver<crate::ai::tools::AskUserOutcome>),
+}
+
+/// 审计结果：执行了看 `ok`；没执行就被拒绝 / 超时 / 取消的记 `rejected`；
+/// 其余（执行了但失败）记 `error`。
+fn audit_outcome(ok: bool, approval: &str) -> &'static str {
+    use crate::audit::approval;
+    if ok {
+        "ok"
+    } else if matches!(
+        approval,
+        approval::REJECTED | approval::TIMEOUT | approval::CANCELLED | approval::BLOCKED
+    ) {
+        "rejected"
+    } else {
+        "error"
+    }
+}
+
+/// 审计：一次 AI 工具调用的结局——执行成功、失败、被拒绝、超时、取消都留痕。
+///
+/// 记账（todo_write）/ 加载技能 / 向用户提问没有外部副作用，调用方不调这里。
+/// 目标名取请求发起时的活动终端 / 数据库连接：`execute_tool` 会把模型传的
+/// sessionId / dbConnId 纠偏到它（见 `tools::reroute_target`）。
+#[allow(clippy::too_many_arguments)]
+fn audit_ai_tool_call(
+    state: &AppState,
+    assistant: &str,
+    request_id: &str,
+    pc: &PendingCall<'_>,
+    approval: &'static str,
+    result: &ToolResult,
+    duration_ms: Option<u64>,
+    active_terminal_id: &str,
+    active_db_conn_id: &str,
+) {
+    use crate::audit;
+    let target = match pc.domain {
+        "ssh" => audit::terminal_target(state, active_terminal_id),
+        "sql" => audit::target_or("db", active_db_conn_id),
+        "desktop" => "远程桌面".to_string(),
+        "file" => "本地文件".to_string(),
+        _ => "-".to_string(),
+    };
+    audit::record(
+        state,
+        audit::Event {
+            category: audit::category::AI_TOOL,
+            source: format!("ai:{assistant}"),
+            action: pc.call.name.clone(),
+            target,
+            summary: pc.description.clone(),
+            detail: serde_json::json!({
+                "requestId": request_id,
+                "toolCallId": pc.call.id,
+                "domain": pc.domain,
+                "arguments": pc.call.arguments,
+                "dangerous": pc.dangerous,
+                "whitelisted": pc.whitelisted,
+                "output": result.output,
+            }),
+            result: audit_outcome(result.ok, approval),
+            approval: Some(approval),
+            duration_ms,
+        },
+    );
+}
+
+/// 审计：没进入确认阶段就被策略拦下的调用（上下文里没有的工具 / SQL 模式 /
+/// 重复调用守卫 / 提问参数非法）。`reason` 是回填给模型的拦截说明。
+#[allow(clippy::too_many_arguments)]
+fn audit_ai_blocked(
+    state: &AppState,
+    assistant: &str,
+    request_id: &str,
+    call: &crate::ai::tools::ToolCall,
+    reason: &str,
+    active_terminal_id: &str,
+    active_db_conn_id: &str,
+) {
+    use crate::audit;
+    let target = match call.name.as_str() {
+        "exec_ssh" | "terminal_snapshot" => audit::terminal_target(state, active_terminal_id),
+        "exec_sql" | "list_db_tables" | "describe_table" => {
+            audit::target_or("db", active_db_conn_id)
+        }
+        _ => "-".to_string(),
+    };
+    audit::record(
+        state,
+        audit::Event {
+            category: audit::category::AI_TOOL,
+            source: format!("ai:{assistant}"),
+            action: call.name.clone(),
+            target,
+            summary: tools::describe_call(&call.name, &call.arguments),
+            detail: serde_json::json!({
+                "requestId": request_id,
+                "toolCallId": call.id,
+                "arguments": call.arguments,
+                "reason": reason,
+            }),
+            result: audit_outcome(false, audit::approval::BLOCKED),
+            approval: Some(audit::approval::BLOCKED),
+            duration_ms: None,
+        },
+    );
 }
 
 /// 预计算单个 tool_call 的执行计划（纯函数，便于单元测试锁定安全门控逻辑）。
@@ -1060,12 +1177,27 @@ async fn run_agent_loop(
                 // 串行链同一时刻至多占用一个名额，不挤占并行调用。
                 let _permit = semaphore.acquire().await.map_err(|_| ()).ok();
                 let mut screenshot_image: Option<crate::ai::provider::ImagePart> = None;
+                // 审计用：本次调用最终是怎么放行的（各分支内更新；自动放行已是 auto），
+                // 以及后端执行的起始时刻（桌面工具由前端执行，没有）。变量名带
+                // audit_ 前缀：下面确认分支里有个同名局部变量 `approval`。
+                let mut audit_approval: &'static str = if pc.auto_run {
+                    crate::audit::approval::AUTO
+                } else {
+                    ""
+                };
+                let mut exec_started: Option<std::time::Instant> = None;
                 let result = match slot {
                     Some(CallSlot::Desktop(rx)) => {
                         let outcome = tokio::time::timeout(APPROVAL_TIMEOUT, rx).await;
                         state.pending_desktop_calls.lock().remove(&pc.call.id);
                         match outcome {
                             Ok(Ok(out)) if out.approved => {
+                                // 自动放行的桌面工具（desktop_screenshot）前端不弹卡片、
+                                // 执行后回执的同样是 approved=true：仍是自动放行。只有需要
+                                // 确认时，这次回执才代表用户点了「执行」。
+                                if !pc.auto_run {
+                                    audit_approval = crate::audit::approval::MANUAL;
+                                }
                                 // 成功回传的截图：协议规定 role=tool 消息不能携带
                                 // 图片，由组装阶段以 user 消息图片块回填。
                                 screenshot_image = out.image;
@@ -1075,15 +1207,21 @@ async fn run_agent_loop(
                                 }
                             }
                             // 用户明确拒绝：如实回填，模型可调整方案。
-                            Ok(Ok(_)) => ToolResult {
-                                ok: false,
-                                output: "用户拒绝了该桌面操作".into(),
-                            },
+                            Ok(Ok(_)) => {
+                                audit_approval = crate::audit::approval::REJECTED;
+                                ToolResult {
+                                    ok: false,
+                                    output: "用户拒绝了该桌面操作".into(),
+                                }
+                            }
                             // 超时/前端未回执（会话关闭等）：引导停止而非重试。
-                            _ => ToolResult {
-                                ok: false,
-                                output: APPROVAL_TIMEOUT_FEEDBACK.into(),
-                            },
+                            _ => {
+                                audit_approval = crate::audit::approval::TIMEOUT;
+                                ToolResult {
+                                    ok: false,
+                                    output: APPROVAL_TIMEOUT_FEEDBACK.into(),
+                                }
+                            }
                         }
                     }
                     Some(CallSlot::AskUser(rx)) => {
@@ -1125,6 +1263,8 @@ async fn run_agent_loop(
                                     pc.call.name,
                                     waited
                                 );
+                                audit_approval = crate::audit::approval::MANUAL;
+                                exec_started = Some(std::time::Instant::now());
                                 tools::execute_tool(
                                     &app,
                                     &state,
@@ -1145,6 +1285,7 @@ async fn run_agent_loop(
                                     pc.call.name,
                                     waited
                                 );
+                                audit_approval = crate::audit::approval::REJECTED;
                                 ToolResult {
                                     ok: false,
                                     output: "用户拒绝执行该操作".into(),
@@ -1158,6 +1299,7 @@ async fn run_agent_loop(
                                     pc.call.name,
                                     waited
                                 );
+                                audit_approval = crate::audit::approval::CANCELLED;
                                 ToolResult {
                                     ok: false,
                                     output: APPROVAL_CHANNEL_CLOSED_FEEDBACK.into(),
@@ -1170,6 +1312,7 @@ async fn run_agent_loop(
                                     pc.call.name,
                                     waited
                                 );
+                                audit_approval = crate::audit::approval::TIMEOUT;
                                 ToolResult {
                                     ok: false,
                                     output: APPROVAL_TIMEOUT_FEEDBACK.into(),
@@ -1179,6 +1322,7 @@ async fn run_agent_loop(
                     }
                     // 自动放行：不等待人工确认，直接执行。
                     None => {
+                        exec_started = Some(std::time::Instant::now());
                         tools::execute_tool(
                             &app,
                             &state,
@@ -1193,6 +1337,21 @@ async fn run_agent_loop(
                         .await
                     }
                 };
+                // 审计：记账、加载技能、向用户提问没有外部副作用，不记；其余工具
+                // 调用不论结局（执行 / 拒绝 / 超时 / 取消）都在这里留痕。
+                if !matches!(pc.domain, "todo" | "skill" | "ask") {
+                    audit_ai_tool_call(
+                        &state,
+                        file_domain,
+                        &request_id,
+                        pc,
+                        audit_approval,
+                        &result,
+                        exec_started.map(|s| s.elapsed().as_millis() as u64),
+                        &active_terminal_id,
+                        &active_db_conn_id,
+                    );
+                }
                 // 放行链上下一个调用（本调用的确认/执行已完整结束；结果 emit 由
                 // 轮末按原顺序统一处理，与此处无关）。
                 if let Some(tx) = signal_gate {
@@ -1217,14 +1376,26 @@ async fn run_agent_loop(
         let mut round_screenshots: Vec<(String, crate::ai::provider::ImagePart)> = Vec::new();
         for item in &items {
             let (call_id, result, screenshot_image) = match item {
-                RoundItem::Rejected { call, msg } => (
-                    call.id.clone(),
-                    ToolResult {
-                        ok: false,
-                        output: msg.clone(),
-                    },
-                    None,
-                ),
+                RoundItem::Rejected { call, msg } => {
+                    // 审计：被策略拦下、没进入确认阶段的调用也要留痕。
+                    audit_ai_blocked(
+                        &state,
+                        file_domain,
+                        &request_id,
+                        call,
+                        msg,
+                        req.active_terminal_id.as_deref().unwrap_or(""),
+                        req.active_db_conn_id.as_deref().unwrap_or(""),
+                    );
+                    (
+                        call.id.clone(),
+                        ToolResult {
+                            ok: false,
+                            output: msg.clone(),
+                        },
+                        None,
+                    )
+                }
                 // Run 项的结果已在 ③ 并发执行完成（outcomes 按 active 顺序对位）。
                 RoundItem::Run(_) => outcome_iter
                     .next()
