@@ -873,17 +873,21 @@ export function useZmodemTransfer(
       console.warn("[zmodem] consume 异常", err);
       // 例外：「未处理的头」不改会话状态，可恢复（见 isUnhandledHeaderError）。
       if (isUnhandledHeaderError(err)) return;
-      abortBrokenSession();
+      abortBrokenSession(err);
     }
   }
 
-  /** consume 抛出协议异常且会话尚未结束时调用：立即中止，恢复输出透传。 */
-  function abortBrokenSession() {
+  /** consume 抛出协议异常且会话尚未结束时调用：立即中止，恢复输出透传。
+   *  `reason` 带进提示：zmodem.js 的异常多为裸字符串（非 Error），部分还把
+   *  整个输入缓冲拼进消息，截断后再展示。 */
+  function abortBrokenSession(reason: unknown) {
     if (!active.value || !session || session.aborted()) return;
     startDiscard();
     sendHardAbort();
     session.abort();
-    ElMessage.error("ZMODEM 会话异常，已中止传输");
+    const detail = reason instanceof Error ? reason.message : String(reason);
+    const shown = detail.length > 120 ? `${detail.slice(0, 120)}…` : detail;
+    ElMessage.error(`ZMODEM 会话异常，已中止传输：${shown}`);
   }
 
   /**

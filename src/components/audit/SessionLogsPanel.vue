@@ -82,8 +82,6 @@ let seq = 0;
 let timer: ReturnType<typeof setInterval> | null = null;
 /** 是否有一轮跟随读取还没返回（防止两轮重叠读同一段、内容重复）。 */
 let polling = false;
-/** 用户是否停在内容底部附近（只有这时新增内容才自动滚动）。 */
-let stickToBottom = true;
 
 async function loadFiles(): Promise<void> {
   loadingFiles.value = true;
@@ -114,10 +112,6 @@ function scrollToBottom(): void {
   if (el) el.scrollTop = el.scrollHeight;
 }
 
-function onScroll(): void {
-  stickToBottom = isAtBottom();
-}
-
 /** 已加载内容超限时丢弃最早的几段。至少保留最后一段——那是正在看的内容。 */
 function dropOverflow(): void {
   let total = 0;
@@ -137,7 +131,6 @@ async function loadTail(): Promise<void> {
   loadingContent.value = true;
   contentError.value = null;
   chunks.value = [];
-  stickToBottom = true;
   try {
     const chunk = await auditLogRead(name, null, CHUNK, false);
     if (mine !== seq) return;
@@ -217,6 +210,10 @@ async function pollNew(): Promise<void> {
     }
     fileSize.value = chunk.size;
     if (chunk.endOffset > tail.value) {
+      // 追加之前当场判断用户是否停在底部：停在底部才跟着滚到底；正在往上翻看
+      // 旧内容时不打断。不用滚动事件来维护这个状态——事件是异步派发的，用户
+      // 刚滚上去、事件还没到时恰好有新内容，就会被拉回底部。
+      const wasAtBottom = isAtBottom();
       const last = chunks.value[chunks.value.length - 1];
       // 接在最后一段后面：最后一段不大就直接并进去，免得跟随模式下段数越攒越多。
       if (last && last.endOffset === chunk.offset && last.data.length < CHUNK) {
@@ -230,7 +227,7 @@ async function pollNew(): Promise<void> {
         });
       }
       dropOverflow();
-      if (stickToBottom) {
+      if (wasAtBottom) {
         await nextTick();
         scrollToBottom();
       }
@@ -244,8 +241,8 @@ async function pollNew(): Promise<void> {
 
 /** 重新打开「跟随最新」：立即追到最新并滚到底。 */
 async function resumeFollow(): Promise<void> {
-  stickToBottom = true;
   await pollNew();
+  // 没有新内容时 pollNew 不会滚动，这里补一次，保证打开开关后视图一定在最新处。
   await nextTick();
   scrollToBottom();
 }
@@ -441,7 +438,7 @@ onBeforeUnmount(() => {
             <template v-if="hiddenLines > 0">（只显示最后 {{ MAX_RENDER_LINES }} 行）</template>
           </span>
         </div>
-        <div ref="scroller" v-loading="loadingContent" class="sl-content" @scroll="onScroll">
+        <div ref="scroller" v-loading="loadingContent" class="sl-content">
           <EmptyState
             v-if="contentError"
             icon="Warning"
