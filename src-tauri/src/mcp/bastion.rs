@@ -503,7 +503,11 @@ async fn sentinel_exec_inner(
     let sentinel = format!("__XTERM_BASTION_{nonce:x}__");
     let echo_marker = format!("echo {sentinel}");
     let cmd = command.trim_end_matches(['\n', '\r']);
-    let wrapped = format!("{cmd}; echo {sentinel}");
+    // 多行 / heredoc 用 eval 包成单行（见 crate::ai::tools::visual_exec_text）：
+    // 否则结束符会被拼成 `EOF; echo 哨兵`，heredoc 失配后堡垒机会话停在续行
+    // 提示符，后续命令全被当正文吞掉（2026-11-25 审查 B1）。
+    let exec_text = crate::ai::tools::visual_exec_text(cmd);
+    let wrapped = format!("{exec_text}; echo {sentinel}");
 
     let base = session.total_output_bytes();
     write_line(session, state, &wrapped).await?;
@@ -543,7 +547,9 @@ async fn sentinel_exec_inner(
         last_total = total;
 
         if Instant::now() >= deadline {
-            // 超时：返回已收集的部分输出并附提示（与 exec_ssh_terminal 一致）。
+            // 超时：先补发 Ctrl-C（heredoc / 交互程序卡住时把 shell 恢复回提示符，
+            // 否则后续命令会被当成卡住程序的输入）。写失败不影响返回结果。
+            let _ = session.write(vec![0x03]);
             let (window, overflow) = session.snapshot_after(base);
             let cleaned = crate::utils::strip_ansi(&window);
             let mut text = format!(
@@ -563,7 +569,7 @@ async fn sentinel_exec_inner(
 
     let (window, overflow) = session.snapshot_after(base);
     let cleaned =
-        crate::ai::tools::clean_window(&crate::utils::strip_ansi(&window), cmd, &sentinel);
+        crate::ai::tools::clean_window(&crate::utils::strip_ansi(&window), &exec_text, &sentinel);
     let mut text = truncate(&cleaned);
     if overflow {
         text.push_str(&crate::ai::tools::output_overflow_note());

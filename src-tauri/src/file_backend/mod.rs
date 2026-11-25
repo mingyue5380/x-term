@@ -1,14 +1,20 @@
 //! 文件后端抽象。
 //!
-//! 把"远程文件系统"这一概念从 SFTP 协议中解耦出来，定义统一的
+//! 把"远程文件系统"这一概念从具体协议中解耦出来，定义统一的
 //! [`FileBackend`] trait。当前实现：
 //! - SFTP（[`crate::ssh::sftp::SftpSession`]）
 //! - S3 及兼容存储（[`s3::S3Backend`]）
+//! - FTP / FTPS（[`ftp::FtpBackend`]）
+//! - SMB2/3（[`smb::SmbBackend`]）
+//! - NFSv3/4.x（[`nfs::NfsBackend`]）
 //!
-//! 前端 `sftp_*` 命令、传输进度事件、`FileEntry`/`FileMeta` 数据结构保持协议无关，
-//! 新协议只需实现本 trait 即可被现有 UI 与命令层复用。
+//! 前端 `sftp_*` / `file_*` 命令、传输进度事件、`FileEntry`/`FileMeta` 数据结构
+//! 保持协议无关，新协议只需实现本 trait 即可被现有 UI 与命令层复用。
 
+pub mod ftp;
+pub mod nfs;
 pub mod s3;
+pub mod smb;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -50,12 +56,17 @@ pub type ProgressCb = Arc<dyn Fn(u64, u64) + Send + Sync>;
 /// 文件后端种类。
 ///
 /// 用于运行时 map 区分不同后端实例（虽然 trait 对象本身已自描述，但前端 / 持久化
-/// 需要一个稳定的字符串标识）。序列化为小写 "sftp" / "s3"。
+/// 需要一个稳定的字符串标识）。序列化为小写 "sftp" / "s3" / "ftp" / "ftps" /
+/// "smb" / "nfs"。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BackendKind {
     Sftp,
     S3,
+    Ftp,
+    Ftps,
+    Smb,
+    Nfs,
 }
 
 impl BackendKind {
@@ -63,6 +74,10 @@ impl BackendKind {
     pub fn parse(s: &str) -> Self {
         match s.to_ascii_lowercase().as_str() {
             "s3" => BackendKind::S3,
+            "ftp" => BackendKind::Ftp,
+            "ftps" => BackendKind::Ftps,
+            "smb" => BackendKind::Smb,
+            "nfs" => BackendKind::Nfs,
             _ => BackendKind::Sftp,
         }
     }
@@ -72,8 +87,66 @@ impl BackendKind {
         match self {
             BackendKind::Sftp => "SFTP",
             BackendKind::S3 => "S3",
+            BackendKind::Ftp => "FTP",
+            BackendKind::Ftps => "FTPS",
+            BackendKind::Smb => "SMB",
+            BackendKind::Nfs => "NFS",
         }
     }
+}
+
+// ===========================================================================
+// 路径 / 时间辅助（各协议实现共用）
+// ===========================================================================
+
+/// `SystemTime` → RFC3339 字符串（本地进程时区无关，统一 UTC）；失败返回 `None`。
+pub(crate) fn format_modified(t: std::time::SystemTime) -> Option<String> {
+    let dt: chrono::DateTime<chrono::Utc> = t.into();
+    Some(dt.to_rfc3339())
+}
+
+/// 规范化相对路径：去掉首尾 `/`，根为 `""`。
+///
+/// SMB / NFS / S3 的浏览路径都是"容器内相对路径"（共享根 / 导出根 / bucket 根）。
+/// 注意：不替换反斜杠——NFS 允许文件名里出现 `\`，替换会把合法文件名改坏。
+pub(crate) fn normalize_relative(path: &str) -> String {
+    path.trim_matches('/').to_string()
+}
+
+/// 规范化用户输入的相对路径（账号表单 / 路径框）：把 Windows 风格 `\` 视为分隔符。
+pub(crate) fn normalize_input_relative(path: &str) -> String {
+    normalize_relative(&path.replace('\\', "/"))
+}
+
+/// 相对路径拼接；`base` 为空表示根。
+pub(crate) fn join_relative(base: &str, name: &str) -> String {
+    let base = normalize_relative(base);
+    let name = normalize_relative(name);
+    if base.is_empty() {
+        name
+    } else if name.is_empty() {
+        base
+    } else {
+        format!("{}/{}", base, name)
+    }
+}
+
+/// 绝对路径拼接（FTP / SFTP 语义，用 `/` 分隔）。
+pub(crate) fn join_absolute(base: &str, name: &str) -> String {
+    if base.is_empty() {
+        return name.to_string();
+    }
+    format!(
+        "{}/{}",
+        base.trim_end_matches('/'),
+        name.trim_start_matches('/')
+    )
+}
+
+/// 是否是容器根（相对根 `""` 或绝对根 `"/"`）。
+pub(crate) fn is_root_path(path: &str) -> bool {
+    let p = path.trim();
+    p.is_empty() || p == "/"
 }
 
 // ===========================================================================
@@ -117,4 +190,21 @@ pub trait FileBackend: Send + Sync {
 
     /// 删除远程空目录（或递归删除，由实现决定）。
     async fn remove_dir(&self, path: &str) -> AppResult<()>;
+
+    /// 连接成功后的初始浏览路径。
+    ///
+    /// FTP 返回登录后的 PWD（可能是家目录而非 `/`）；SMB / NFS 返回账号配置的
+    /// `base_path`（共享/导出内相对路径）；S3 等无目录概念的实现返回 `""`。
+    /// 前端用 `file_pwd` 命令读取，据此决定首次列目录的路径。
+    async fn root_path(&self) -> AppResult<String> {
+        Ok(String::new())
+    }
+
+    /// 优雅关闭连接（断开时调用）。默认 no-op。
+    ///
+    /// FTP 发送 QUIT、SMB 断开共享、NFS 执行 UMOUNT；无长连接的 S3 无需实现。
+    /// 命令层会加超时并忽略关闭错误——关闭失败不应阻止前端完成断开。
+    async fn close(&self) -> AppResult<()> {
+        Ok(())
+    }
 }

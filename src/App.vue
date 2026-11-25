@@ -2,11 +2,13 @@
 import { h, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ElButton, ElMessageBox, ElNotification } from "element-plus";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { listen } from "@tauri-apps/api/event";
 import { useSettingsStore } from "@/stores/settings";
 import { useUpdateStore } from "@/stores/update";
 import { useTerminalsStore } from "@/stores/terminals";
 import { useDbStore } from "@/stores/db";
 import { flushAllAiPersist } from "@/stores/ai";
+import { trayIsActive } from "@/api/system";
 import TitleBar from "@/components/TitleBar.vue";
 import AboutDialog from "@/components/AboutDialog.vue";
 import SshAuthPrompt from "@/components/SshAuthPrompt.vue";
@@ -22,8 +24,23 @@ const aboutVisible = ref(false);
 // --- 关闭确认状态 ---
 /** 用户已确认退出（destroy 路径不再弹窗）。 */
 let closeConfirmed = false;
+/** 正在处理托盘菜单的「退出」（此时关闭窗口走真实退出，而非隐藏到托盘）。 */
+let trayQuitRequested = false;
 /** 关闭事件监听的反订阅函数。 */
 let unlistenClose: (() => void) | null = null;
+/** 托盘退出事件监听的反订阅函数。 */
+let unlistenTrayQuit: (() => void) | null = null;
+
+/** 统计占用连接的页签数（终端排除已断开；监控页签开着即占连接）。 */
+function activeSessionCount(): number {
+  const terminals = useTerminalsStore();
+  const db = useDbStore();
+  const activeTerminals = terminals.tabs.filter(
+    (t) => t.kind === "terminal" && !t.disconnected,
+  ).length;
+  const activeMonitors = terminals.tabs.filter((t) => t.kind === "monitor").length;
+  return activeTerminals + activeMonitors + db.tabs.length;
+}
 
 /** 应用主题到 documentElement（dark class 驱动 Element Plus 深色变量）。 */
 function applyTheme(theme: string) {
@@ -37,12 +54,30 @@ watch(
 );
 
 onMounted(async () => {
-  // --- 关闭确认：有活动会话时拦截窗口关闭，弹确认框 ------------------------
+  // --- 关闭确认 / 关闭到托盘 -----------------------------------------------
+  // 1. 开启「关闭到托盘」（默认）时：拦截关闭并隐藏窗口，连接与页面状态全部
+  //    保留；真正退出走托盘菜单「退出 X-Term」。
+  // 2. 隐藏前探测托盘是否真的可用（创建失败时退回普通关闭流程，避免窗口
+  //    藏起来后无法唤出）。
+  // 3. 关闭到托盘关闭时：有活动会话的弹确认框；无会话直接退出。
   // preventDefault 后窗口保持打开；确认退出走 destroy()（跳过 close-requested
-  // 再触发，避免二次弹窗）。无活动会话直接放行，不打扰日常关闭。
+  // 再触发，避免二次弹窗）。
   const appWindow = getCurrentWindow();
   unlistenClose = await appWindow.onCloseRequested(async (event) => {
     if (closeConfirmed) return;
+    if (settings.closeToTray && !trayQuitRequested) {
+      event.preventDefault();
+      let trayReady = false;
+      try {
+        trayReady = await trayIsActive();
+      } catch (e) {
+        console.error("探测托盘状态失败，退回普通关闭流程:", e);
+      }
+      if (trayReady) {
+        await appWindow.hide();
+        return;
+      }
+    }
     const terminals = useTerminalsStore();
     const db = useDbStore();
     // 终端页签排除已断开的；监控页签自建 SSH 连接，只要开着就占连接
@@ -77,7 +112,27 @@ onMounted(async () => {
       await flushAiBeforeExit();
       await appWindow.destroy();
     } catch {
-      /* 用户取消：窗口保持打开 */
+      /* 用户取消：窗口保持打开；下次关闭重新按「关闭到托盘」判断 */
+      trayQuitRequested = false;
+    }
+  });
+
+  // --- 托盘菜单「退出 X-Term」 ---------------------------------------------
+  // 后端只转发事件，退出确认与 AI 对话落盘仍走上面的统一关闭流程。有活动
+  // 会话时先把窗口还原，确认框才能被看到。
+  unlistenTrayQuit = await listen("tray-quit-requested", async () => {
+    trayQuitRequested = true;
+    try {
+      if (activeSessionCount() > 0) {
+        await appWindow.show();
+        await appWindow.unminimize();
+        await appWindow.setFocus();
+      }
+      await appWindow.close();
+    } catch (e) {
+      // 关闭失败（窗口异常）：复位标志，避免之后的关闭按钮跳过托盘逻辑。
+      trayQuitRequested = false;
+      console.error("托盘退出失败:", e);
     }
   });
 
@@ -214,6 +269,7 @@ onBeforeUnmount(() => {
   if (noonCheckTimer !== null) window.clearTimeout(noonCheckTimer);
   window.removeEventListener("pagehide", onPageHide);
   unlistenClose?.();
+  unlistenTrayQuit?.();
 });
 </script>
 

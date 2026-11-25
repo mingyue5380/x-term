@@ -110,6 +110,9 @@ pub struct BackupPayload {
     pub db_groups: Vec<crate::database::profiles::DbGroup>,
     pub forward_rules: Vec<crate::commands::forward::ForwardRule>,
     pub desktops: Vec<crate::storage::desktops_repo::Desktop>,
+    /// 桌面分组（旧备份无此字段 → 空，导入后桌面保持未分组）。
+    #[serde(default)]
+    pub desktop_groups: Vec<crate::storage::desktops_repo::DesktopGroup>,
     /// TOTP 配置明文（含 secret）。
     #[serde(default)]
     pub totp_secrets: Vec<PlainTotp>,
@@ -318,6 +321,7 @@ pub struct BackupCounts {
     pub db_groups: usize,
     pub forward_rules: usize,
     pub desktops: usize,
+    pub desktop_groups: usize,
     pub totp_secrets: usize,
     pub file_accounts: usize,
     /// 是否包含 settings.json。
@@ -337,6 +341,7 @@ impl BackupCounts {
             db_groups: p.db_groups.len(),
             forward_rules: p.forward_rules.len(),
             desktops: p.desktops.len(),
+            desktop_groups: p.desktop_groups.len(),
             totp_secrets: p.totp_secrets.len(),
             file_accounts: p.file_accounts.len(),
             has_settings: p.settings.is_some(),

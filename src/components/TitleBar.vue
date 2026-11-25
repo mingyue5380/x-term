@@ -9,6 +9,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useUpdateStore } from "@/stores/update";
 import { useTransferStore } from "@/stores/transfer";
+import { useSettingsStore } from "@/stores/settings";
 import DownloadDrawer from "@/components/DownloadDrawer.vue";
 import BrandMark from "@/components/BrandMark.vue";
 
@@ -17,6 +18,12 @@ const emit = defineEmits<{ about: [] }>();
 const appWindow = getCurrentWindow();
 const updater = useUpdateStore();
 const transfer = useTransferStore();
+const settings = useSettingsStore();
+
+/** 关闭按钮提示：开启关闭到托盘时行为是隐藏窗口而非退出。 */
+const closeTitle = computed(() =>
+  settings.closeToTray ? "关闭（最小化到托盘）" : "关闭",
+);
 
 /** 是否存在可用新版本（关于按钮上的红点提示；含下载中/已下载态）。 */
 const hasUpdate = computed(() =>
@@ -113,7 +120,7 @@ onBeforeUnmount(() => unlisten?.());
         <el-icon v-if="maximized"><CopyDocument /></el-icon>
         <el-icon v-else><FullScreen /></el-icon>
       </button>
-      <button class="win-btn win-close" title="关闭" @click="close">
+      <button class="win-btn win-close" :title="closeTitle" @click="close">
         <el-icon><Close /></el-icon>
       </button>
     </div>

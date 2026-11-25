@@ -15,6 +15,7 @@ pub mod history;
 pub mod local;
 pub mod mcp;
 pub mod monitor;
+pub mod network;
 pub mod output_log;
 pub mod rdp;
 pub mod remote_desktop;
@@ -99,11 +100,12 @@ pub fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wr
         crate::commands::sftp::sftp_upload,
         crate::commands::sftp::sftp_close,
         crate::commands::sftp::sftp_transfer_cancel,
-        // file backend (S3 / 兼容存储)
+        // file backend (S3 / FTP / FTPS / SMB / NFS)
         crate::commands::file_backend::file_account_list,
         crate::commands::file_backend::file_account_save,
         crate::commands::file_backend::file_account_delete,
         crate::commands::file_backend::file_connect,
+        crate::commands::file_backend::file_pwd,
         crate::commands::file_backend::file_disconnect,
         crate::commands::file_backend::file_list,
         crate::commands::file_backend::file_stat,
@@ -119,6 +121,11 @@ pub fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wr
         crate::commands::forward::forward_list_running,
         crate::commands::forward::forward_save_rule,
         crate::commands::forward::forward_delete_rule,
+        // network（端口扫描 / 远程抓包）
+        crate::commands::network::network_scan_start,
+        crate::commands::network::network_scan_cancel,
+        crate::commands::network::network_capture_start,
+        crate::commands::network::network_capture_stop,
         // remote desktop
         crate::commands::remote_desktop::remote_desktop_launch,
         crate::commands::remote_desktop::desktop_list,
@@ -136,6 +143,7 @@ pub fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wr
         crate::commands::ai::ai_ask_user_respond,
         crate::commands::ai::ai_stop,
         crate::commands::ai::ai_add_to_whitelist,
+        crate::commands::ai::ai_default_command_whitelist,
         crate::commands::ai::ai_complete_command,
         crate::commands::ai::set_workspace_dir,
         crate::commands::ai::ai_list_conversations,
@@ -161,6 +169,7 @@ pub fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wr
         crate::commands::db::db_disconnect,
         crate::commands::db::db_use_database,
         crate::commands::db::db_exec_sql,
+        crate::commands::db::db_classify_sql,
         crate::commands::db::db_list_tables,
         crate::commands::db::db_list_databases,
         crate::commands::db::db_describe_table,
@@ -190,8 +199,9 @@ pub fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wr
         crate::commands::backup::backup_export,
         crate::commands::backup::backup_inspect,
         crate::commands::backup::backup_import,
-        // system（系统集成：文件管理器中定位文件 / 用系统浏览器打开链接）
+        // system（系统集成：文件管理器中定位文件 / 用系统浏览器打开链接 / 托盘探测）
         crate::commands::system::reveal_in_folder,
         crate::commands::system::open_external_url,
+        crate::commands::system::tray_is_active,
     ])
 }

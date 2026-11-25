@@ -112,7 +112,8 @@ pub async fn delete_session(id: String, state: State<'_, AppState>) -> AppResult
 /// 从保险库解析会话凭据（vault 未解锁时返回 Auth 错误）。
 ///
 /// 把 vault 引用 clone 出来，避免 RwLockReadGuard 跨 await（非 Send）。
-fn resolve_session_credential(
+/// `pub(crate)`：网络扫描/抓包复用同一套凭据解析。
+pub(crate) fn resolve_session_credential(
     session_config: &Session,
     state: &AppState,
 ) -> AppResult<ResolvedCredential> {

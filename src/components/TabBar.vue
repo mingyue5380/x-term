@@ -7,9 +7,11 @@
   - Ctrl 序号提示（前 9 个 tab 显示序号）
   - 连接状态圆点（connecting 黄 / disconnected 红 / 正常绿）
   - 滚轮纵向转横向滚动
-  - HTML5 拖拽排序（过半即换位，通过 move 事件交给 store 执行）
-  - 右键菜单（关闭/复制/重命名/关闭其他/关闭全部/断开时显示重新连接），带视口钳制
-    （窗口右/下边缘右键时菜单不会被裁掉）与统一 z-index。
+  - HTML5 拖拽排序（过半即换位，通过 move 事件交给 store 执行）；
+    dragStart/dragEnd 事件供终端页把页签拖到内容区做分屏
+  - 右键菜单（复制/复制 SSH 通道/重命名/断开连接/关闭/关闭其他/关闭全部/
+    断开时显示重新连接），带视口钳制（窗口右/下边缘右键时菜单不会被裁掉）
+    与统一 z-index。
 
   用法：
     <TabBar :tabs="items" :active-key="activeId" empty-hint="..."
@@ -43,6 +45,11 @@ export interface TabBarItem {
   /** 是否可在右键菜单中"重命名"（仅改本页签显示标题；终端页签启用，
    *  桌面页签暂不启用）。 */
   renamable?: boolean;
+  /** 是否可在右键菜单中"断开连接"（保留页签与窗格，断开后可重连）。 */
+  disconnectable?: boolean;
+  /** 是否可在右键菜单中"连接"（存在已断开的终端窗格；覆盖层关闭后的
+   *  统一重连入口）。桌面页签不设置，按 disconnected 显示"重新连接"。 */
+  connectable?: boolean;
 }
 
 const props = defineProps<{
@@ -60,12 +67,17 @@ const emit = defineEmits<{
   close: [key: string];
   /** 拖拽排序：把 from 移到 target 的前/后。 */
   move: [from: string, to: string, before: boolean];
+  /** 开始拖拽某个页签（Workspace 用于终端区域的分屏落点判定）。 */
+  dragStart: [key: string];
+  /** 拖拽结束/取消（清除分屏落点预览）。 */
+  dragEnd: [];
   /** 右键菜单命令（作用于右键的 tab）。 */
   command: [
     cmd:
       | "duplicate"
       | "cloneChannel"
       | "rename"
+      | "disconnect"
       | "close"
       | "closeOthers"
       | "closeAll"
@@ -103,8 +115,16 @@ const dragKey = ref<string | null>(null);
 
 function onDragStart(e: DragEvent, key: string) {
   dragKey.value = key;
+  emit("dragStart", key);
   if (e.dataTransfer) {
     e.dataTransfer.effectAllowed = "move";
+    // 自定义类型供终端内容区识别"页签拖拽"（dragover 阶段读不到数据，
+    // 内容区主要靠 dragStart 事件同步的 key 判断，这里是 drop 兜底）。
+    try {
+      e.dataTransfer.setData("application/x-x-term-tab", key);
+    } catch {
+      /* 个别 webview 拒绝自定义 MIME：不影响排序与 dragStart 同步的 key */
+    }
     e.dataTransfer.setData("text/plain", key);
   }
 }
@@ -124,6 +144,7 @@ function onDragOver(e: DragEvent, targetKey: string) {
 
 function onDragEnd() {
   dragKey.value = null;
+  emit("dragEnd");
 }
 
 // --- 右键菜单（视口钳制 + 统一 z-index） -------------------------------------
@@ -165,6 +186,7 @@ function onMenuCommand(
     | "duplicate"
     | "cloneChannel"
     | "rename"
+    | "disconnect"
     | "close"
     | "closeOthers"
     | "closeAll"
@@ -279,6 +301,36 @@ defineExpose({ closeMenu });
         重命名
       </div>
       <div class="tab-menu-sep" v-if="menu.tab?.duplicable || menu.tab?.renamable" />
+      <!-- 连接状态操作：同一位置按状态显示——已连接时「断开连接」，
+           已断开（覆盖层可手动关闭）时「连接」；混合页签两者都显示 -->
+      <template v-if="menu.tab?.disconnectable">
+        <div
+          class="tab-menu-item"
+          role="menuitem"
+          tabindex="-1"
+          title="断开当前页签的全部终端连接（页签保留，可重新连接）"
+          @keydown="onItemKeydown"
+          @click="onMenuCommand('disconnect')"
+        >
+          断开连接
+        </div>
+      </template>
+      <template v-if="menu.tab?.connectable">
+        <div
+          class="tab-menu-item"
+          role="menuitem"
+          tabindex="-1"
+          title="连接该页签内所有已断开的窗格"
+          @keydown="onItemKeydown"
+          @click="onMenuCommand('reconnect')"
+        >
+          连接
+        </div>
+      </template>
+      <div
+        class="tab-menu-sep"
+        v-if="menu.tab?.disconnectable || menu.tab?.connectable"
+      />
       <div
         class="tab-menu-item"
         role="menuitem"
@@ -306,12 +358,14 @@ defineExpose({ closeMenu });
       >
         关闭全部
       </div>
-      <template v-if="menu.tab.disconnected">
+      <!-- 桌面页签：没有 connectable 语义，保留原有底部「重新连接」入口 -->
+      <template v-if="menu.tab?.disconnected && menu.tab?.connectable === undefined">
         <div class="tab-menu-sep" />
         <div
           class="tab-menu-item"
           role="menuitem"
           tabindex="-1"
+          title="重新连接该终端"
           @keydown="onItemKeydown"
           @click="onMenuCommand('reconnect')"
         >

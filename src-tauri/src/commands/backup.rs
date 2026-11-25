@@ -65,6 +65,7 @@ fn backup_export_inner(
         db_profiles: crate::database::profiles::list_db_profiles(&conn)?,
         db_groups: crate::database::profiles::list_db_groups(&conn)?,
         desktops: crate::storage::desktops_repo::list_desktops(&conn)?,
+        desktop_groups: crate::storage::desktops_repo::list_desktop_groups(&conn)?,
         file_accounts: crate::storage::file_accounts_repo::list_file_accounts(&conn)?,
         forward_rules: list_forward_rules(&conn)?,
         ..Default::default()
@@ -342,12 +343,38 @@ fn backup_import_inner(
     tx.commit()?;
     drop(conn);
 
-    // settings.json / mcp.json 原子写回（不影响正在运行的内存配置，重启后生效）。
-    if let Some(settings) = &payload.settings {
-        crate::storage::json_store::write_json(
-            &state.settings_path.join(SETTINGS_FILENAME),
-            settings,
-        )?;
+    // settings.json / mcp.json 写回。
+    //
+    // 历史缺陷（2026-11-25 审查 A6）：只写盘、不失效内存缓存，前端重新加载拿到
+    // 的是启动时的旧快照，确认框里看不到导入的设置；之后任意一次保存设置又会
+    // 把旧快照整份写回，导入内容静默丢失（换机迁移必现）。这里写盘后同步
+    // 失效缓存并把导入值记为**合并基线**，后续保存不会被旧值覆盖。
+    if let Some(raw) = &payload.settings {
+        let settings_path = state.settings_path.join(SETTINGS_FILENAME);
+        // 导入后的托盘状态（关闭到托盘）；结构不兼容时按原始 JSON 读取。
+        let mut tray_enabled = raw.get("closeToTray").and_then(|v| v.as_bool());
+        match serde_json::from_value::<crate::config::Settings>(raw.clone()) {
+            Ok(mut settings) => {
+                // 与正常加载同口径收敛（旧字段迁移 + 不安全默认白名单清理），
+                // 避免把旧备份里的 `find`/`awk` 等条目原样带进白名单。
+                crate::config::normalize_loaded_settings(&mut settings);
+                crate::storage::json_store::write_json(&settings_path, &settings)?;
+                crate::config::settings_mark_base(state, &settings);
+                tray_enabled = Some(settings.close_to_tray);
+            }
+            Err(e) => {
+                // 结构不兼容（更高版本导出的备份）：原样写回，避免丢字段；
+                // 基线清空 → 下次保存按整份覆盖处理（与旧行为一致）。
+                log::warn!("[backup] 导入的设置结构无法解析，按原始 JSON 写回: {e}");
+                crate::storage::json_store::write_json(&settings_path, raw)?;
+                *state.settings_base.write() = None;
+            }
+        }
+        crate::config::settings_invalidate_cache(state);
+        // 关闭到托盘随导入设置即时生效（旧备份无该键时保持现状）。
+        if let Some(enabled) = tray_enabled {
+            crate::tray::sync(&state.app, enabled);
+        }
     }
     if let Some(mcp) = &payload.mcp {
         crate::storage::json_store::write_json(
@@ -379,6 +406,7 @@ fn apply_payload(
             "totp_secrets",
             "file_accounts",
             "desktops",
+            "desktop_groups",
             "forward_rules",
             "db_groups",
             "db_profiles",
@@ -526,21 +554,35 @@ fn apply_payload(
         )?;
     }
 
-    // desktops
+    // desktops（带分组归属与上次分辨率；旧备份没有这两个字段 → None）
     for d in &payload.desktops {
         tx.execute(
             "INSERT INTO desktops (id, name, protocol, host, port, username, credential_id, \
-             sort_order, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+             group_id, desktop_size, sort_order, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
              ON CONFLICT(id) DO UPDATE SET \
                 name = excluded.name, protocol = excluded.protocol, host = excluded.host, \
                 port = excluded.port, username = excluded.username, \
-                credential_id = excluded.credential_id, sort_order = excluded.sort_order, \
+                credential_id = excluded.credential_id, group_id = excluded.group_id, \
+                desktop_size = excluded.desktop_size, sort_order = excluded.sort_order, \
                 updated_at = excluded.updated_at",
             rusqlite::params![
                 d.id, d.name, d.protocol, d.host, d.port as i64, d.username,
-                d.credential_id, d.sort_order, d.created_at, d.updated_at,
+                d.credential_id, d.group_id, d.desktop_size, d.sort_order, d.created_at,
+                d.updated_at,
             ],
+        )?;
+    }
+
+    // desktop_groups（与 desktops 一对多；覆盖模式下已在清表列表里）
+    for g in &payload.desktop_groups {
+        tx.execute(
+            "INSERT INTO desktop_groups (id, name, parent_id, sort_order, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT(id) DO UPDATE SET \
+                name = excluded.name, parent_id = excluded.parent_id, \
+                sort_order = excluded.sort_order",
+            rusqlite::params![g.id, g.name, g.parent_id, g.sort_order, g.created_at],
         )?;
     }
 
@@ -563,18 +605,23 @@ fn apply_payload(
 
     // file_accounts
     for a in &payload.file_accounts {
+        let options = serde_json::to_string(&a.options)?;
         tx.execute(
             "INSERT INTO file_accounts (id, name, kind, endpoint, region, bucket, \
-             credential_id, path_style, sort_order, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+             credential_id, path_style, host, port, base_path, username, options, \
+             sort_order, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
              ON CONFLICT(id) DO UPDATE SET \
                 name = excluded.name, kind = excluded.kind, endpoint = excluded.endpoint, \
                 region = excluded.region, bucket = excluded.bucket, \
                 credential_id = excluded.credential_id, path_style = excluded.path_style, \
+                host = excluded.host, port = excluded.port, base_path = excluded.base_path, \
+                username = excluded.username, options = excluded.options, \
                 sort_order = excluded.sort_order, updated_at = excluded.updated_at",
             rusqlite::params![
                 a.id, a.name, a.kind, a.endpoint, a.region, a.bucket, a.credential_id,
-                a.path_style as i64, a.sort_order, a.created_at, a.updated_at,
+                a.path_style as i64, a.host, a.port as i64, a.base_path, a.username,
+                options, a.sort_order, a.created_at, a.updated_at,
             ],
         )?;
     }
@@ -689,5 +736,54 @@ mod tests {
         let tx = conn.transaction().unwrap();
         let err = apply_payload(&tx, &payload, false, None).unwrap_err();
         assert!(matches!(err, AppError::Auth(_)));
+    }
+
+    /// 多协议文件账号（host/port/base_path/username/options）必须随备份完整导入。
+    #[test]
+    fn import_keeps_file_account_protocol_fields() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        run_migrations(&conn).unwrap();
+
+        let account = crate::storage::file_accounts_repo::FileAccount {
+            id: "fa1".into(),
+            name: "NAS".into(),
+            kind: "smb".into(),
+            endpoint: String::new(),
+            region: String::new(),
+            bucket: "public".into(),
+            credential_id: Some("cred1".into()),
+            path_style: true,
+            host: "nas.local".into(),
+            port: 445,
+            base_path: "docs".into(),
+            username: "alice".into(),
+            options: crate::storage::file_accounts_repo::FileAccountOptions {
+                domain: "CORP".into(),
+                ..Default::default()
+            },
+            sort_order: 0,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        };
+        let payload = BackupPayload {
+            file_accounts: vec![account],
+            ..Default::default()
+        };
+        let tx = conn.transaction().unwrap();
+        apply_payload(&tx, &payload, false, None).unwrap();
+        tx.commit().unwrap();
+
+        let (host, port, base_path, username, options): (String, i64, String, String, String) =
+            conn.query_row(
+                "SELECT host, port, base_path, username, options FROM file_accounts WHERE id='fa1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(host, "nas.local");
+        assert_eq!(port, 445);
+        assert_eq!(base_path, "docs");
+        assert_eq!(username, "alice");
+        assert!(options.contains("\"domain\":\"CORP\""), "options={options}");
     }
 }

@@ -20,3 +20,13 @@ export function revealInFolder(path: string): Promise<void> {
 export function openExternalUrl(url: string): Promise<void> {
   return invoke<void>("open_external_url", { url });
 }
+
+/**
+ * 托盘图标当前是否存在（关闭到托盘是否可用于恢复窗口）。
+ *
+ * 隐藏窗口前先探测：托盘创建失败时退回普通关闭流程，避免窗口藏起来后
+ * 无法再唤出。
+ */
+export function trayIsActive(): Promise<boolean> {
+  return invoke<boolean>("tray_is_active");
+}

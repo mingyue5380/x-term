@@ -135,7 +135,7 @@ function removeItem(t: TransferTask) {
       class="dl-empty"
       icon="Download"
       title="暂无下载记录"
-      description="终端里执行 sz、或 SFTP 下载文件后会出现在这里"
+      description="终端里执行 sz、或文件传输页下载文件后会出现在这里"
     />
 
     <div v-else class="dl-list">

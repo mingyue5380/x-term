@@ -17,6 +17,7 @@ import PageHeader from "@/components/PageHeader.vue";
 import AboutPanel from "@/components/AboutPanel.vue";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { setWorkspaceDir } from "@/api/ai";
+import { aiDefaultCommandWhitelist } from "@/api/db";
 import * as backupApi from "@/api/backup";
 import type { BackupInfo } from "@/api/backup";
 import { openLogsDir } from "@/api/config";
@@ -53,7 +54,14 @@ const updater = useUpdateStore();
 const vaultStore = useVaultStore();
 const mcpStore = useMcpStore();
 const activeTab = ref<
-  "terminal" | "shortcuts" | "appShortcuts" | "ai" | "security" | "dataMigration" | "about"
+  | "general"
+  | "terminal"
+  | "shortcuts"
+  | "appShortcuts"
+  | "ai"
+  | "security"
+  | "dataMigration"
+  | "about"
 >("terminal");
 /** Tab 容器实例（切换 Tab 时把内容区滚动回顶部）。 */
 const tabsRef = ref<TabsInstance | null>(null);
@@ -640,6 +648,20 @@ async function saveSecuritySwitches() {
   }
 }
 
+/** 保存「常规」页开关（关闭到托盘）。后端随保存结果创建/移除托盘图标。 */
+async function saveGeneralSettings() {
+  try {
+    await settings.save();
+    ElMessage.success(
+      settings.closeToTray
+        ? "已开启关闭到托盘（托盘菜单可退出程序）"
+        : "已关闭关闭到托盘（关闭窗口即退出程序）",
+    );
+  } catch (e: unknown) {
+    ElMessage.error("保存失败：" + String(e));
+  }
+}
+
 // --- 数据迁移（加密导入/导出） --------------------------------------------
 const exportPwd = ref("");
 const exportPwdConfirm = ref("");
@@ -663,8 +685,9 @@ function countsLines(c: BackupInfo["counts"]): string[] {
     ["数据库分组", c.dbGroups],
     ["端口转发规则", c.forwardRules],
     ["桌面连接（RDP/VNC）", c.desktops],
+    ["桌面分组", c.desktopGroups],
     ["TOTP 验证码", c.totpSecrets],
-    ["文件账号（S3）", c.fileAccounts],
+    ["文件账号", c.fileAccounts],
   ];
   const lines = items
     .filter(([, n]) => n > 0)
@@ -824,17 +847,14 @@ async function saveWhitelist() {
   }
 }
 
-/** 恢复内置默认 SSH 白名单。 */
-function resetWhitelist() {
-  whitelistText.value = [
-    "df", "du", "free", "uptime", "uname", "hostname", "date", "id", "who", "w", "pwd",
-    "ps", "top", "htop", "ls", "cat", "head", "tail", "less", "stat", "file", "wc",
-    "sort", "uniq", "find", "env", "printenv", "netstat", "ss", "ip", "ifconfig",
-    "ping", "traceroute", "nslookup", "dig", "host", "grep", "egrep", "fgrep", "awk",
-    "sed", "systemctl status", "systemctl list-units", "systemctl list-unit-files",
-    "journalctl", "mount", "lsof", "lsblk", "fdisk -l",
-    "docker ps", "docker images", "docker logs", "docker inspect", "docker stats",
-  ].join("\n");
+/** 恢复内置默认 SSH 白名单（唯一来源在后端，避免前后端默认值漂移）。 */
+async function resetWhitelist() {
+  try {
+    const defaults = await aiDefaultCommandWhitelist();
+    whitelistText.value = defaults.join("\n");
+  } catch (e: unknown) {
+    ElMessage.error("读取默认白名单失败：" + errorMessage(e));
+  }
 }
 
 // --- SQL 智能体：执行模式开关 --------------------------------------------
@@ -934,6 +954,27 @@ async function clearWorkspaceDir(domain: "ssh" | "db") {
     />
 
     <el-tabs v-model="activeTab" ref="tabsRef" class="settings-tabs">
+      <!-- ============ 常规 ============ -->
+      <el-tab-pane label="常规" name="general">
+        <div class="form-card">
+          <div class="card-title">
+            <HelpTip content="控制关闭窗口时的行为。开启后点击标题栏关闭按钮只隐藏到系统托盘，终端 / 数据库连接保持，适合长期挂机运维。">窗口与托盘</HelpTip>
+          </div>
+          <div class="switch-row">
+            <div class="switch-label">
+              <div>
+                <HelpTip content="开启后点击关闭按钮最小化到系统托盘：连接与页面状态全部保留，单击托盘图标还原窗口，右键菜单「退出 X-Term」才真正退出（有活动会话时仍会确认）。关闭后关闭按钮直接退出程序。">关闭窗口时最小化到托盘</HelpTip>
+              </div>
+            </div>
+            <el-switch v-model="settings.closeToTray" @change="saveGeneralSettings" />
+          </div>
+          <div class="mode-desc">
+            提示：托盘图标常驻期间程序不会随窗口关闭而退出；需要完全退出时使用托盘
+            右键菜单的「退出 X-Term」，或关闭本开关后再关闭窗口。
+          </div>
+        </div>
+      </el-tab-pane>
+
       <!-- ============ 终端 ============ -->
       <el-tab-pane label="终端" name="terminal">
         <div class="card-grid">
@@ -1136,7 +1177,7 @@ async function clearWorkspaceDir(domain: "ssh" | "db") {
 
               <el-form-item>
                 <template #label>
-                  <HelpTip content="下载的默认保存目录（终端 sz、SFTP、对象存储下载共用）。设置后下载不再弹保存对话框，直接落盘到该目录（同名文件自动加 (n) 后缀）；留空则每次下载时选择路径。下载记录可在标题栏的「下载」列表中查看">默认下载目录</HelpTip>
+                  <HelpTip content="下载的默认保存目录（终端 sz、文件传输页 SFTP/FTP/FTPS/SMB/NFS/S3 下载共用）。设置后下载不再弹保存对话框，直接落盘到该目录（同名文件自动加 (n) 后缀）；留空则每次下载时选择路径。下载记录可在标题栏的「下载」列表中查看">默认下载目录</HelpTip>
                 </template>
                 <div class="zmodem-dir-row">
                   <el-input
@@ -1465,6 +1506,9 @@ async function clearWorkspaceDir(domain: "ssh" | "db") {
           <!-- 安全规则：保持直接展示，不收进 tooltip -->
           <div class="card-desc warn">
             含元字符（<code>; &amp; | &gt; &lt; ` $()</code>）的命令 永不算白名单内——防止 <code>ls; rm -rf /</code> 绕过
+          </div>
+          <div class="card-desc warn">
+            涉及 <code>.ssh</code>、<code>/etc/shadow</code>、云凭据等敏感路径的命令 永不算白名单内——防止凭据被读进 AI 上下文；危险命令（如 <code>rm -rf /</code>）同样仍需每次确认
           </div>
           <el-input
             v-model="whitelistText"

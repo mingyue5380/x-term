@@ -345,11 +345,40 @@ pub struct AppState {
     /// 运行中的服务器监控：monitorId -> 停止信号发送端。
     pub monitors: crate::monitor::MonitorMap,
 
+    /// 运行中的端口扫描：scanId -> 取消令牌。
+    ///
+    /// 扫描任务在后台运行，前端通过 `network_scan_cancel` 置位；
+    /// 任务结束（完成/取消/失败）后自行移除。
+    pub network_scans:
+        Arc<Mutex<HashMap<String, tokio_util::sync::CancellationToken>>>,
+
+    /// 运行中的远程抓包：captureId -> 取消令牌。
+    ///
+    /// 停止时先 SIGINT 让 tcpdump flush 当前 pcap，再关闭 channel / 断开 SSH；
+    /// 任务结束（完成/停止/失败）后自行移除。
+    pub network_captures:
+        Arc<Mutex<HashMap<String, tokio_util::sync::CancellationToken>>>,
+
     /// settings.json 的内存缓存：首次读取后驻留，`settings_save` 时失效。
     ///
     /// 终端/SFTP/隧道/AI 每次建立连接都会读设置（空闲断开、保活等），此前每次
     /// 都同步读盘 + 反序列化，会话并发时在 tokio worker 上造成 IO 抖动。
     pub settings_cache: Arc<parking_lot::RwLock<Option<crate::config::Settings>>>,
+
+    /// 设置文件的**基线快照**（JSON）：前端每次 `settings_load` 后记录，
+    /// `settings_save` 用它做三方合并（本实例改了哪些字段 = 提交与基线的差异），
+    /// 从而在多个实例同时运行时保留各自真正做过的修改。
+    ///
+    /// 会在"前端加载""保存成功（合并结果已回灌前端）""备份导入"三处更新——
+    /// 必须与前端内存副本保持同源：若基线停在加载时，用户"把设置改回原值"
+    /// 会被误判成"本实例没动过"而被磁盘上的中间值覆盖。
+    pub settings_base: Arc<RwLock<Option<serde_json::Value>>>,
+
+    /// AI 对话历史的基线快照：domain -> 加载时的会话数组。
+    ///
+    /// 与 [`Self::settings_base`] 同一用途：保存时按会话 id 逐条三方合并，
+    /// 两个实例各自新增/删除/编辑自己的会话时互不覆盖。
+    pub ai_conversations_base: Arc<Mutex<HashMap<String, serde_json::Value>>>,
 }
 
 /// 终端忙锁（[`AppState::mcp_terminal_busy`]）的自动释放守卫。
@@ -424,7 +453,11 @@ impl AppState {
             mcp_terminal_busy: Arc::new(Mutex::new(HashMap::new())),
             settings_path: Arc::new(settings_path),
             settings_cache: Arc::new(parking_lot::RwLock::new(None)),
+            settings_base: Arc::new(parking_lot::RwLock::new(None)),
+            ai_conversations_base: Arc::new(Mutex::new(HashMap::new())),
             monitors: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            network_scans: Arc::new(Mutex::new(HashMap::new())),
+            network_captures: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 

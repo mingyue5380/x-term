@@ -14,7 +14,8 @@
 
 import { nextTick, ref, type Ref } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { dbExecSql, dbDescribeTable, dbUseDatabase } from "@/api/db";
+import { dbExecSql, dbDescribeTable, dbUseDatabase, dbClassifySql } from "@/api/db";
+import type { SqlGuard } from "@/api/db";
 import type { DbQueryResultEvent, QueryResult } from "@/api/types";
 
 // ---------------------------------------------------------------------------
@@ -43,88 +44,10 @@ export interface FullResult {
   error: string | null;
 }
 
-// 只读/危险关键字（execute 用）——与视图解耦后仍需这些判定。
-// 含 PostgreSQL 的维护性写语句（VACUUM/REINDEX/ANALYZE/CLUSTER 会改写物理存储
-// 或统计信息）。
-const WRITE_KEYWORDS = new Set([
-  "INSERT",
-  "UPDATE",
-  "DELETE",
-  "DROP",
-  "TRUNCATE",
-  "ALTER",
-  "CREATE",
-  "GRANT",
-  "REVOKE",
-  "VACUUM",
-  "REINDEX",
-  "ANALYZE",
-  "CLUSTER",
-  "REFRESH",
-  "CALL",
-]);
-const DANGEROUS_KEYWORDS = new Set(["DROP", "TRUNCATE"]);
-
-/**
- * 单条 USE 语句（库名允许反引号/双引号包裹——MySQL 用反引号、PostgreSQL 习惯
- * 双引号，可带尾分号/尾注释）。
- * 与后端 parse_use_statement 语义一致：只有「纯 USE 语句」才会被后端拦截；
- * `USE db; SELECT ...` 这类多语句后端不拦截，因此前端必须先把 USE 提取出来
- * 单独切库，再执行剩余语句。
- */
-const USE_STMT_RE = /^\s*use\s+["`]?([A-Za-z0-9_$-]+)["`]?\s*(;|--.*|#.*|\/\*[\s\S]*\*\/)?$/i;
-
-/**
- * 去掉 SQL 开头的注释（`--` 行注释 / `#` 行注释 / `斜杠星号` 块注释，可连续多层）。
- *
- * 不做注释剥离时，`-- 注释\nDROP TABLE users` 的首个关键字是 `--`，
- * 既不在 WRITE_KEYWORDS 里也不在 DANGEROUS_KEYWORDS 里——只读模式的写保护
- * 与危险确认都会被整段绕过（与后端 tools.rs 的 strip_sql_comments 对应）。
- */
-export function stripLeadingComments(sql: string): string {
-  let s = sql;
-  for (;;) {
-    const t = s.trimStart();
-    if (t.startsWith("--") || t.startsWith("#")) {
-      const nl = t.indexOf("\n");
-      if (nl < 0) return ""; // 纯注释
-      s = t.slice(nl + 1);
-    } else if (t.startsWith("/*")) {
-      const end = t.indexOf("*/");
-      if (end < 0) return ""; // 未闭合的块注释
-      s = t.slice(end + 2);
-    } else {
-      return t;
-    }
-  }
-}
-
-function firstKeyword(sql: string): string {
-  const clean = stripLeadingComments(sql);
-  const firstStmt = clean.split(";")[0]?.trim() ?? "";
-  const tokens = firstStmt.split(/\s+/);
-  const first = tokens[0]?.toUpperCase() ?? "";
-  // WITH 引导的 CTE：取括号外第一个主语句关键字（与后端 sql_first_keyword
-  // 一致），防止 `WITH cte AS (...) DELETE ...` 绕过只读/危险判定。
-  if (first !== "WITH") return first;
-  let depth = 0;
-  for (let i = 1; i < tokens.length; i++) {
-    depth += (tokens[i].match(/\(/g)?.length ?? 0) - (tokens[i].match(/\)/g)?.length ?? 0);
-    if (depth !== 0) continue;
-    const up = tokens[i].toUpperCase();
-    if (
-      ["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE", "DROP", "TRUNCATE", "CREATE", "ALTER", "CALL"].includes(
-        up
-      )
-    ) {
-      return up;
-    }
-  }
-  return "WITH";
-}
-function isDeleteWithoutWhere(sql: string): boolean {
-  return /^\s*DELETE\s+FROM\s+\S+\s*(;|$)/i.test(stripLeadingComments(sql));
-}
+// 执行前的语句切分 / 只读判定 / 危险判定全部下沉到后端（`db_classify_sql`）：
+// 前端原来的关键字启发式会被行尾注释（`DELETE FROM t -- x`）、块注释
+// （`DROP/**/TABLE`）绕过，且裸 split(';') 不识别字符串字面量
+// （`SELECT ';' AS a` 被切成残段）。见 2026-11-25 审查 A7。
 
 // ---------------------------------------------------------------------------
 // composable
@@ -133,12 +56,12 @@ function isDeleteWithoutWhere(sql: string): boolean {
 /**
  * @param connIdRef 当前 DB 连接 id 的 ref（只读，视图侧传入）
  * @param sqlTextRef SQL 文本的双向绑定 ref（与 CodeMirror 同步）
- * @param confirmDangerous 危险 SQL 确认回调（返回 true 表示用户确认执行）
+ * @param confirmDangerous 危险 SQL 确认回调（参数是后端给出的原因；返回 true 表示用户确认执行）
  */
 export function useSqlConsole(
   connIdRef: Ref<string | null>,
   sqlTextRef: Ref<string>,
-  confirmDangerous: (kw: string, noWhere: boolean) => Promise<boolean>,
+  confirmDangerous: (reason: string) => Promise<boolean>,
 ) {
   // --- 输出累积 ---
   const entries = ref<ConsoleEntry[]>([]);
@@ -286,40 +209,47 @@ export function useSqlConsole(
     if (executing.value) return false;
     executing.value = true;
     try {
-      // 先剥离开头注释再按分号切分：注释内的分号（如 `-- a;b\nDROP TABLE x`）
-      // 若直接切分会把 `b\nDROP TABLE x` 当成最后一条语句，绕过关键字判定。
-      const stmts = stripLeadingComments(sqlRaw)
-        .split(";")
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0);
-      // mysql CLI 习惯：`USE db; SELECT ...` 会整条粘贴进来。前端按分号切分只
-      // 执行最后一条，中间的 USE 会被丢掉——先提取其中所有 USE（最后一条生效）
-      // 单独切库，再执行最后一条语句，保证查询落在目标库上（后端只拦截纯 USE
-      // 语句，多语句里的 USE 不会在后端生效）。
-      let lastUseDb: string | null = null;
-      for (const stmt of stmts) {
-        const m = USE_STMT_RE.exec(stmt);
-        if (m) lastUseDb = m[1];
+      // 判定下沉后端（引号/注释感知切分 + 只读闸门 + 危险判定）：前端不再自己
+      // 猜关键字——行尾注释、块注释、字符串里的分号都不会再绕过判定。
+      let guard: SqlGuard;
+      try {
+        guard = await dbClassifySql(connIdRef.value, sqlRaw);
+      } catch (e: unknown) {
+        const msg = e instanceof Error ? e.message : String(e);
+        const errId = genId("e");
+        pushEntry({ id: errId, kind: "sql", sql: sqlRaw, status: "error" });
+        insertAfter(errId, { id: genId("e"), kind: "error", sql: sqlRaw, message: msg });
+        return false;
       }
-      // 编辑器可能含多条语句（分号分隔）；只执行最后一条非空语句，避免多语句语法错误。
-      const sql = stmts.length > 0 ? stmts[stmts.length - 1] : sqlRaw;
+      if (!guard.statement) return false;
+      const sql = guard.statement;
+      lastUseDatabase.value = guard.useDatabase;
 
-      const kw = firstKeyword(sql);
-      // 只读模式保护（前端快速拒绝；后端 db_exec_sql 已按 read_only 参数强制校验）。
-      if (readOnly && WRITE_KEYWORDS.has(kw)) return false;
-      // 危险 SQL 二次确认。
-      const dangerous = DANGEROUS_KEYWORDS.has(kw) || isDeleteWithoutWhere(sql);
-      if (dangerous) {
-        const ok = await confirmDangerous(kw, isDeleteWithoutWhere(sql));
+      // 只读模式：后端拒绝 → 回显具体原因（不再静默无反应）。
+      if (readOnly && guard.readonlyBlocked) {
+        const errId = genId("e");
+        pushEntry({ id: errId, kind: "sql", sql: sqlRaw, status: "error" });
+        insertAfter(errId, {
+          id: genId("e"),
+          kind: "error",
+          sql: sqlRaw,
+          message: `只读模式不允许：${guard.readonlyBlocked}`,
+        });
+        return false;
+      }
+      // 危险 SQL 二次确认（原因由后端给出：DROP/TRUNCATE、无 WHERE 的 DELETE、
+      // 数据修改 CTE、SELECT INTO/OUTFILE 等）。
+      if (guard.danger) {
+        const ok = await confirmDangerous(guard.danger);
         if (!ok) return false;
       }
 
       // 切库必须放在只读拦截 / 危险确认**之后**：`USE prod; DROP TABLE users`
       // 被拦截或用户在确认框点"取消"时，若库已切到 prod，后续不带库前缀的
       // 查询会静默落在 prod 上——对运维场景是实际的误操作风险。
-      if (lastUseDb) {
+      if (guard.useDatabase) {
         try {
-          await dbUseDatabase(connIdRef.value, lastUseDb);
+          await dbUseDatabase(connIdRef.value, guard.useDatabase);
         } catch (e: unknown) {
           // 切库失败：不执行后续语句，直接回显错误（与执行路径的报错形态一致）。
           const msg = e instanceof Error ? e.message : String(e);
@@ -466,6 +396,12 @@ export function useSqlConsole(
   const HISTORY_MAX = 100;
   const history = ref<HistoryItem[]>([]);
   const lastExecutedSql = ref("");
+  /**
+   * 最近一次执行里由**后端**提取的 USE 库名（多语句里最后一个生效）。
+   * 视图用它同步标签绑定的库（此前视图自己再跑一遍正则，库名含 `-` 等字符时
+   * 会与实际切库结果不一致，见 2026-11-25 审查 B17）。
+   */
+  const lastUseDatabase = ref<string | null>(null);
   /** 历史浏览游标：null=未浏览（正在编辑新命令），0=最新一条，递增向更旧。 */
   const histCursor = ref<number | null>(null);
   /** 进入历史浏览前的草稿（以便按 ↓ 回到未写完的命令）。 */
@@ -633,6 +569,8 @@ export function useSqlConsole(
     clear,
     // 执行
     execute,
+    /** 最近一次执行里由后端提取的 USE 库名（视图同步标签库用）。 */
+    lastUseDatabase,
     onInputKeydown,
     setup,
     destroy,

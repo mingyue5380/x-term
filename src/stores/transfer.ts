@@ -7,10 +7,14 @@ import { ref, watch } from "vue";
  * 后端通过 transfer:progress / transfer:done / transfer:error 事件推送进度，
  * 这里维护任务列表的状态。
  *
- * 除 SFTP 任务外，ZMODEM（sz）下载也记录在此（source="zmodem"）：
- * 下载记录持久化到 localStorage（最近 100 条已结束记录，重启后仍可在框架
- * 顶部的下载列表中查看）；SFTP 任务为会话内存态，维持原有行为。
+ * 除文件传输页任务（SFTP / S3 / FTP / FTPS / SMB / NFS）外，ZMODEM（sz）
+ * 下载也记录在此（source="zmodem"）：下载记录持久化到 localStorage（最近
+ * 100 条已结束记录，重启后仍可在框架顶部的下载列表中查看）；文件传输任务
+ * 为会话内存态，维持原有行为。
  */
+/** 传输来源：文件传输页各协议 / ZMODEM 终端下载。 */
+export type TransferSource = "sftp" | "s3" | "ftp" | "ftps" | "smb" | "nfs" | "zmodem";
+
 export interface TransferTask {
   id: string;
   /** 显示名称，通常为文件名。 */
@@ -21,11 +25,11 @@ export interface TransferTask {
   total: number;
   status: "pending" | "running" | "done" | "error" | "cancelled";
   message?: string;
-  /** 后端是否支持取消（SFTP 传输 true；S3 等暂不支持取消的不显示按钮）。 */
+  /** 后端是否支持取消（仅 SFTP 传输为 true；S3/FTP/SMB/NFS 暂不支持）。 */
   cancellable?: boolean;
-  /** 任务来源：SFTP 传输事件 / ZMODEM 终端下载。 */
-  source?: "sftp" | "zmodem";
-  /** 本地保存路径（ZMODEM 下载记录用；SFTP 下载也可补充）。 */
+  /** 任务来源：文件传输页后端 / ZMODEM 终端下载。 */
+  source?: TransferSource;
+  /** 本地保存路径（下载记录用）。 */
   localPath?: string;
   /** 结束时刻（ms 时间戳）。 */
   endedAt?: number;

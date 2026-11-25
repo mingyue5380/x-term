@@ -15,8 +15,12 @@ import {
   type TerminalSettings,
 } from "@/api/types";
 
+// 命令白名单的**唯一来源是后端**（config.rs::default_command_whitelist）。
+// 这里不写副本：旧实现前端兜底 10 项、后端 53 项、设置页 54 项三处漂移，
+// 且都比后端宽松（2026-11-25 审查 A2）。加载后由 settings_load 覆盖；
+// 兜底为空 = 一条都不免确认（fail-safe）。
 const defaultSshAgent: SshAgentSettings = {
-  commandWhitelist: ["ls", "pwd", "whoami", "date", "uptime", "df", "free", "ps", "cat", "grep"],
+  commandWhitelist: [],
   runMode: "manual",
   terminalVisualization: true,
 };
@@ -90,6 +94,8 @@ export const useSettingsStore = defineStore("settings", () => {
   const recentSessionIds = ref<string[]>([]);
   /** 是否启用锁定功能（导航栏显示「锁定」按钮）。 */
   const vaultLockEnabled = ref(true);
+  /** 关闭窗口时最小化到托盘（默认开启；后端按此设置创建/移除托盘图标）。 */
+  const closeToTray = ref(true);
   const loaded = ref(false);
 
   /** 主题缓存键：index.html 内联脚本在页面加载时读取，提前恢复 dark class，
@@ -105,50 +111,104 @@ export const useSettingsStore = defineStore("settings", () => {
     }
   }
 
-  async function load() {
-    const s = await configApi.settingsLoad();
-    terminal.value = { ...defaultTerminal, ...s.terminal };
+  /**
+   * JSON 深比较（对象键序无关）——用于"只在真的变了才赋值"，避免每次保存都
+   * 换掉 `terminal` 的引用触发终端全量 refit。
+   */
+  function sameJson(a: unknown, b: unknown): boolean {
+    if (a === b) return true;
+    if (typeof a !== typeof b) return false;
+    if (Array.isArray(a) || Array.isArray(b)) {
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+      return a.every((v, i) => sameJson(v, b[i]));
+    }
+    if (a && b && typeof a === "object") {
+      const ao = a as Record<string, unknown>;
+      const bo = b as Record<string, unknown>;
+      const ka = Object.keys(ao);
+      const kb = Object.keys(bo);
+      if (ka.length !== kb.length) return false;
+      return ka.every((k) => sameJson(ao[k], bo[k]));
+    }
+    return false;
+  }
+
+  /**
+   * 把后端返回的设置写进 store（`load` 与 `save` 后的合并结果共用）。
+   *
+   * 每段都先比较再赋值：`save()` 之后会把后端**合并结果**回灌进来（多开时可能
+   * 含另一实例的修改），值没变就不动，避免无谓的响应式更新与终端 refit。
+   */
+  function applySettings(s: Settings) {
+    const nextTerminal: TerminalSettings = { ...defaultTerminal, ...s.terminal };
     // desktopClients 是嵌套对象：浅展开不会补默认值，这里显式嵌套合并，
     // 兼容旧配置文件缺该键或只缺其中某个字段的情况。
-    terminal.value.desktopClients = {
+    nextTerminal.desktopClients = {
       ...defaultTerminal.desktopClients,
       ...(s.terminal.desktopClients ?? {}),
     };
+    if (!sameJson(nextTerminal, terminal.value)) {
+      terminal.value = nextTerminal;
+    }
+    // 主题缓存无条件同步：index.html 的启动脚本靠它提前设好 dark class，
+    // 缓存与磁盘不一致会在冷启动时闪一下错误主题（写一个小键值，成本可忽略）。
     syncThemeCache();
     // 旧配置缺模型参数字段时补默认值（后端 serde default 已兜底，这里防御旧前端缓存）。
-    aiProviders.value = (s.ai.providers ?? []).map((p) => ({
+    const nextProviders = (s.ai.providers ?? []).map((p) => ({
       ...PROVIDER_DEFAULTS,
       ...p,
     }));
-    aiActive.value = s.ai.active;
+    if (!sameJson(nextProviders, aiProviders.value)) aiProviders.value = nextProviders;
+    // `?? null`：后端理论上恒返回 null，但旧缓存/异常载荷给 undefined 时
+    // 归一成 null，避免 `string | null` 的 ref 里混进 undefined。
+    if ((s.ai.active ?? null) !== aiActive.value) aiActive.value = s.ai.active ?? null;
     // sshAgent：优先用新字段；缺失时从旧字段迁移（后端已迁移一次，这里兼容旧前端缓存）。
-    if (s.ai.sshAgent) {
-      sshAgent.value = { ...defaultSshAgent, ...s.ai.sshAgent };
-    } else {
-      sshAgent.value = {
-        commandWhitelist: s.ai.commandWhitelist ?? defaultSshAgent.commandWhitelist,
-        // 旧"白名单自动放行"开关 → 白名单运行模式。
-        runMode: s.ai.autoApproveWhitelist ? "whitelist" : defaultSshAgent.runMode,
-        terminalVisualization: s.ai.terminalVisualization ?? defaultSshAgent.terminalVisualization,
-      };
-    }
-    sqlAgent.value = { ...defaultSqlAgent, ...(s.ai.sqlAgent ?? {}) };
-    fileAccess.value = {
+    const nextSshAgent: SshAgentSettings = s.ai.sshAgent
+      ? { ...defaultSshAgent, ...s.ai.sshAgent }
+      : {
+          commandWhitelist: s.ai.commandWhitelist ?? defaultSshAgent.commandWhitelist,
+          // 旧"白名单自动放行"开关 → 白名单运行模式。
+          runMode: s.ai.autoApproveWhitelist ? "whitelist" : defaultSshAgent.runMode,
+          terminalVisualization:
+            s.ai.terminalVisualization ?? defaultSshAgent.terminalVisualization,
+        };
+    if (!sameJson(nextSshAgent, sshAgent.value)) sshAgent.value = nextSshAgent;
+    const nextSqlAgent: SqlAgentSettings = { ...defaultSqlAgent, ...(s.ai.sqlAgent ?? {}) };
+    if (!sameJson(nextSqlAgent, sqlAgent.value)) sqlAgent.value = nextSqlAgent;
+    const nextFileAccess: FileAccessSettings = {
       enabled: s.ai.fileAccess?.enabled ?? false,
       workspaceDirs: { ...(s.ai.fileAccess?.workspaceDirs ?? {}) },
     };
-    skills.value = s.ai.skills ?? [];
-    shortcuts.value = s.shortcuts?.commands ?? [];
-    shortcutGroups.value = s.shortcuts?.groups ?? [];
-    shortcutBarExpanded.value = s.shortcuts?.expanded ?? false;
-    appShortcuts.value = { ...defaultAppShortcuts(), ...(s.shortcuts?.app ?? {}) };
+    if (!sameJson(nextFileAccess, fileAccess.value)) fileAccess.value = nextFileAccess;
+    const nextSkills = s.ai.skills ?? [];
+    if (!sameJson(nextSkills, skills.value)) skills.value = nextSkills;
+    const nextCommands = s.shortcuts?.commands ?? [];
+    if (!sameJson(nextCommands, shortcuts.value)) shortcuts.value = nextCommands;
+    const nextGroups = s.shortcuts?.groups ?? [];
+    if (!sameJson(nextGroups, shortcutGroups.value)) shortcutGroups.value = nextGroups;
+    const nextExpanded = s.shortcuts?.expanded ?? false;
+    if (nextExpanded !== shortcutBarExpanded.value) shortcutBarExpanded.value = nextExpanded;
+    const nextAppShortcuts = { ...defaultAppShortcuts(), ...(s.shortcuts?.app ?? {}) };
+    if (!sameJson(nextAppShortcuts, appShortcuts.value)) appShortcuts.value = nextAppShortcuts;
     // 旧配置文件没有这些字段（或后端默认 0）时回退默认值。
-    sidebarWidth.value =
+    const nextSidebarWidth =
       typeof s.sidebarWidth === "number" && s.sidebarWidth >= 120 ? s.sidebarWidth : 240;
-    sidebarCollapsed.value = s.sidebarCollapsed ?? false;
-    recentSessionIds.value = s.recentSessionIds ?? [];
+    if (nextSidebarWidth !== sidebarWidth.value) sidebarWidth.value = nextSidebarWidth;
+    const nextCollapsed = s.sidebarCollapsed ?? false;
+    if (nextCollapsed !== sidebarCollapsed.value) sidebarCollapsed.value = nextCollapsed;
+    const nextRecent = s.recentSessionIds ?? [];
+    if (!sameJson(nextRecent, recentSessionIds.value)) recentSessionIds.value = nextRecent;
     // 兼容旧配置文件无该字段（默认开启锁定功能）。
-    vaultLockEnabled.value = s.vaultLockEnabled ?? true;
+    const nextVaultLock = s.vaultLockEnabled ?? true;
+    if (nextVaultLock !== vaultLockEnabled.value) vaultLockEnabled.value = nextVaultLock;
+    // 兼容旧配置文件无该字段（默认关闭到托盘）。
+    const nextCloseToTray = s.closeToTray ?? true;
+    if (nextCloseToTray !== closeToTray.value) closeToTray.value = nextCloseToTray;
+  }
+
+  async function load() {
+    const s = await configApi.settingsLoad();
+    applySettings(s);
     loaded.value = true;
   }
 
@@ -174,8 +234,13 @@ export const useSettingsStore = defineStore("settings", () => {
       sidebarCollapsed: sidebarCollapsed.value,
       recentSessionIds: recentSessionIds.value,
       vaultLockEnabled: vaultLockEnabled.value,
+      closeToTray: closeToTray.value,
     };
-    await configApi.settingsSave(s);
+    // 后端返回**合并结果**（多开时可能含另一实例的修改）：回灌到 store，
+    // 使前端与后端基线一致——否则"改回原值"会被误判成"没改过"而被磁盘上的
+    // 中间值覆盖（2026-11-25 自检修复）。
+    const merged = await configApi.settingsSave(s);
+    applySettings(merged);
   }
 
   /** 读取某个应用快捷键的当前绑定（无则返回默认）。 */
@@ -300,6 +365,7 @@ export const useSettingsStore = defineStore("settings", () => {
     sidebarCollapsed,
     recentSessionIds,
     vaultLockEnabled,
+    closeToTray,
     loaded,
     load,
     save,

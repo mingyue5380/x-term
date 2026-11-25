@@ -961,22 +961,12 @@ async fn exec_ssh(state: &AppState, args: &Value, visualization: bool) -> ToolRe
         truncate_log(&command, 200)
     );
 
-    // 1.5 终端可视化模式：把命令写入用户活动终端的 PTY（命令实时显示在 xterm），
-    //     并通过"哨兵 echo"检测命令执行完成，截取执行期间的新增输出返回给 AI。
-    //     这样终端可视化（看到 AI 敲命令）与 AI 拿到真实结果两者兼得。
-    if visualization {
-        return exec_ssh_visual(state, &session_id, &command).await;
-    }
-
-    // 2. 从 terminals 取会话类型 + session_config_id。
+    // 1.5 会话类型：可视化分支与独立连接分支都要用，提前取。
+    //
     //    只有 SSH 会话能走独立连接：本地 shell 的 session_config_id 是空串，
     //    Telnet 会话的配置不是 SSH（拿去握手必然协议不匹配）。必须提前给出
     //    明确错误——否则模型会收到"会话配置  不存在"（id 为空串，无法理解）
     //    之类误导信息并反复重试，直到被重复调用守卫硬拦。
-    //
-    //    注意：可视化模式（上面已 return）对**任何**终端类型都可用（它就是往
-    //    用户终端里写命令，本地 shell/Telnet 同样成立）；这里限制的只是
-    //    "独立连接"模式。
     let (session_kind, session_config_id) = {
         let terminals = state.terminals.lock();
         match terminals.get(&session_id) {
@@ -997,6 +987,30 @@ async fn exec_ssh(state: &AppState, args: &Value, visualization: bool) -> ToolRe
             return ToolResult::err(format!("找不到终端会话 {session_id}"));
         }
     };
+
+    // 1.6 终端可视化模式：把命令写入用户活动终端的 PTY（命令实时显示在 xterm），
+    //     并通过"哨兵 echo"检测命令执行完成。
+    //
+    //     例外：**交互式程序**（top / less / tail -f / vi …）不写进共享终端——
+    //     它会接管终端、哨兵永远等不到，30 秒超时后它仍占着终端，下一条命令被
+    //     当成它的输入（2026-11-25 审查 B1）。SSH 会话改走下面的独立连接；
+    //     本地/Telnet 没有独立连接可用，直接给出可操作的建议。
+    if visualization {
+        if !is_interactive_command(&command) {
+            return exec_ssh_visual(state, &session_id, &command).await;
+        }
+        if session_kind != "ssh" {
+            return ToolResult::err(format!(
+                "`{}` 是交互式程序：写进用户终端会接管终端且无法自动收尾，\
+                 而本地/Telnet 终端不支持独立连接。请改用非交互形式\
+                 （如 `top -b -n1`、`tail -n 200`、`ping -c 4`），或让用户自己在终端里执行",
+                command.split_whitespace().next().unwrap_or("该命令")
+            ));
+        }
+        log::info!("[agent] 交互式命令改走独立连接（不写共享终端）: {command}");
+    }
+
+    // 2. 独立连接模式只支持 SSH 会话。
     if session_kind != "ssh" {
         let label = if session_kind == "telnet" {
             "Telnet"
@@ -1135,6 +1149,125 @@ async fn exec_ssh(state: &AppState, args: &Value, visualization: bool) -> ToolRe
 /// `cmd; echo SENTINEL`）在写入瞬间就会出现，此时命令可能仍在执行；
 /// 若在此时返回，AI 拿到的会是空/部分输出（"终端有输出但 AI 分析不到"
 /// 的主要根因）。
+/// 用 POSIX 单引号包裹字符串（内部的 `'` 转义为 `'\''`）。
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// 共享终端里"实际写入的那一段命令文本"。
+///
+/// 单行命令原样写入；**多行命令 / heredoc** 用 `eval '<转义>'` 包成一条逻辑
+/// 输入。原因（2026-11-25 审查 B1）：直接拼 `{cmd}; echo 哨兵` 时，heredoc 的
+/// 结束符会被改写成 `EOF; echo 哨兵`，与正文的 `<<EOF` 不再配对 → shell 停在
+/// 续行提示符 `>`，之后所有命令都被当成 heredoc 正文吞掉，终端事实上卡死。
+/// 用 eval 包一层后，整段（含换行与 heredoc）先作为一个字符串被 shell 读完，
+/// 再交给 eval 重新解析，结束符保持原样。
+///
+/// 只对多行命令启用：`eval` 是 POSIX shell 内建，Windows OpenSSH 默认的
+/// PowerShell 下不存在——单行命令保持原写法以免破坏这类环境（多行 heredoc
+/// 在那里本来就跑不通）。
+pub fn visual_exec_text(cmd: &str) -> String {
+    let cmd = cmd.trim_end_matches(['\n', '\r']);
+    if !cmd.contains('\n') && !cmd.contains('\r') {
+        return cmd.to_string();
+    }
+    // CRLF → LF：heredoc 的结束符必须与 `<<EOF` 声明的名字逐字节相同，行尾残留
+    // 的 `\r` 会让 `EOF\r` 永远配不上（Windows 上复制来的多行命令很常见）。
+    let normalized = cmd.replace("\r\n", "\n");
+    format!("eval {}", shell_single_quote(&normalized))
+}
+
+/// 会把前台终端"占用"的交互式程序：不能写进用户的共享终端。
+///
+/// 写进共享 PTY 后，`top` / `less` / `tail -f` 之类会接管终端：哨兵 echo 永远
+/// 等不到（30 秒超时），超时后它仍占着终端，下一条命令被当成它的输入
+/// （2026-11-25 审查 B1）。这类命令改走独立连接（非交互 exec），让它们快速
+/// 失败或正常输出，不再污染用户终端。
+///
+/// 识别按"主程序 + 参数形态"判断：`python script.py` / `bash deploy.sh` /
+/// `mysql -e "…"` 这类带脚本或 `-c/-e` 的用法不算交互式。
+pub fn is_interactive_command(cmd: &str) -> bool {
+    let first_line = cmd.lines().next().unwrap_or("").trim();
+    let tokens: Vec<&str> = first_line.split_whitespace().collect();
+    // 跳过 sudo / env 之类的包装前缀。
+    let mut i = 0;
+    while i < tokens.len()
+        && matches!(
+            tokens[i].to_ascii_lowercase().as_str(),
+            "sudo" | "doas" | "env" | "nohup" | "time" | "nice" | "command" | "exec"
+        )
+    {
+        i += 1;
+    }
+    let Some(prog) = tokens.get(i) else {
+        return false;
+    };
+    // `/usr/bin/top` → `top`
+    let prog = prog.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    let args: Vec<String> = tokens[i + 1..]
+        .iter()
+        .map(|a| a.to_ascii_lowercase())
+        .collect();
+    match prog.as_str() {
+        // `top -b`（批处理模式）会打印一屏就退出，不算接管终端。
+        "top" => !args.iter().any(|a| a == "-b" || a == "--batch"),
+        // 全屏 / 分页类：进入即接管终端。
+        "htop" | "atop" | "btop" | "less" | "more" | "most" | "vi" | "vim" | "nvim" | "view"
+        | "nano" | "pico" | "emacs" | "watch" | "tmux" | "screen" | "mc" | "man" | "su" => true,
+        // shell：无参数或只有选项（没有脚本文件）才是交互态。
+        "bash" | "sh" | "zsh" | "fish" | "dash" | "ksh" | "pwsh" | "powershell" => {
+            args.is_empty()
+                || (args.iter().all(|a| a.starts_with('-'))
+                    && !args.iter().any(|a| a == "-c" || a == "-command"))
+        }
+        // 解释器 / 数据库客户端：带 -c/-e 或脚本文件时是非交互执行。
+        "python" | "python3" | "node" | "irb" | "php" | "ruby" | "sqlite3" | "mysql" | "psql"
+        | "redis-cli" | "mongo" | "mongosh" => {
+            !args
+                .iter()
+                .any(|a| a == "-c" || a == "-e" || a == "--eval" || a == "-q")
+                && !args.iter().any(|a| {
+                    a.ends_with(".py")
+                        || a.ends_with(".js")
+                        || a.ends_with(".sql")
+                        || a.ends_with(".sh")
+                })
+        }
+        // 跟随类：会一直占着终端直到用户中断。
+        "tail" => args
+            .iter()
+            .any(|a| a == "-f" || a == "-F" || a.starts_with("-f") || a.contains("--follow")),
+        "ping" | "ping6" => !args.iter().any(|a| a.starts_with("-c")),
+        "journalctl" => args.iter().any(|a| a == "-f" || a == "--follow"),
+        // 容器 / 编排：交互式 exec 或跟随日志。
+        "docker" | "podman" | "nerdctl" | "kubectl" => {
+            args.iter()
+                .any(|a| a == "-it" || a == "-ti" || a == "--interactive")
+                || (args.iter().any(|a| a == "logs")
+                    && args.iter().any(|a| a == "-f" || a == "--follow"))
+        }
+        _ => false,
+    }
+}
+
+/// 向共享终端写入原始字节（锁内只取写确认 receiver，锁外等待，1 秒超时）。
+///
+/// 用于超时后补发 Ctrl-C：`write_with_ack` 在本地终端的 PTY 管道满且子进程
+/// 不读时会阻塞，不能在 terminals 锁内等待（与 [`exec_ssh_visual`] 同款处理）。
+pub(crate) async fn write_terminal_raw(state: &AppState, session_id: &str, bytes: Vec<u8>) -> bool {
+    let rx = {
+        let terminals = state.terminals.lock();
+        match terminals.get(session_id) {
+            Some(s) => s.write_with_ack(bytes).ok(),
+            None => None,
+        }
+    };
+    match rx {
+        Some(rx) => tokio::time::timeout(Duration::from_secs(1), rx).await.is_ok(),
+        None => false,
+    }
+}
+
 async fn exec_ssh_visual(state: &AppState, session_id: &str, command: &str) -> ToolResult {
     // 占用该终端：与 MCP 的 exec_ssh_terminal 共用同一把忙锁（忙时立即返回
     // 引导、不排队等待）。没有这把锁时，两个并发 AI 会话在同一终端上执行会
@@ -1165,9 +1298,12 @@ async fn exec_ssh_visual_unlocked(state: &AppState, session_id: &str, command: &
 
     // 构造实际执行的命令：原命令 + 哨兵 echo。
     // 用 `;` 连接（无论原命令成功与否哨兵都会输出），保证能检测到完成。
-    // 注意：原命令末尾的换行已去掉。
+    // 多行 / heredoc 用 `eval '…'` 包成一条逻辑输入（见 [`visual_exec_text`]）：
+    // 否则结束符会被拼成 `EOF; echo 哨兵`，heredoc 失配后 shell 停在续行提示符，
+    // 之后的命令全被当正文吞掉（2026-11-25 审查 B1）。
     let cmd = command.trim_end_matches(['\n', '\r']);
-    let wrapped = format!("{cmd}; echo {sentinel}\n");
+    let exec_text = visual_exec_text(cmd);
+    let wrapped = format!("{exec_text}; echo {sentinel}\n");
 
     // 写入 PTY 前记录累计字节基准（同一把锁内先记基准再写，保证命令回显
     // 与输出都落在基准之后的窗口里）。
@@ -1271,7 +1407,15 @@ async fn exec_ssh_visual_unlocked(state: &AppState, session_id: &str, command: &
         last_total = total;
 
         if std::time::Instant::now() >= deadline {
-            // 超时：返回基准之后已收集的输出（可能命令还在跑或卡住等输入）。
+            // 超时：先补发 Ctrl-C，把仍在运行的前台程序（top/less/tail -f 等）
+            // 打断——不发的话它继续占着共享终端，下一条命令会被当成它的输入，
+            // 终端只能靠用户手动 Ctrl-C 恢复（2026-11-25 审查 B1）。
+            let interrupted = write_terminal_raw(state, session_id, vec![0x03]).await;
+            if interrupted {
+                // 给 shell 一点时间回显 ^C 并回到提示符，再取窗口。
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            // 返回基准之后已收集的输出（可能命令还在跑或卡住等输入）。
             let (window, overflow) = {
                 let terminals = state.terminals.lock();
                 match terminals.get(session_id) {
@@ -1282,10 +1426,15 @@ async fn exec_ssh_visual_unlocked(state: &AppState, session_id: &str, command: &
             let cleaned = strip_ansi(&window);
             let mut result = format!(
                 "命令已写入终端执行，但 {} 秒内未检测到执行完成（命令可能仍在运行、\
-                 等待输入，或终端当前不在 shell 提示符）。**不要盲目重发同一命令**\
+                 等待输入，或终端当前不在 shell 提示符）。{}**不要盲目重发同一命令**\
                  （命令可能仍在终端里跑，重发会重复执行）。\n目前捕获到的输出：\n{}\n\
                  （如需终端当前完整输出，可调用 terminal_snapshot）",
                 VISUAL_EXEC_TIMEOUT.as_secs(),
+                if interrupted {
+                    "已向终端发送 Ctrl-C 尝试中断它。"
+                } else {
+                    ""
+                },
                 truncate_output(&cleaned, MAX_EXEC_OUTPUT_BYTES)
             );
             if overflow {
@@ -1303,7 +1452,7 @@ async fn exec_ssh_visual_unlocked(state: &AppState, session_id: &str, command: &
             None => return ToolResult::err("终端会话已断开"),
         }
     };
-    let cleaned = clean_window(&strip_ansi(&window), cmd, &sentinel);
+    let cleaned = clean_window(&strip_ansi(&window), &exec_text, &sentinel);
     let mut result = truncate_output(&cleaned, MAX_EXEC_OUTPUT_BYTES);
     if overflow {
         result.push_str(&output_overflow_note());
@@ -2056,17 +2205,118 @@ static DANGEROUS_CMD_REGEXES: Lazy<Vec<Regex>> = Lazy::new(|| {
     .collect()
 });
 
-/// DELETE 无 WHERE 子句（非锚定：主语句可能是 CTE 之后的 DELETE，见
-/// [`sql_first_keyword`]；同时覆盖 `DELETE t1 FROM t2` 别名形式）。
-static DELETE_NO_WHERE_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)\bDELETE\s+(?:[A-Za-z_][A-Za-z0-9_.]*\s+)?FROM\s+\S+\s*(?:;|$)")
-        .expect("无效正则")
-});
+/// `rm` 的破坏性写法：任意 flag 排列 + 目标是根路径。
+///
+/// 老实现只匹配 `rm -rf /` / `rm -fr /` 两种字面顺序，`rm -r -f /`、
+/// `rm --recursive --force /` 都不命中（白名单模式据此免确认，2026-11-25 审查 A2）。
+///
+/// 判定按 **段**（`;` `|` `&` 换行）进行，逐段找 `rm`（允许 `sudo`/`env` 前缀），
+/// 再看该段内是否同时出现递归 flag、强制 flag 与根路径目标。
+fn is_root_rm(command: &str) -> bool {
+    for seg in command.split([';', '|', '&', '\n']) {
+        let toks: Vec<&str> = seg.split_whitespace().collect();
+        let Some(pos) = toks.iter().position(|t| {
+            let l = t.to_ascii_lowercase();
+            l == "rm" || l.ends_with("/rm")
+        }) else {
+            continue;
+        };
+        let (mut recursive, mut force, mut root) = (false, false, false);
+        for arg in &toks[pos + 1..] {
+            let l = arg.to_ascii_lowercase();
+            match l.as_str() {
+                "--recursive" => recursive = true,
+                "--force" => force = true,
+                // 其它长选项（--interactive 等）不影响判定。
+                _ if l.starts_with("--") => {}
+                // 短选项簇：-rf / -fr / -Rf / -r -f 都按逐字符识别。
+                _ if l.starts_with('-') => {
+                    recursive |= l.contains('r');
+                    force |= l.contains('f');
+                }
+                _ => {
+                    // 目标是 `/`、`/*`、`//`、`/**` 这类根路径：去掉尾部的 `*` 与
+                    // `/` 后为空、且原串里出现过 `/`（避免把 `rm -rf *` 当成根路径）。
+                    let trimmed = l.trim_end_matches(['*', '/']);
+                    if trimmed.is_empty() && l.contains('/') {
+                        root = true;
+                    }
+                }
+            }
+        }
+        if recursive && force && root {
+            return true;
+        }
+    }
+    false
+}
+
+/// `DELETE` 是否没有 WHERE 条件（引号/注释感知）。
+///
+/// 老实现对原始 SQL 跑正则、要求表名后紧跟 `;` 或结尾——`DELETE FROM t -- 清理`
+/// 因行尾注释不匹配而绕过危险确认（2026-11-25 审查 A7）；表名带引号
+/// （``DELETE FROM `users` ``）同样漏判。这里在归一化文本上判断（字面量与
+/// 注释已替换为空格），并允许方言差异：任一解释下"有 DELETE 且全句没有
+/// WHERE token"即视为无 WHERE。
+///
+/// 保守方向：`WITH x AS (SELECT … WHERE …) DELETE FROM t` 这类"WHERE 只出现在
+/// CTE 里"的语句会判成"有 WHERE"，但数据修改 CTE 本身已由
+/// [`sql_confirm_reason`] 单独拦下，不漏。
+fn delete_without_where(sql: &str) -> bool {
+    for opts in SQL_SCAN_VARIANTS {
+        let normalized = normalized_structure(sql, opts);
+        let first = normalized.split(';').next().unwrap_or("").trim();
+        let mut has_delete = false;
+        let mut has_where = false;
+        for tok in first.split_whitespace() {
+            match tok.trim_matches(|c: char| !c.is_ascii_alphanumeric()) {
+                "DELETE" => has_delete = true,
+                "WHERE" => has_where = true,
+                _ => {}
+            }
+        }
+        if has_delete && !has_where {
+            return true;
+        }
+    }
+    false
+}
+
+/// 危险 SQL 的二次确认原因（控制台读写模式与 AI 危险标记共用）。
+///
+/// `None` = 不需要确认。覆盖：
+/// - 数据修改 CTE（主语句是 SELECT，体内却真实写数据）；
+/// - `DROP` / `TRUNCATE`（不可逆）；
+/// - `DELETE` 无 WHERE（清空整表）；
+/// - `EXPLAIN ANALYZE`（会真实执行被解释语句）；
+/// - 查询形态的其它写副作用（`SELECT … INTO OUTFILE/表`、`LOAD_FILE`、
+///   `pg_terminate_backend` 等，见 [`readonly_side_effect`]）。
+///
+/// 注意与 [`strict_readonly_side_effect`] 的区别：`nextval()` / advisory 锁
+/// 只影响"是否算只读"，不算危险操作，这里不提示。
+pub fn sql_confirm_reason(sql: &str) -> Option<String> {
+    if let Some(kw) = cte_data_modification(sql) {
+        return Some(format!("WITH 子句（CTE）体内含 {kw} 语句，会真实修改数据"));
+    }
+    let kw = sql_first_keyword(sql);
+    if kw == "DROP" || kw == "TRUNCATE" {
+        return Some(format!("{kw} 不可逆"));
+    }
+    if kw == "DELETE" && delete_without_where(sql) {
+        return Some("DELETE 未带 WHERE 子句，会清空整表".to_string());
+    }
+    if kw == "EXPLAIN" && sql_executes_explain_analyze(sql) {
+        return Some("EXPLAIN ANALYZE 会真实执行被解释语句".to_string());
+    }
+    readonly_side_effect(sql)
+}
 
 /// 判断一个工具调用是否危险。
 ///
-/// - exec_ssh：command 命中危险命令模式（rm -rf /、mkfs、dd 写块设备、
-///   shutdown/reboot、fork bomb、chmod -R 777 /、`sed -i` 等）。
+/// - exec_ssh / bastion_session_exec：command 命中危险命令模式（rm -rf / 的
+///   各种 flag 排列、mkfs、dd 写块设备、shutdown/reboot、fork bomb、
+///   chmod -R 777 /、`sed -i` 等）。堡垒机在同一台主机上执行 shell 命令，
+///   必须走同一套判定（MCP 白名单模式据此决定是否免确认）。
 /// - exec_sql：有效关键字为 DROP/TRUNCATE，或 DELETE 无 WHERE 子句
 ///   （含 `WITH ... DELETE` 形式，见 [`sql_first_keyword`]）。
 /// - write_file：目标文件已存在（覆盖已有数据）→ 危险。
@@ -2076,10 +2326,12 @@ static DELETE_NO_WHERE_RE: Lazy<Regex> = Lazy::new(|| {
 /// 非文件工具传 None 即可。
 pub fn is_dangerous(name: &str, arguments: &Value, workspace: Option<&Path>) -> bool {
     match name {
-        "exec_ssh" => arguments
+        "exec_ssh" | "bastion_session_exec" => arguments
             .get("command")
             .and_then(Value::as_str)
-            .map(|cmd| DANGEROUS_CMD_REGEXES.iter().any(|re| re.is_match(cmd)))
+            .map(|cmd| {
+                DANGEROUS_CMD_REGEXES.iter().any(|re| re.is_match(cmd)) || is_root_rm(cmd)
+            })
             .unwrap_or(false),
         "exec_sql" => arguments
             .get("sql")
@@ -2088,7 +2340,7 @@ pub fn is_dangerous(name: &str, arguments: &Value, workspace: Option<&Path>) -> 
                 let kw = sql_first_keyword(sql);
                 kw == "DROP"
                     || kw == "TRUNCATE"
-                    || (kw == "DELETE" && DELETE_NO_WHERE_RE.is_match(sql))
+                    || (kw == "DELETE" && delete_without_where(sql))
             })
             .unwrap_or(false),
         "write_file" => {
@@ -2199,8 +2451,11 @@ fn sql_first_keyword(sql: &str) -> String {
 ///   `TABLE` / `VALUES`（后两者为 PostgreSQL 的隐式查询形式）。
 ///   注意 `WITH` 不在集合内——[`sql_first_keyword`] 会把 CTE 语句解析成其主语句
 ///   关键字（`WITH cte AS (...) SELECT ...` → SELECT，仍放行；而
-///   `WITH cte AS (...) DELETE ...` → DELETE，被拦截）。
+///   `WITH cte AS (...) DELETE ...` → DELETE，被拦截）。主语句是 SELECT 但
+///   **CTE 体内**带 INSERT/UPDATE/DELETE/MERGE 的"数据修改 CTE"由
+///   [`strict_readonly_side_effect`] 在只读分支单独拒绝。
 /// - `restricted`：上述 + 允许 `INSERT` / `UPDATE` / `DELETE` / `MERGE`（DDL 仍禁止）。
+///   数据修改 CTE 与 `nextval()` 属合法 DML 手法，此模式放行。
 /// - `full`：允许一切（但 `is_dangerous` 仍生效，由上层确认）。
 ///
 /// 未知关键字在非 `full` 模式下一律视为不允许（保守策略）。
@@ -2213,9 +2468,10 @@ pub fn sql_allowed_by_mode(sql: &str, mode: &str) -> bool {
         return true;
     }
     // 非 full 模式：查询形态也可能带写副作用（`SELECT ... INTO OUTFILE`、
-    // `LOAD_FILE`、`pg_terminate_backend` 等）。sql_mode 是"允许什么语句"的
-    // 策略闸门，readonly/restricted 必须在这里就拒绝——否则 `run_mode=auto`
-    // 时这些语句会被免确认执行（auto 模式只跳过"危险确认"，不改写 sql_mode）。
+    // `SELECT ... INTO <表>`、`LOAD_FILE`、`pg_terminate_backend` 等）。
+    // sql_mode 是"允许什么语句"的策略闸门，readonly/restricted 必须在这里就
+    // 拒绝——否则 `run_mode=auto` 时这些语句会被免确认执行（auto 模式只跳过
+    // "危险确认"，不改写 sql_mode）。
     if readonly_side_effect(sql).is_some() {
         return false;
     }
@@ -2227,9 +2483,14 @@ pub fn sql_allowed_by_mode(sql: &str, mode: &str) -> bool {
             "SELECT" | "SHOW" | "EXPLAIN" | "DESCRIBE" | "DESC" | "TABLE" | "VALUES" | "INSERT" | "UPDATE" | "DELETE" | "MERGE"
         ),
         // 默认（含 "readonly" 及任何未知值）按只读处理。
-        // EXPLAIN ANALYZE 会真实执行被解释语句，只读模式下拒绝。
         _ => {
+            // EXPLAIN ANALYZE 会真实执行被解释语句，只读模式下拒绝。
             if kw == "EXPLAIN" && sql_executes_explain_analyze(sql) {
+                return false;
+            }
+            // 数据修改 CTE / nextval / advisory 锁：主语句关键字是 SELECT，
+            // 但体内会写数据或占锁；restricted 下是合法 DML，只读下必须拒绝。
+            if strict_readonly_side_effect(sql).is_some() {
                 return false;
             }
             matches!(kw.as_str(), "SELECT" | "SHOW" | "EXPLAIN" | "DESCRIBE" | "DESC" | "TABLE" | "VALUES")
@@ -2477,15 +2738,57 @@ fn sql_structure(sql: &str, opts: SqlScanOpts) -> String {
     out
 }
 
-/// 在一种方言解释下检查副作用。
-fn side_effect_in_variant(sql: &str, opts: SqlScanOpts) -> Option<String> {
-    let normalized = sql_structure(sql, opts)
+/// 在一种方言解释下把 SQL 归一成"只保留语句结构"的大写文本
+/// （字面量与注释替换为空格、空白归一）。[`side_effect_in_variant`] 与
+/// [`cte_data_modification`] 共用，保证两处看到的是同一份结构。
+fn normalized_structure(sql: &str, opts: SqlScanOpts) -> String {
+    sql_structure(sql, opts)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-        .to_ascii_uppercase();
+        .to_ascii_uppercase()
+}
+
+/// 在归一化文本里检测 `SELECT ... INTO <表>`（PostgreSQL 建表，属 DDL）。
+///
+/// - 只看 **SELECT** 引导的语句：`INSERT INTO` / `MERGE INTO` 的 INTO 是语法
+///   本身；`EXPLAIN INSERT INTO …` 的 INTO 属于被解释语句（EXPLAIN 不执行），
+///   都不能当建表拦；
+/// - `INTO OUTFILE` / `INTO DUMPFILE` 由调用方给出更具体的提示，这里跳过；
+/// - `INTO @var`（MySQL 会话变量赋值）不改库、不建表，不算副作用。
+fn select_into_table(normalized: &str) -> Option<String> {
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    let first = *tokens.first()?;
+    if first != "SELECT" {
+        return None;
+    }
+    for (i, tok) in tokens.iter().enumerate() {
+        if *tok != "INTO" {
+            continue;
+        }
+        let Some(next) = tokens.get(i + 1) else {
+            continue;
+        };
+        // 保留 `@`（MySQL 变量前缀），其余标点去掉后比较。
+        let target = next.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '@');
+        if target == "OUTFILE" || target == "DUMPFILE" || target.starts_with('@') {
+            continue;
+        }
+        // 表名可能是被引号包起来的形式（归一化后已变成空白，下一个 token 是
+        // FROM 等关键字）——一律拒绝，消息不插值具体表名。
+        return Some("SELECT ... INTO <表> 会在 PostgreSQL 上创建新表（DDL）".to_string());
+    }
+    None
+}
+
+/// 在一种方言解释下检查副作用。
+fn side_effect_in_variant(sql: &str, opts: SqlScanOpts) -> Option<String> {
+    let normalized = normalized_structure(sql, opts);
     if normalized.contains("INTO OUTFILE") || normalized.contains("INTO DUMPFILE") {
         return Some("SELECT ... INTO OUTFILE/DUMPFILE 会写数据库服务器文件".to_string());
+    }
+    if let Some(reason) = select_into_table(&normalized) {
+        return Some(reason);
     }
     if let Some(caps) = SIDE_EFFECT_FN_RE.captures(&normalized) {
         let name = caps.get(1).map(|m| m.as_str()).unwrap_or("该函数");
@@ -2515,6 +2818,86 @@ pub fn readonly_side_effect(sql: &str) -> Option<String> {
     None
 }
 
+/// 只在严格只读语义下才有副作用的函数：写序列 / 占用会话级锁。
+///
+/// 与 [`SIDE_EFFECT_FN_RE`] 的分工：这些函数不写用户数据、也不建表，因此在
+/// restricted（明确允许 DML）模式下是合法的——例如
+/// `INSERT INTO t VALUES (nextval('s'))` 必须放行——不能并入
+/// [`readonly_side_effect`] 一并拒绝。但它们都不是只读查询：
+/// `SELECT nextval('s')` 会推进序列，`pg_advisory_lock(…)` 会占用全局锁并
+/// 阻塞其它会话，必须让 [`is_readonly_sql`] 返回 false，否则会被当作安全操作
+/// 在白名单模式下免确认执行。
+static STRICT_READONLY_FN_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?i)\b(NEXTVAL|PG_ADVISORY_LOCK|PG_ADVISORY_LOCK_SHARED|PG_ADVISORY_XACT_LOCK|PG_ADVISORY_XACT_LOCK_SHARED|PG_TRY_ADVISORY_LOCK|PG_TRY_ADVISORY_LOCK_SHARED|PG_TRY_ADVISORY_XACT_LOCK|PG_TRY_ADVISORY_XACT_LOCK_SHARED)\s*\(",
+    )
+    .expect("严格只读函数名单正则必须可编译")
+});
+
+/// 检测 PostgreSQL 的"数据修改 CTE"：`WITH` 引导的语句里，**任意括号深度**
+/// 出现 INSERT / UPDATE / DELETE / MERGE。
+///
+/// 这是只读闸门最实际的绕过形态：`sql_first_keyword` 取主语句关键字时只看
+/// 括号外，于是
+/// `WITH d AS (DELETE FROM users RETURNING *) SELECT count(*) FROM d`
+/// 的主语句是 SELECT、被判为只读——而真正的删除在 CTE 体内，PostgreSQL 会
+/// 照常执行。SQL 控制台只读模式、AI 的 sql_mode、MCP 白名单三处共用这一判定。
+///
+/// 检测在**引号/注释感知**的归一化文本上做（与副作用检测同一套
+/// [`sql_structure`]），避免 `SELECT 'DELETE'` 这类字面量误判，也避免
+/// `SELECT '#' … DELETE` 里的 `#` 被当成注释把 DELETE 吞掉。
+/// INSERT/UPDATE/DELETE/MERGE 在 PostgreSQL / MySQL 里都是保留字，未加引号
+/// 时不可能作为普通标识符出现，因此按 token 匹配不会误伤列名。
+fn cte_data_modification(sql: &str) -> Option<&'static str> {
+    for opts in SQL_SCAN_VARIANTS {
+        let normalized = normalized_structure(sql, opts);
+        // 只取第一条语句（多语句由调用方逐条拆分后分别校验）。
+        let first_stmt = normalized.split(';').next().unwrap_or("").trim();
+        let mut tokens = first_stmt.split_whitespace();
+        // 只有 WITH 引导的语句才可能藏"数据修改 CTE"。
+        if !matches!(tokens.next(), Some("WITH")) {
+            continue;
+        }
+        for tok in tokens {
+            let bare = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            match bare {
+                "INSERT" => return Some("INSERT"),
+                "UPDATE" => return Some("UPDATE"),
+                "DELETE" => return Some("DELETE"),
+                "MERGE" => return Some("MERGE"),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// 只读模式下额外拒绝、但 restricted 模式应放行的"查询形态副作用"。
+///
+/// 覆盖两类：
+/// - PostgreSQL 数据修改 CTE（见 [`cte_data_modification`]）；
+/// - `nextval()` / advisory 锁（见 [`STRICT_READONLY_FN_RE`]）。
+///
+/// 调用方： [`is_readonly_sql`]（决定"是否只读、能否免确认"）与
+/// [`sql_allowed_by_mode`] 的只读分支（决定"是否允许执行"）。
+pub fn strict_readonly_side_effect(sql: &str) -> Option<String> {
+    if let Some(kw) = cte_data_modification(sql) {
+        return Some(format!(
+            "WITH 子句（CTE）体内含 {kw} 语句，会修改数据（PostgreSQL 数据修改 CTE）"
+        ));
+    }
+    for opts in SQL_SCAN_VARIANTS {
+        let normalized = normalized_structure(sql, opts);
+        if let Some(caps) = STRICT_READONLY_FN_RE.captures(&normalized) {
+            let name = caps.get(1).map(|m| m.as_str()).unwrap_or("该函数");
+            return Some(format!(
+                "函数 {name} 会推进序列或占用会话级锁，不属于只读查询"
+            ));
+        }
+    }
+    None
+}
+
 /// [`sql_allowed_by_mode`] 的 readonly 集合一致。
 pub fn is_readonly_sql(sql: &str) -> bool {
     let kw = sql_first_keyword(sql);
@@ -2533,7 +2916,10 @@ pub fn is_readonly_sql(sql: &str) -> bool {
         return false;
     }
     // 首关键字合法不代表语句无副作用，见 [`readonly_side_effect`]。
-    readonly_side_effect(sql).is_none()
+    // 数据修改 CTE / nextval / advisory 锁只在"严格只读"语义下拒绝
+    // （restricted 允许 DML，见 [`strict_readonly_side_effect`]），但它们
+    // 同样不属于只读查询，必须让本函数返回 false。
+    readonly_side_effect(sql).is_none() && strict_readonly_side_effect(sql).is_none()
 }
 
 /// SQLite 只读 PRAGMA 名单（无写副作用）。
@@ -2599,12 +2985,37 @@ static COMMAND_METACHAR_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"[;&|<>`\n\r\x00]|\$\(|&&|\|\||>>").expect("无效元字符正则")
 });
 
+/// 白名单模式禁止访问的敏感路径。
+///
+/// 提示注入最直接的变现方式是让模型 `cat ~/.ssh/id_rsa`、`grep -r token ~/.aws`
+/// 把凭据读进上下文，再借后续命令外带。这些命令本身是只读的，但读到的内容
+/// 是高价值机密，所以命中即"不算白名单内"，强制人工确认。
+///
+/// 只做**保守**匹配：名字相近的普通文件（如 `~/.sshconfig`）不受影响
+/// （`\.ssh\b` 要求 token 边界）。
+static SENSITIVE_PATH_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(concat!(
+        r"(?i)(",
+        r"\.ssh\b|\.gnupg\b|",
+        r"id_rsa|id_dsa|id_ecdsa|id_ed25519|authorized_keys|known_hosts|",
+        r"/etc/shadow|/etc/gshadow|/etc/sudoers|",
+        r"\.aws\b|\.azure\b|\.kube/config|\.docker/config\.json|",
+        r"\.netrc|\.pgpass|\.my\.cnf|\.git-credentials|",
+        r"\.bash_history|\.zsh_history|\.python_history|",
+        r"credentials\.json|secrets\.ya?ml",
+        r")"
+    ))
+    .expect("敏感路径正则必须可编译")
+});
+
 /// 判断一条 exec_ssh 命令是否落在白名单内（用于前端绿色卡片 + 默认放行 UX）。
 ///
 /// **严格匹配规则**：
 /// 1. 命令含任何 shell 元字符（`;` `&` `|` `>` `<` 反引号 `$(` 等）→ 直接返回 `false`
 ///    （防 `ls;rm -rf /` 绕过；这类命令必须走人工确认）。
-/// 2. 否则取命令的前缀 token 序列（最多前 3 个 token，覆盖 `systemctl status nginx`、
+/// 2. 命令涉及敏感路径（私钥、云凭据、`/etc/shadow` 等，见 [`SENSITIVE_PATH_RE`]）
+///    → `false`：命令本身只读，但读到的内容是高价值机密。
+/// 3. 否则取命令的前缀 token 序列（最多前 3 个 token，覆盖 `systemctl status nginx`、
 ///    `docker ps -a` 这类）逐一与白名单做**前缀匹配**：命令的 trim 后前缀以白名单项开头
 ///    （大小写不敏感，以空格对齐 token 边界）即视为命中。
 ///
@@ -2619,7 +3030,11 @@ pub fn is_whitelisted(command: &str, whitelist: &[String]) -> bool {
     if COMMAND_METACHAR_RE.is_match(cmd) {
         return false;
     }
-    // 2. 取前缀 token（最多 3 个），组合成候选前缀集合逐级匹配。
+    // 2. 涉及敏感路径（私钥 / 云凭据 / 系统口令文件）→ 不算白名单内。
+    if SENSITIVE_PATH_RE.is_match(cmd) {
+        return false;
+    }
+    // 3. 取前缀 token（最多 3 个），组合成候选前缀集合逐级匹配。
     //    例：cmd = "systemctl status nginx" → 候选 ["systemctl", "systemctl status", "systemctl status nginx"]
     let lower = cmd.to_ascii_lowercase();
     let tokens: Vec<&str> = lower.split_whitespace().collect();
@@ -2637,7 +3052,7 @@ pub fn is_whitelisted(command: &str, whitelist: &[String]) -> bool {
             return true;
         }
     }
-    // 3. 也支持白名单项是命令的前缀（如白名单 "sys" 命中 "systemctl"）——但为安全起见
+    // 4. 也支持白名单项是命令的前缀（如白名单 "sys" 命中 "systemctl"）——但为安全起见
     //    要求白名单项至少 2 个字符且后接空格/结尾。
     for w in whitelist {
         let w = w.trim().to_ascii_lowercase();
@@ -2649,6 +3064,55 @@ pub fn is_whitelisted(command: &str, whitelist: &[String]) -> bool {
         }
     }
     false
+}
+
+/// 计算「加白名单」应写入的条目（收窄后的命令前缀）。
+///
+/// 历史缺陷（2026-11-25 审查 A3）：只取首 token —— 批准一次
+/// `systemctl restart nginx` 写入的是 `systemctl`，此后 `systemctl reboot`、
+/// `systemctl stop sshd` 都免确认执行。
+///
+/// 规则：
+/// - 含 shell 元字符 → `Err`：这类命令**永远**不可能命中白名单（见
+///   [`is_whitelisted`] 第 1 条），写进去只是给了用户一个假的"已白名单"承诺；
+/// - 涉及敏感路径（ [`SENSITIVE_PATH_RE`] ）或本身是危险命令（ [`is_dangerous`] ）
+///   → `Err`：仍应每次人工确认；
+/// - 程序名本身是内置默认白名单项（纯只读命令，如 `ls`/`grep`/`df`）→ 只写程序名；
+/// - 其余 → 取前 3 个 token（与 [`is_whitelisted`] 的前缀上限一致），
+///   例如 `systemctl restart nginx` → `systemctl restart nginx`；
+/// - 只剩一个 token 且不是内置安全项（如 `rm`、`systemctl`、`docker`）→ `Err`：
+///   单程序名无法约束子命令，要求给出更具体的命令。
+pub fn whitelist_prefix_for(command: &str) -> Result<String, String> {
+    let cmd = command.trim();
+    if cmd.is_empty() {
+        return Err("命令为空".into());
+    }
+    if COMMAND_METACHAR_RE.is_match(cmd) {
+        return Err("命令含 shell 元字符（; | & > ` 换行等），无法加入白名单".into());
+    }
+    if SENSITIVE_PATH_RE.is_match(cmd) {
+        return Err("命令涉及敏感路径（.ssh / shadow / 凭据文件），不加入白名单".into());
+    }
+    if is_dangerous("exec_ssh", &serde_json::json!({ "command": cmd }), None) {
+        return Err("危险命令不允许加入白名单，仍需每次人工确认".into());
+    }
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    let program = tokens[0].to_ascii_lowercase();
+    // 内置默认项里的纯只读程序（`ls` / `grep` / `df` 等**单 token** 条目）：
+    // 只写程序名——它们的任何参数形态都不会写文件或执行命令（危险开关如
+    // `find -delete`、`sort -o` 本就已从默认表移除）。
+    let defaults = crate::config::default_command_whitelist();
+    if defaults.iter().any(|w| w.eq_ignore_ascii_case(&program)) {
+        return Ok(program);
+    }
+    if tokens.len() == 1 {
+        return Err(format!(
+            "`{program}` 过于宽泛：单程序名没法约束子命令与参数（例如以后任意 \
+             `{program} …` 都会免确认）。请带着子命令或目标路径再加白名单"
+        ));
+    }
+    let take = tokens.len().min(3);
+    Ok(tokens[..take].join(" "))
 }
 
 /// 校验 exec_ssh 命令是否被白名单允许（执行端用，返回错误信息供回填模型）。
@@ -2973,6 +3437,126 @@ mod tests {
         assert!(is_readonly_sql("SELECT $$INTO OUTFILE$$ AS s"));
     }
 
+    /// PostgreSQL 的"数据修改 CTE"不能靠主语句关键字把写操作藏起来。
+    ///
+    /// 历史缺陷（2026-11-25 审查 A1/P0）：`sql_first_keyword` 只看括号外的
+    /// 主语句关键字，`WITH d AS (DELETE … RETURNING *) SELECT …` 被判为只读，
+    /// 在 SQL 控制台只读模式、AI `sql_mode`、MCP 白名单三处免确认放行。
+    #[test]
+    fn readonly_rejects_data_modifying_cte() {
+        for sql in [
+            "WITH d AS (DELETE FROM users RETURNING *) SELECT count(*) FROM d",
+            "with u as (update accounts set balance = 0 returning id) select * from u",
+            "WITH i AS (INSERT INTO audit(log) VALUES ('x') RETURNING id) SELECT * FROM i",
+            "WITH m AS (MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = 1) SELECT 1",
+            // 嵌套两层：DELETE 藏在 CTE 里的 CTE 里。
+            "WITH a AS (WITH b AS (DELETE FROM t RETURNING *) SELECT * FROM b) SELECT 1",
+            // 注释、换行、大小写都不能绕过。
+            "WITH d AS (DELETE/**/FROM t RETURNING *) SELECT 1",
+            "WITH d AS (\n  DELETE FROM t\n  RETURNING *\n) SELECT 1",
+            "WITH d AS (DELETE FROM t RETURNING *) SELECT 1",
+        ] {
+            assert!(!is_readonly_sql(sql), "数据修改 CTE 被判为只读: {sql}");
+            assert!(
+                !sql_allowed_by_mode(sql, "readonly"),
+                "只读模式放行数据修改 CTE: {sql}"
+            );
+        }
+        // 字面量里的 `#` 不能让后面的真实 DELETE 被当注释吞掉。
+        assert!(!is_readonly_sql(
+            "WITH d AS (SELECT '#') DELETE FROM t RETURNING 1"
+        ));
+        // 对照组：主语句在括号外就是 DELETE 的老路径不能因本次改动失效。
+        assert!(!is_readonly_sql("WITH cte AS (SELECT 1) DELETE FROM t"));
+        assert!(!sql_allowed_by_mode(
+            "WITH cte AS (SELECT 1) DELETE FROM t",
+            "readonly"
+        ));
+        // restricted 明确允许 DML：搬数据的惯用法不能被一并拒绝。
+        assert!(sql_allowed_by_mode(
+            "WITH moved AS (DELETE FROM queue RETURNING *) INSERT INTO archive SELECT * FROM moved",
+            "restricted"
+        ));
+        // 普通 CTE 查询（含字面量里的 DML 字样）不受影响。
+        assert!(is_readonly_sql("WITH cte AS (SELECT 1 AS x) SELECT x FROM cte"));
+        assert!(is_readonly_sql(
+            "WITH cte AS (SELECT * FROM t WHERE kind = 'delete') SELECT * FROM cte"
+        ));
+        // 原因可读（控制台与 AI 拒绝提示用）。
+        let reason = strict_readonly_side_effect(
+            "WITH d AS (DELETE FROM users RETURNING *) SELECT count(*) FROM d",
+        )
+        .expect("必须识别为数据修改 CTE");
+        assert!(reason.contains("DELETE"), "原因应指明被藏的语句: {reason}");
+    }
+
+    /// `SELECT ... INTO <表>`（PostgreSQL 建表，DDL）必须判非只读；
+    /// MySQL 的 `INTO @变量` 与 OUTFILE 走各自的分支。
+    #[test]
+    fn readonly_rejects_select_into_table() {
+        for sql in [
+            "SELECT * INTO users_backup FROM users",
+            "select * into \"users_backup\" from users",
+            "SELECT 1 INTO new_table",
+            "SELECT a, b INTO t2 FROM t1 WHERE id > 10",
+        ] {
+            assert!(!is_readonly_sql(sql), "SELECT INTO 表被判为只读: {sql}");
+            assert!(
+                !sql_allowed_by_mode(sql, "restricted"),
+                "restricted 放行建表: {sql}"
+            );
+        }
+        // MySQL 会话变量赋值：不改库、不建表。
+        assert!(is_readonly_sql("SELECT COUNT(*) INTO @cnt FROM t"));
+        // OUTFILE/DUMPFILE 仍由更具体的分支拦截。
+        let reason = readonly_side_effect("SELECT 'x' INTO OUTFILE '/tmp/x'")
+            .expect("必须识别为副作用");
+        assert!(reason.contains("OUTFILE"), "原因应指明 OUTFILE: {reason}");
+        // 含 into 字样的普通标识符不误伤。
+        assert!(is_readonly_sql("SELECT id, into_count FROM t"));
+        // INSERT / MERGE 的 INTO 是语法本身，不能当建表拦。
+        assert!(sql_allowed_by_mode(
+            "INSERT INTO t (a) VALUES (1)",
+            "restricted"
+        ));
+        assert!(sql_allowed_by_mode(
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = 1",
+            "restricted"
+        ));
+        // EXPLAIN 不执行，其后的 INTO 属于被解释语句，不能误判为建表。
+        assert!(sql_allowed_by_mode(
+            "EXPLAIN INSERT INTO t (a) VALUES (1)",
+            "restricted"
+        ));
+        assert!(is_readonly_sql("EXPLAIN INSERT INTO t (a) VALUES (1)"));
+    }
+
+    /// `nextval()` / advisory 锁写序列或占锁：不算只读，但 restricted 允许 DML。
+    #[test]
+    fn readonly_rejects_sequence_and_advisory_lock() {
+        for sql in [
+            "SELECT nextval('order_seq')",
+            "SELECT NEXTVAL ( 'order_seq' )",
+            "SELECT pg_advisory_lock(42)",
+            "SELECT pg_try_advisory_lock(42)",
+            "SELECT pg_advisory_xact_lock(42)",
+        ] {
+            assert!(!is_readonly_sql(sql), "写序列/占锁被判为只读: {sql}");
+            assert!(
+                !sql_allowed_by_mode(sql, "readonly"),
+                "只读模式放行写序列/占锁: {sql}"
+            );
+        }
+        // restricted 下 nextval 是合法 DML 辅助函数，不能误拒。
+        assert!(sql_allowed_by_mode(
+            "INSERT INTO t (id) VALUES (nextval('s'))",
+            "restricted"
+        ));
+        assert!(sql_allowed_by_mode("SELECT nextval('s')", "restricted"));
+        // 名字相近的普通标识符不误伤。
+        assert!(is_readonly_sql("SELECT my_nextval(x) FROM t"));
+    }
+
     /// 常见只读查询不能因为副作用检测被误拒（回归护栏）。
     #[test]
     fn readonly_allows_common_queries() {
@@ -3039,6 +3623,188 @@ mod tests {
         let wl_prefix: Vec<String> = vec!["sys".into()];
         assert!(is_whitelisted("sys", &wl_prefix));
         assert!(!is_whitelisted("systemctl status", &wl_prefix));
+    }
+
+    /// 默认白名单是安全边界：可写 / 可执行 / 交互式命令一律不得出现。
+    ///
+    /// 历史缺陷（2026-11-25 审查 A2）：默认表里有 `find`/`awk`/`ip`/`mount`/
+    /// `date`/`env`/`journalctl`/`top` 等，白名单模式下 `find … -delete`、
+    /// `awk 'BEGIN{system(…)}'`、`ip link set eth0 down` 全部免确认执行。
+    #[test]
+    fn default_whitelist_excludes_unsafe_commands() {
+        let wl = crate::config::default_command_whitelist();
+        // 自检：每个条目本身必须能命中（避免写错格式导致条目永远不生效）。
+        for entry in &wl {
+            assert!(is_whitelisted(entry, &wl), "默认条目无法命中自身: {entry}");
+        }
+        // 可写 / 可执行任意命令 / 接管终端的形态：一律不得免确认。
+        for cmd in [
+            "find /data/logs -name \"*.log\" -delete",
+            "find . -exec rm -rf {} +",
+            "awk 'BEGIN{system(\"id\")}'",
+            "sort -o /etc/passwd /dev/null",
+            "ip link set eth0 down",
+            "ip addr add 10.0.0.1/24 dev eth0",
+            "ifconfig eth0 down",
+            "mount -o remount,rw /",
+            "date -s 2020-01-01",
+            "hostname evil",
+            "env rm -rf /data",
+            "printenv",
+            "journalctl --vacuum-time=1s",
+            "top",
+            "htop",
+            "less /etc/passwd",
+            "sed -n 1p /etc/passwd",
+        ] {
+            assert!(!is_whitelisted(cmd, &wl), "默认白名单不应放行: {cmd}");
+        }
+        // 常见只读命令仍免确认（收紧不能把功能削没）。
+        for cmd in [
+            "df -h",
+            "du -sh /var/log",
+            "free -m",
+            "ps aux",
+            "ls -la /var/log",
+            "grep -n error /var/log/app.log",
+            "ss -tulnp",
+            "netstat -anp",
+            "ip addr show eth0",
+            "ip -br link",
+            "systemctl status nginx",
+            "docker ps -a",
+            "lsblk",
+            "fdisk -l",
+        ] {
+            assert!(is_whitelisted(cmd, &wl), "只读命令应免确认: {cmd}");
+        }
+        // `journalctl`（--vacuum-* 会删日志）已移出默认表：只读用法也需确认一次。
+        assert!(!is_whitelisted("journalctl -u nginx --no-pager", &wl));
+    }
+
+    /// 敏感路径：只读命令也不能借白名单把凭据读进上下文。
+    #[test]
+    fn whitelist_rejects_sensitive_paths() {
+        let wl = crate::config::default_command_whitelist();
+        for cmd in [
+            "cat ~/.ssh/id_rsa",
+            "cat /etc/shadow",
+            "grep -r token /root/.aws",
+            "ls ~/.ssh",
+            "head -c 100 /etc/sudoers",
+            "cat ~/.kube/config",
+            "grep password /etc/gshadow",
+            "cat ~/.git-credentials",
+        ] {
+            assert!(!is_whitelisted(cmd, &wl), "敏感路径不应免确认: {cmd}");
+        }
+        // 普通路径不受影响。
+        assert!(is_whitelisted("cat /var/log/app.log", &wl));
+        assert!(is_whitelisted("grep -n error /etc/nginx/nginx.conf", &wl));
+        // 名字相近的普通文件不误伤。
+        assert!(is_whitelisted("cat /home/u/.sshconfig-backup", &wl));
+    }
+
+    /// 「加白名单」写入的是收窄后的前缀，不再只取首 token。
+    ///
+    /// 历史缺陷（2026-11-25 审查 A3）：批准 `systemctl restart nginx` 写入的是
+    /// `systemctl`，此后 `systemctl reboot` 也免确认。
+    #[test]
+    fn whitelist_prefix_is_narrowed() {
+        // 纯只读命令（内置默认项）：只写程序名。
+        assert_eq!(whitelist_prefix_for("df -h").unwrap(), "df");
+        assert_eq!(
+            whitelist_prefix_for("grep -n error app.log").unwrap(),
+            "grep"
+        );
+        // 非只读命令：写入前 3 个 token，而不是程序名。
+        assert_eq!(
+            whitelist_prefix_for("systemctl restart nginx").unwrap(),
+            "systemctl restart nginx"
+        );
+        assert_eq!(
+            whitelist_prefix_for("rm -rf /tmp/build").unwrap(),
+            "rm -rf /tmp/build"
+        );
+        // 单 token 的非只读程序：拒绝（无法约束子命令）。
+        for cmd in ["systemctl", "rm", "docker", "mv"] {
+            assert!(whitelist_prefix_for(cmd).is_err(), "应拒绝裸程序名: {cmd}");
+        }
+        // 元字符 / 敏感路径 / 危险命令 / 空串：拒绝（写进去也不会命中，属假承诺）。
+        for cmd in [
+            "ls; rm -rf /",
+            "cat ~/.ssh/id_rsa",
+            "rm -rf /",
+            "systemctl restart nginx && reboot",
+            "",
+        ] {
+            assert!(whitelist_prefix_for(cmd).is_err(), "应拒绝: {cmd}");
+        }
+        // 写入的前缀必须真的能命中白名单（否则提示"已加入"仍是假的）。
+        let p = whitelist_prefix_for("systemctl restart nginx").unwrap();
+        assert!(is_whitelisted("systemctl restart nginx", &[p.clone()]));
+        // 收窄后的前缀不能覆盖同程序的其它子命令。
+        assert!(!is_whitelisted("systemctl reboot", &[p]));
+    }
+
+    /// `rm` 的破坏性写法：flag 任意排列都要识别（老实现只认 `-rf`/`-fr` 两种顺序）。
+    #[test]
+    fn dangerous_detects_root_rm_variants() {
+        let arg = |cmd: &str| serde_json::json!({ "command": cmd });
+        for cmd in [
+            "rm -rf /",
+            "rm -fr /",
+            "rm -r -f /",
+            "rm -f -r /",
+            "rm --recursive --force /",
+            "rm -Rf /*",
+            "rm -rf //",
+            "sudo rm -rf /",
+            "cd /tmp && rm -rf /",
+        ] {
+            assert!(is_dangerous("exec_ssh", &arg(cmd), None), "未识别: {cmd}");
+        }
+        // 非根路径的 rm 不误判（普通清理仍由用户确认一次即可）；
+        // `rm -rf *` 是删当前目录内容，不是根路径——不在这里判危险。
+        for cmd in ["rm -rf /tmp/build", "rm -rf ./target", "rm -f a.txt", "rm -rf *"] {
+            assert!(!is_dangerous("exec_ssh", &arg(cmd), None), "误判: {cmd}");
+        }
+        // 堡垒机在同一台主机执行 shell 命令，必须走同一套危险判定。
+        assert!(is_dangerous(
+            "bastion_session_exec",
+            &arg("rm -r -f /"),
+            None
+        ));
+        assert!(is_dangerous("bastion_session_exec", &arg("mkfs.ext4 /dev/sda"), None));
+    }
+
+    /// 存量配置迁移：旧版默认白名单里的不安全条目被移除，用户自加条目保留。
+    #[test]
+    fn legacy_whitelist_migration_drops_unsafe_defaults() {
+        let mut ai = crate::config::AiSettings::default();
+        ai.ssh_agent.command_whitelist = vec![
+            "df".into(),
+            "find".into(),
+            "IP".into(), // 大小写不敏感
+            "awk".into(),
+            "my-custom-tool --status".into(),
+        ];
+        let removed = crate::config::migrate_unsafe_whitelist(&mut ai);
+        assert_eq!(removed.len(), 3, "应移除 find/IP/awk: {removed:?}");
+        assert_eq!(
+            ai.ssh_agent.command_whitelist,
+            vec!["df".to_string(), "my-custom-tool --status".to_string()]
+        );
+        // 新默认表本身不含任何被移除项。
+        let defaults = crate::config::default_command_whitelist();
+        for unsafe_entry in ["find", "awk", "ip", "mount", "date", "env", "sed", "top"] {
+            assert!(
+                !defaults.iter().any(|w| w.eq_ignore_ascii_case(unsafe_entry)),
+                "新默认表不应包含 {unsafe_entry}"
+            );
+        }
+        // 幂等：再跑一次不产生新的移除。
+        assert!(crate::config::migrate_unsafe_whitelist(&mut ai).is_empty());
     }
 
     /// `sed -i` 静默改写文件，必须被 is_dangerous 标记（前缀白名单无法区分
@@ -3259,5 +4025,104 @@ mod tests {
         assert_eq!(parsed["answers"][0]["id"], "port");
         assert_eq!(parsed["answers"][0]["selected"][0], "80");
         assert_eq!(parsed["answers"][1]["custom"], "运维要求 https");
+    }
+
+    /// 危险确认的原因：行尾注释 / 块注释 / 引号表名都不能再绕过
+    /// （2026-11-25 审查 A7）。
+    #[test]
+    fn sql_confirm_reason_catches_commented_destructive() {
+        for (sql, must_contain) in [
+            // 历史绕过：行尾注释让"表名后紧跟 ; 或结尾"的正则失配。
+            ("DELETE FROM users -- 清理", "WHERE"),
+            ("DELETE FROM users /* purge */", "WHERE"),
+            // 表名带引号后归一化成空白，旧正则同样失配。
+            ("DELETE FROM `users`", "WHERE"),
+            ("DELETE FROM users", "WHERE"),
+            ("DROP/**/TABLE users", "DROP"),
+            ("TRUNCATE TABLE logs", "TRUNCATE"),
+            ("SELECT * INTO users_backup FROM users", "INTO"),
+            ("WITH d AS (DELETE FROM t RETURNING *) SELECT 1", "CTE"),
+        ] {
+            let reason = sql_confirm_reason(sql)
+                .unwrap_or_else(|| panic!("应判定为危险操作: {sql}"));
+            assert!(
+                reason.contains(must_contain),
+                "{sql} 的原因应包含 {must_contain}，实际: {reason}"
+            );
+        }
+        // 不该弹确认的：带 WHERE 的删除、字面量里的危险字样、普通查询。
+        for sql in [
+            "DELETE FROM users WHERE id = 1",
+            "SELECT * FROM users WHERE name = 'DELETE FROM t'",
+            "UPDATE users SET name = 'x' WHERE id = 1",
+            "SELECT 1",
+            "WITH c AS (SELECT 1) SELECT * FROM c",
+            "SELECT nextval('s')",
+            "USE mydb",
+        ] {
+            assert!(sql_confirm_reason(sql).is_none(), "不应判危险: {sql}");
+        }
+    }
+
+    /// 共享终端执行：多行命令用 eval 包成单行，heredoc 不再把终端卡在续行提示符
+    /// （2026-11-25 审查 B1）。
+    #[test]
+    fn visual_exec_text_wraps_multiline_only() {
+        // 单行原样写入（保持 Windows OpenSSH / PowerShell 兼容，不加 eval）。
+        assert_eq!(visual_exec_text("df -h"), "df -h");
+        assert_eq!(visual_exec_text("df -h\n"), "df -h");
+        // 多行 / heredoc：包成 eval '<转义>'，整段是一条单引号字符串。
+        let w = visual_exec_text("cat <<'EOF'\nhi\nEOF");
+        assert!(w.starts_with("eval '"), "{w}");
+        assert!(w.ends_with('\''), "{w}");
+        // 内部的单引号被转义成 '\''（否则会提前结束字符串）。
+        assert!(w.contains(r"'\''"), "单引号应转义: {w}");
+        // 结束符 EOF 不再与哨兵拼接，保持原样。
+        assert!(w.trim_end().ends_with("EOF'"), "{w}");
+        // CRLF（Windows 上复制来的多行命令）归一成 LF，否则 heredoc 结束符带
+        // `\r` 永远配不上。
+        let crlf = visual_exec_text("cat <<'EOF'\r\nhi\r\nEOF");
+        assert!(!crlf.contains('\r'), "CRLF 应归一: {crlf:?}");
+        assert!(crlf.contains("\nhi\n"), "{crlf:?}");
+    }
+
+    /// 交互式程序不能写进共享终端（会接管终端且无法自动收尾）。
+    #[test]
+    fn interactive_command_detection() {
+        for cmd in [
+            "top",
+            "htop",
+            "less /var/log/app.log",
+            "vi /etc/hosts",
+            "nano /etc/nginx/nginx.conf",
+            "tail -f /var/log/app.log",
+            "journalctl -u nginx -f",
+            "ping 8.8.8.8",
+            "python",
+            "bash",
+            "sudo su",
+            "docker exec -it web sh",
+            "docker logs -f web",
+            "watch -n1 date",
+            "mysql -uroot -p",
+        ] {
+            assert!(is_interactive_command(cmd), "应识别为交互式: {cmd}");
+        }
+        for cmd in [
+            "df -h",
+            "tail -n 200 /var/log/app.log",
+            "ping -c 4 8.8.8.8",
+            "top -b -n1",
+            "python script.py",
+            "python -c \"print(1)\"",
+            "bash deploy.sh",
+            "mysql -e \"SELECT 1\"",
+            "docker ps",
+            "docker logs --tail 100 web",
+            "journalctl -u nginx --no-pager",
+            "systemctl status nginx",
+        ] {
+            assert!(!is_interactive_command(cmd), "不应识别为交互式: {cmd}");
+        }
     }
 }

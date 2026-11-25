@@ -30,14 +30,43 @@ export interface SplitBranchNode {
 export type SplitNode = SplitLeafNode | SplitBranchNode;
 
 /**
- * 在目标叶子处拆分：叶子升级为分支，原叶子成为第一个子节点、新窗格叶子
- * 成为第二个子节点（新窗格出现在右侧 / 下侧）。未命中目标时原样返回。
+ * 在目标叶子处拆分：叶子升级为分支，默认新窗格作为第二个子节点（出现在
+ * 右侧 / 下侧）；`before = true` 时新窗格作为第一个子节点（左侧 / 上侧，
+ * 原窗格后移）。未命中目标时原样返回。
  */
 export function splitLeafNode(
   root: SplitNode,
   targetPaneId: string,
   dir: SplitDirection,
   newPaneId: string,
+  before = false,
+): SplitNode {
+  if (root.type === "leaf") {
+    if (root.paneId !== targetPaneId) return root;
+    const leaf: SplitNode = { type: "leaf", paneId: newPaneId };
+    return {
+      type: "branch",
+      dir,
+      ratio: 0.5,
+      children: before ? [leaf, root] : [root, leaf],
+    };
+  }
+  root.children[0] = splitLeafNode(root.children[0], targetPaneId, dir, newPaneId, before);
+  root.children[1] = splitLeafNode(root.children[1], targetPaneId, dir, newPaneId, before);
+  return root;
+}
+
+/**
+ * 在目标叶子处插入一棵已有的子树（拖拽页签合并分屏用）：目标叶子升级为
+ * 分支，`subtree` 与原叶子按 `before` 决定前后顺序。未命中目标时原样返回。
+ * 子树整体迁移，不做窗格 id 重写（窗格 id 全局唯一）。
+ */
+export function insertSubtree(
+  root: SplitNode,
+  targetPaneId: string,
+  dir: SplitDirection,
+  subtree: SplitNode,
+  before = false,
 ): SplitNode {
   if (root.type === "leaf") {
     if (root.paneId !== targetPaneId) return root;
@@ -45,11 +74,11 @@ export function splitLeafNode(
       type: "branch",
       dir,
       ratio: 0.5,
-      children: [root, { type: "leaf", paneId: newPaneId }],
+      children: before ? [subtree, root] : [root, subtree],
     };
   }
-  root.children[0] = splitLeafNode(root.children[0], targetPaneId, dir, newPaneId);
-  root.children[1] = splitLeafNode(root.children[1], targetPaneId, dir, newPaneId);
+  root.children[0] = insertSubtree(root.children[0], targetPaneId, dir, subtree, before);
+  root.children[1] = insertSubtree(root.children[1], targetPaneId, dir, subtree, before);
   return root;
 }
 

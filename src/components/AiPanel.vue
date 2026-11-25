@@ -1601,12 +1601,17 @@ async function approveTool(tool: ToolCallItem) {
 /** 加入白名单并执行：把命令前缀持久化到白名单，然后正常 approve。 */
 async function addToWhitelistAndRun(tool: ToolCallItem) {
   if (tool.status !== "pending") return;
-  const whitelisted = await ai.addToWhitelistAndApprove(tool.toolCallId);
-  if (whitelisted) {
-    ElMessage.success("已加入白名单并执行");
+  const res = await ai.addToWhitelistAndApprove(tool.toolCallId);
+  if (res.ok) {
+    // 提示实际写入的条目（后端收窄后的前缀），让用户知道放行了多大范围。
+    ElMessage.success(
+      res.prefix ? `已把「${res.prefix}」加入白名单并执行` : "已加入白名单并执行",
+    );
   } else {
-    // 白名单写入失败但执行已批准：如实告知，避免"已加入白名单"的误导。
-    ElMessage.warning("已执行，但加入白名单失败（可到设置页手动添加）");
+    // 白名单未写入但执行已批准：如实告知原因（元字符 / 敏感路径 / 过于宽泛）。
+    ElMessage.warning(
+      `已执行，但未加入白名单${res.error ? "：" + res.error : "（可到设置页手动添加）"}`,
+    );
   }
 }
 

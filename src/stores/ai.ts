@@ -863,26 +863,32 @@ export const makeAiStore = (id: string) =>
     return true;
   }
 
-  /** 用户点击"加入白名单并执行"：先把命令前缀加入白名单（持久化），再正常 approve。
+  /** 用户点击"加入白名单并执行"：先把命令加入白名单（持久化），再正常 approve。
    * 仅对 exec_ssh 工具有意义；其它工具直接 approve。
-   * @returns 白名单是否写入成功（false 时 UI 不应提示"已加入白名单"）。 */
-  async function addToWhitelistAndApprove(toolCallId: string): Promise<boolean> {
+   * @returns 实际写入的条目（后端收窄后的前缀）；写入失败时 ok=false 并带原因
+   *          ——UI 不应在失败时提示"已加入白名单"（如命令含元字符或过于宽泛）。 */
+  async function addToWhitelistAndApprove(
+    toolCallId: string,
+  ): Promise<{ ok: boolean; prefix: string | null; error: string | null }> {
     // 找到该工具调用的命令参数。
     const cmd = findCommandByToolCallId(toolCallId);
     // 非 exec_ssh（无 command 参数）无需白名单，视为成功。
-    let whitelisted = true;
+    let ok = true;
+    let prefix: string | null = null;
+    let error: string | null = null;
     if (cmd) {
       try {
-        await dbApi.aiAddToWhitelist(cmd);
+        prefix = await dbApi.aiAddToWhitelist(cmd);
       } catch (e) {
-        // 白名单失败仍执行（用户已显式批准执行），但把失败结果返回给 UI——
+        // 白名单失败仍执行（用户已显式批准执行），但把原因返回给 UI——
         // 否则按钮显示"已加入白名单并执行"而实际没写入，误导用户。
-        whitelisted = false;
+        ok = false;
+        error = String(e);
         console.error("加入白名单失败:", e);
       }
     }
     await approveToolCall(toolCallId);
-    return whitelisted;
+    return { ok, prefix, error };
   }
 
   /** 在所有会话中按 toolCallId 找到 exec_ssh 的 command 参数。 */

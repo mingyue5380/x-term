@@ -355,7 +355,8 @@ async function loadResources() {
     );
   } else if (isFile.value) {
     try {
-      fileAccounts.value = await fileAccountList();
+      // File MCP 目前只支持 S3 账号；FTP/FTPS/SMB/NFS 账号只在文件传输页使用。
+      fileAccounts.value = (await fileAccountList()).filter((a) => a.kind === "s3");
     } catch (e) {
       ElMessage.error("加载 S3 文件账号列表失败：" + String(e));
     }

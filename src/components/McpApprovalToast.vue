@@ -65,14 +65,15 @@ function canWhitelist(kind: string, toolName: string, args: Record<string, unkno
   );
 }
 
-/** 加入白名单（命令首 token）并放行本次执行。 */
+/** 加入白名单（后端收窄为命令前缀）并放行本次执行。 */
 async function whitelistAndApprove(requestId: string, command: string) {
   if (whitelistingIds.value.has(requestId)) return;
   whitelistingIds.value.add(requestId);
   try {
-    await aiAddToWhitelist(command);
+    // 后端返回实际写入的条目（如 `systemctl restart nginx`，不是 `systemctl`）。
+    const prefix = await aiAddToWhitelist(command);
     await mcp.respond(requestId, true);
-    ElMessage.success(`已把「${command.split(/\s+/)[0]}」加入 SSH 命令白名单并放行`);
+    ElMessage.success(`已把「${prefix}」加入 SSH 命令白名单并放行`);
   } catch (e) {
     ElMessage.error("加入白名单失败：" + String(e));
   } finally {

@@ -113,6 +113,24 @@ pub const MONITOR_DATA: &str = "monitor:data";
 /// 服务器监控结束（停止/断开/连续失败）。payload: [`MonitorClosedEvent`]。
 pub const MONITOR_CLOSED: &str = "monitor:closed";
 
+/// 端口扫描进度。payload: [`NetworkScanProgressEvent`]。
+pub const NETWORK_SCAN_PROGRESS: &str = "network:scan_progress";
+
+/// 扫描过程中发现开放端口（即时推送）。payload: [`NetworkScanResultEvent`]。
+pub const NETWORK_SCAN_RESULT: &str = "network:scan_result";
+
+/// 扫描结束（完成/取消/出错）。payload: [`NetworkScanDoneEvent`]。
+pub const NETWORK_SCAN_DONE: &str = "network:scan_done";
+
+/// 抓包报文摘要批量事件。payload: [`NetworkCapturePacketsEvent`]。
+pub const NETWORK_CAPTURE_PACKETS: &str = "network:capture_packets";
+
+/// 抓包状态变化。payload: [`NetworkCaptureStateEvent`]。
+pub const NETWORK_CAPTURE_STATE: &str = "network:capture_state";
+
+/// 抓包 stderr / 解析器日志。payload: [`NetworkCaptureLogEvent`]。
+pub const NETWORK_CAPTURE_LOG: &str = "network:capture_log";
+
 // ===========================================================================
 // 事件 payload 结构体
 // ===========================================================================
@@ -482,6 +500,65 @@ pub struct MonitorClosedEvent {
     pub monitor_id: String,
     /// 结束原因（已停止 / 连接失败 / 连续采集失败等）。
     pub reason: String,
+}
+
+/// 端口扫描进度。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkScanProgressEvent {
+    pub scan_id: String,
+    pub completed: usize,
+    pub total: usize,
+    pub open: usize,
+}
+
+/// 扫描过程中发现的开放端口。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkScanResultEvent {
+    pub scan_id: String,
+    pub result: crate::network::ScanResult,
+}
+
+/// 扫描结束。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkScanDoneEvent {
+    pub scan_id: String,
+    pub results: Vec<crate::network::ScanResult>,
+    pub cancelled: bool,
+    /// 扫描级错误（参数校验之外的连接/命令失败），无错误为 None。
+    pub error: Option<String>,
+}
+
+/// 抓包报文摘要批量推送（避免每包一条 IPC 事件）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkCapturePacketsEvent {
+    pub capture_id: String,
+    pub packets: Vec<String>,
+    pub total_packets: u64,
+    pub bytes: u64,
+}
+
+/// 抓包状态：`running` / `stopped` / `done` / `error`。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkCaptureStateEvent {
+    pub capture_id: String,
+    pub state: String,
+    pub packets: u64,
+    pub bytes: u64,
+    pub path: String,
+    pub message: Option<String>,
+}
+
+/// 抓包过程的 stderr / 解析器日志。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkCaptureLogEvent {
+    pub capture_id: String,
+    pub line: String,
 }
 
 // ===========================================================================

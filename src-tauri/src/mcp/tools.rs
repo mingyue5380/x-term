@@ -60,7 +60,9 @@ pub(crate) fn is_readonly_tool(name: &str) -> bool {
 /// - `exec_sql`：只读 SQL（SELECT / SHOW / EXPLAIN / DESCRIBE / DESC，
 ///   与 AI SQL 助手的"白名单运行"同一判定）；
 /// - `exec_ssh` / `bastion_session_exec`：命令命中「设置 → AI」的 SSH 命令白名单
-///   （与 AI SSH 助手共用同一份白名单，含元字符/换行防拼接绕过的严格匹配）；
+///   **且不是危险命令**（与 AI 助手同一语义：`whitelist` 模式下 `w && !dangerous`）。
+///   历史缺陷（2026-11-25 审查 A3）：此前只看白名单，`systemctl restart nginx`
+///   被加白后 `systemctl reboot` 也免确认；现在与 AI 路径一致，危险命令仍需确认；
 /// - `bastion_create_session` / `bastion_close_session`：连接生命周期操作（不在
 ///   目标主机执行命令），白名单模式自动放行；
 /// - 其它工具：一律不自动（走人工确认）。
@@ -82,6 +84,7 @@ pub(crate) fn is_whitelist_auto(state: &AppState, name: &str, arguments: &Value)
                 .map(|s| s.ai.ssh_agent.command_whitelist)
                 .unwrap_or_default();
             crate::ai::tools::is_whitelisted(cmd, &whitelist)
+                && !crate::ai::tools::is_dangerous(name, arguments, None)
         }
         _ => false,
     }

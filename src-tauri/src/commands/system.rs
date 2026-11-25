@@ -1,6 +1,6 @@
 //! 系统集成命令（调用操作系统外壳）。
 //!
-//! 目前只有「在文件管理器中定位文件」一个命令（下载列表的"打开文件位置"）。
+//! 包含「在文件管理器中定位文件」「打开外部 URL」以及托盘可用性探测。
 
 use crate::error::{AppError, AppResult};
 
@@ -73,4 +73,13 @@ pub async fn open_external_url(app: tauri::AppHandle, url: String) -> AppResult<
             .map_err(|e| AppError::Io(std::io::Error::other(format!("打开浏览器失败: {e}"))))?;
     }
     Ok(())
+}
+
+/// 托盘图标当前是否存在（关闭到托盘是否可用于恢复窗口）。
+///
+/// 前端在隐藏窗口前调用：托盘创建失败（如缺少应用图标）时退回普通关闭流程，
+/// 避免窗口被隐藏后无法再唤出。
+#[tauri::command]
+pub async fn tray_is_active(app: tauri::AppHandle) -> bool {
+    app.tray_by_id(crate::tray::TRAY_ID).is_some()
 }

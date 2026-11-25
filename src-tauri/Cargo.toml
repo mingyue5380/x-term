@@ -4,7 +4,8 @@ version = "0.1.78"
 description = "X-Term 现代化运维终端客户端"
 authors = ["x-term"]
 edition = "2021"
-rust-version = "1.90"
+# nfs-rs 0.12 要求 Rust 1.95（其余依赖均 ≤1.90）。
+rust-version = "1.95"
 
 [lib]
 name = "x_term_lib"
@@ -14,7 +15,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2.7", features = [] }
 
 [dependencies]
-tauri = { version = "2.12", features = [] }
+# tray-icon：关闭到托盘（系统托盘图标 + 菜单）。
+tauri = { version = "2.12", features = ["tray-icon"] }
 tauri-plugin-shell = "2.6"
 tauri-plugin-dialog = "2.8"
 tauri-plugin-fs = "2.7"
@@ -105,6 +107,15 @@ bytes = "1"
 async-stream = "0.3"
 # md-5：S3 DeleteObjects 批量删除要求的 Content-MD5 头。
 md-5 = "0.10"
+
+# 文件后端（FTP/FTPS、SMB、NFS）
+# suppaftp：tokio 异步 FTP/FTPS；rustls-ring 与项目现有 TLS 栈一致。
+# deprecated 特性仅用于启用隐式 FTPS（990）的 connect_secure_implicit。
+suppaftp = { version = "13", default-features = false, features = ["tokio-rustls-ring", "deprecated"] }
+# smb2：纯 Rust SMB2/3 客户端（无 C 依赖，支持流式读写与进度）。
+smb2 = "0.43"
+# nfs-rs：纯 Rust 用户态 NFSv3/4.x 客户端（AUTH_SYS），无需系统挂载。
+nfs-rs = "0.12"
 
 [dev-dependencies]
 # 桥接回归测试：真实 WebSocket 升级握手（与 axum 0.7 ws 特性同版本）。

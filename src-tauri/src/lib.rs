@@ -4,6 +4,7 @@
 //! - 应用数据目录；
 //! - SQLite 连接池（运行迁移）；
 //! - [`AppState`] 注入到 Tauri；
+//! - 系统托盘（关闭到托盘开启时）；
 //! - 注册所有命令。
 
 pub mod ai;
@@ -18,6 +19,7 @@ pub mod file_backend;
 pub mod local;
 pub mod mcp;
 pub mod monitor;
+pub mod network;
 pub mod output_log;
 pub mod rdp;
 pub mod ssh;
@@ -25,6 +27,7 @@ pub mod state;
 pub mod storage;
 pub mod telnet;
 pub mod totp;
+pub mod tray;
 pub mod updater;
 pub mod utils;
 pub mod vnc;
@@ -108,6 +111,19 @@ pub fn run() {
             // 4. 注入状态。
             let state = AppState::new(data_dir, pool, settings_path, app.handle().clone());
             app.manage(state);
+
+            // 5. 托盘：按已保存设置决定是否常驻（关闭到托盘）。读取失败按默认
+            //    值（开启）创建——托盘只是恢复窗口的入口，多一个入口无害；反之
+            //    若设置明确关闭则不创建。
+            let tray_enabled = app
+                .try_state::<AppState>()
+                .and_then(|state| crate::config::settings_load_inner(state.inner()).ok())
+                .map(|settings| settings.close_to_tray)
+                .unwrap_or_else(|| {
+                    log::warn!("[tray] 读取设置失败，按默认值创建托盘（关闭到托盘默认开启）");
+                    true
+                });
+            crate::tray::sync(app.handle(), tray_enabled);
 
             Ok(())
         });

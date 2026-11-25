@@ -11,6 +11,7 @@ export interface BackupCounts {
   dbGroups: number;
   forwardRules: number;
   desktops: number;
+  desktopGroups: number;
   totpSecrets: number;
   fileAccounts: number;
   hasSettings: boolean;

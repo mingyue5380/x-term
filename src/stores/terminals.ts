@@ -1,4 +1,4 @@
-import { defineStore } from "pinia";
+import { acceptHMRUpdate, defineStore } from "pinia";
 import { computed, reactive, ref } from "vue";
 import * as localApi from "@/api/local";
 import * as sessionApi from "@/api/session";
@@ -11,6 +11,7 @@ import {
   type SplitDirection,
   type SplitNode,
   collectPaneIds,
+  insertSubtree,
   removeLeafNode,
   splitLeafNode,
 } from "@/utils/splitLayout";
@@ -22,6 +23,12 @@ import {
 export interface TerminalPaneState {
   /** 稳定窗格 id（创建时生成，永不变化；重连只更换 instanceId）。 */
   id: string;
+  /**
+   * 该窗格所属的会话配置。常规同一页签内全部窗格共享 `tab.session`；
+   * 把其它页签拖拽合并进来后，窗格可能属于不同会话（重连/启动脚本/协议
+   * 判断都必须按窗格自己的会话处理，不能读 tab.session）。
+   */
+  session: Session;
   /** 后端终端实例 id（重连会更换）。 */
   instanceId: string;
   /** 是否正在连接中。 */
@@ -30,6 +37,8 @@ export interface TerminalPaneState {
   error: string | null;
   /** 连接是否已断开（用于显示重连按钮）。 */
   disconnected: boolean;
+  /** 用户已手动关闭断开覆盖层（保持断开状态，标签右键「连接」仍可用）。 */
+  overlayDismissed: boolean;
   /** 是否正在重连中。 */
   reconnecting: boolean;
 }
@@ -101,6 +110,11 @@ export class TerminalTab {
   /** 活动窗格（activePaneId 失效时回退第一个）。 */
   get activePane(): TerminalPaneState | undefined {
     return this.panes.find((p) => p.id === this.activePaneId) ?? this.panes[0];
+  }
+  /** 活动窗格所属会话（页签内合并了其它会话的窗格时可能不同于 tab.session）。
+   *  拆分/复制/占位符替换等"跟随当前焦点"的动作统一用它。 */
+  get activeSession(): Session {
+    return this.activePane?.session ?? this.session;
   }
   /** 活动窗格的后端终端实例 id（派生值，勿直接赋值——写 panes）。 */
   get instanceId(): string {
@@ -177,14 +191,16 @@ export const useTerminalsStore = defineStore("terminals", () => {
     return `p-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   }
 
-  /** 新建连接中的窗格状态。 */
-  function makePane(): TerminalPaneState {
+  /** 新建连接中的窗格状态（携带所属会话，供合并/重连按窗格会话处理）。 */
+  function makePane(session: Session): TerminalPaneState {
     return {
       id: genPaneId(),
+      session,
       instanceId: "",
       connecting: true,
       error: null,
       disconnected: false,
+      overlayDismissed: false,
       reconnecting: false,
     };
   }
@@ -197,7 +213,7 @@ export const useTerminalsStore = defineStore("terminals", () => {
    * 返回的 pane 是 reactive 视图（tab.panes[0]），后续闭包内安全赋值。
    */
   function newTerminalTab(session: Session): { tab: TerminalTab; pane: TerminalPaneState } {
-    const pane = makePane();
+    const pane = makePane(session);
     const tab = reactive(
       new TerminalTab({
         id: genTabId(),
@@ -247,7 +263,9 @@ export const useTerminalsStore = defineStore("terminals", () => {
         t.kind === "terminal" &&
         t.panes.length === 1 &&
         !t.panes[0].instanceId &&
-        t.session.id === session.id
+        // 按窗格自己的会话匹配：合并过其它页签的窗格里，tab.session 可能
+        // 已不是该唯一窗格的会话。
+        t.panes[0].session.id === session.id
     );
     if (stale) {
       const si = tabs.value.indexOf(stale);
@@ -336,11 +354,16 @@ export const useTerminalsStore = defineStore("terminals", () => {
    * @returns 是否连接成功（语义与 open 一致）。
    */
   async function cloneChannel(source: TerminalTab): Promise<boolean> {
-    const srcPane = source.panes.find((p) => !!p.instanceId && !p.disconnected);
-    if (source.session.protocol !== "ssh" || !srcPane) {
-      return open(source.session);
+    // 以活动窗格的会话为准：页签合并后活动窗格可能来自其它会话，克隆
+    // 通道必须选同一会话的已连接窗格（跨会话克隆会连到错误的主机）。
+    const session = source.activeSession;
+    const srcPane = source.panes.find(
+      (p) => p.session.id === session.id && !!p.instanceId && !p.disconnected
+    );
+    if (session.protocol !== "ssh" || !srcPane) {
+      return open(session);
     }
-    const { tab, pane } = newTerminalTab(source.session);
+    const { tab, pane } = newTerminalTab(session);
     tabs.value.push(tab);
     activeTabId.value = tab.id;
 
@@ -364,9 +387,9 @@ export const useTerminalsStore = defineStore("terminals", () => {
       pane.instanceId = instanceId;
       activeTabId.value = tab.id;
       // 与 open() 行为一致：执行启动脚本 + 记录最近会话。
-      runStartupScript(instanceId, source.session.startupScript);
+      runStartupScript(instanceId, session.startupScript);
       const settings = useSettingsStore();
-      settings.recordRecentSession(source.session.id);
+      settings.recordRecentSession(session.id);
       void settings.save().catch(() => {});
       return true;
     } catch {
@@ -383,7 +406,7 @@ export const useTerminalsStore = defineStore("terminals", () => {
       if (idx >= 0) tabs.value.splice(idx, 1);
       if (manualAuth.value?.tab === tab) manualAuth.value = null;
       if (activeTabId.value === tab.id) activeTabId.value = tabs.value[0]?.id ?? null;
-      return open(source.session);
+      return open(session);
     } finally {
       pane.connecting = false;
     }
@@ -392,7 +415,11 @@ export const useTerminalsStore = defineStore("terminals", () => {
   /** 标记某窗格已断开（由 TerminalPane 的 closed 事件触发）。 */
   function markDisconnected(instanceId: string) {
     const hit = findPaneByInstance(instanceId);
-    if (hit) hit.pane.disconnected = true;
+    if (!hit) return;
+    // 新的断开（此前是连接状态）重新展示覆盖层；已断开时（主动断开、
+    // 重复 closed 事件）尊重用户手动关闭覆盖层的选择。
+    if (!hit.pane.disconnected) hit.pane.overlayDismissed = false;
+    hit.pane.disconnected = true;
   }
 
   /** 断开 tab 全部窗格的后端终端实例（best-effort，已断开/不存在则忽略）。 */
@@ -406,6 +433,36 @@ export const useTerminalsStore = defineStore("terminals", () => {
       }
     }
   }
+
+  /**
+   * 断开页签的全部终端连接（页签与窗格保留，供之后重连）。
+   *
+   * 与 close 不同：不移除页签、不清空窗格；pane.instanceId 保留，重连流程
+   * 会对旧实例做 best-effort 断开后重连。
+   *
+   * 主动断开是用户明确意图：同步置 disconnected + overlayDismissed，
+   * **不弹**"连接已断开"覆盖层（否则刚点完断开就被一块遮罩挡住终端），
+   * 重连入口保留在标签右键「连接」。同步置位也保证随后到达的
+   * terminal:closed 事件不会把覆盖层重新打开。
+   */
+  async function disconnectTab(tab: TerminalTab) {
+    if (tab.kind !== "terminal") return;
+    const targets = tab.panes.filter((p) => !!p.instanceId && !p.disconnected);
+    for (const pane of targets) {
+      pane.disconnected = true;
+      pane.overlayDismissed = true;
+    }
+    await Promise.all(
+      targets.map(async (pane) => {
+        try {
+          await sessionApi.disconnectSession(pane.instanceId);
+        } catch {
+          /* 已断开或已被清理，忽略 */
+        }
+      })
+    );
+  }
+
 
   /**
    * 执行会话配置的启动脚本（连接成功后调用）。
@@ -530,18 +587,29 @@ export const useTerminalsStore = defineStore("terminals", () => {
     const hit = findPaneByInstance(instanceId);
     if (!hit || hit.pane.reconnecting) return;
     const { tab, pane } = hit;
+    // 合并页签后窗格可能来自其它会话：重连必须按窗格自己的会话（协议/
+    // 配置 id/启动脚本），不能读 tab.session。
+    const session = pane.session;
+    // 用户已发起连接：重新展示覆盖层（进度/失败原因都在这里反馈）。
+    pane.overlayDismissed = false;
     pane.reconnecting = true;
     try {
-      // 清理旧的后端实例（可能已死，best-effort）。
+      // 清理旧的后端实例（可能已死，best-effort）。**不等待**：旧实例在
+      // 后端 map 中已被移除，关闭动作可能要等 channel/disconnect 超时
+      //（数秒），等待会让"连接"看起来卡住；新连接与旧连接收尾可并行。
       try {
-        if (pane.instanceId) await sessionApi.disconnectSession(pane.instanceId);
+        if (pane.instanceId) {
+          sessionApi.disconnectSession(pane.instanceId).catch(() => {
+            /* 旧实例可能已断开/已被清理，忽略 */
+          });
+        }
       } catch {
-        /* 旧实例可能已断开，忽略 */
+        /* invoke 同步抛错（初始化异常）：忽略 */
       }
       const newId =
-        tab.session.protocol === "local"
+        session.protocol === "local"
           ? await localApi.connectLocalTerminal()
-          : await sessionApi.connectSession(tab.session.id);
+          : await sessionApi.connectSession(session.id);
       // 重连等待期间 tab/窗格可能已被关闭。此时 newId 在后端已注册成功但
       // 无人管理，必须立即断开并放弃本次重连，否则泄漏幽灵连接。
       if (!tabs.value.includes(tab) || !tab.panes.includes(pane)) {
@@ -558,16 +626,18 @@ export const useTerminalsStore = defineStore("terminals", () => {
       tab.activePaneId = pane.id;
       activeTabId.value = tab.id;
       // 重连后同样执行启动脚本（与首次连接行为一致）。
-      runStartupScript(newId, tab.session.startupScript);
+      runStartupScript(newId, session.startupScript);
     } catch (e) {
       pane.error = String(e);
+      // 连接失败：即使重试期间手动关过覆盖层，也要把失败原因展示出来。
+      pane.overlayDismissed = false;
       if (isAuthError(e)) {
         // 用户在二次认证弹窗点「取消」：保持断开状态即可，不弹手动认证框
         // （理由同 open 的取消分支——避免快速关/开 Dialog 的遮罩残留）。
         if (isAuthCancelled(e)) return;
         // 认证失败：保持断开状态，弹手动认证框让用户输入凭据重试。
         manualAuth.value = {
-          session: tab.session,
+          session,
           tab,
           paneId: pane.id,
           error: null,
@@ -585,41 +655,57 @@ export const useTerminalsStore = defineStore("terminals", () => {
   // --- 分屏窗格操作 -------------------------------------------------------
 
   /**
-   * 拆分活动窗格：在指定方向（row=右侧 / col=下侧）新增一个窗格并连接。
+   * 拆分指定窗格（缺省为活动窗格）：在指定方向（row=左右 / col=上下）新增
+   * 一个窗格并连接。`before` 控制新窗格放在目标窗格的左/上侧。
    *
-   * 新窗格连接策略：SSH 且存在已连接窗格 → 克隆通道（同一条已认证连接开
-   * 新 channel，免重认证，二次认证服务器无需再输口令码），克隆失败回退
-   * 全量重连；本地终端 → 新开本地 Shell；其余（Telnet 等）→ 全量连接。
+   * 新窗格连接策略：SSH 且存在同会话已连接窗格 → 克隆通道（同一条已认证
+   * 连接开新 channel，免重认证，二次认证服务器无需再输口令码），克隆失败
+   * 回退全量重连；本地终端 → 新开本地 Shell；其余（Telnet 等）→ 全量连接。
    * 认证失败保留窗格弹手动认证框；用户取消则移除窗格恢复布局；其它错误
    * 保留窗格展示错误（可关闭窗格重试），不整页弹错。
    */
-  async function splitPane(tab: TerminalTab, dir: SplitDirection) {
+  async function splitPane(
+    tab: TerminalTab,
+    dir: SplitDirection,
+    targetPaneId?: string,
+    before = false,
+  ) {
     if (tab.kind !== "terminal") return;
-    const source = tab.activePane;
+    const source =
+      (targetPaneId
+        ? tab.panes.find((p) => p.id === targetPaneId)
+        : undefined) ?? tab.activePane;
     if (!source) return;
+    // 拖拽落点可能不是当前活动窗格：先切活动，后续工具栏/焦点跟随新窗格。
+    tab.activePaneId = source.id;
     // 最大化状态下先还原，避免新窗格落在被隐藏的区域。
     if (tab.zoomedPaneId) tab.zoomedPaneId = null;
-    tab.panes.push(makePane());
-    const pane = tab.panes[tab.panes.length - 1];
-    tab.layout = splitLeafNode(tab.layout, source.id, dir, pane.id);
+    const session = source.session;
+    const pane = makePane(session);
+    tab.panes.push(pane);
+    tab.layout = splitLeafNode(tab.layout, source.id, dir, pane.id, before);
     tab.activePaneId = pane.id;
 
     try {
-      // 供克隆的已连接窗格（活动窗格未连接时退而求其次）。
+      // 供克隆的已连接窗格：必须属于同一会话（跨会话实例连的是别的主机）。
       const donor = tab.panes.find(
-        (p) => p !== pane && p.instanceId && !p.disconnected
+        (p) =>
+          p !== pane &&
+          p.session.id === session.id &&
+          p.instanceId &&
+          !p.disconnected
       );
       let instanceId: string;
-      if (tab.session.protocol === "local") {
+      if (session.protocol === "local") {
         instanceId = await localApi.connectLocalTerminal();
-      } else if (tab.session.protocol === "ssh" && donor) {
+      } else if (session.protocol === "ssh" && donor) {
         try {
           instanceId = await sessionApi.cloneTerminalSession(donor.instanceId);
         } catch {
-          instanceId = await sessionApi.connectSession(tab.session.id);
+          instanceId = await sessionApi.connectSession(session.id);
         }
       } else {
-        instanceId = await sessionApi.connectSession(tab.session.id);
+        instanceId = await sessionApi.connectSession(session.id);
       }
       // 拆分期间窗格/tab 被关闭：新实例在后端已注册成功，立即断开回收。
       if (!tabs.value.includes(tab) || !tab.panes.includes(pane)) {
@@ -631,7 +717,7 @@ export const useTerminalsStore = defineStore("terminals", () => {
         return;
       }
       pane.instanceId = instanceId;
-      runStartupScript(instanceId, tab.session.startupScript);
+      runStartupScript(instanceId, session.startupScript);
     } catch (e) {
       if (!tabs.value.includes(tab) || !tab.panes.includes(pane)) return;
       if (isAuthError(e)) {
@@ -642,7 +728,7 @@ export const useTerminalsStore = defineStore("terminals", () => {
         }
         pane.error = String(e);
         manualAuth.value = {
-          session: tab.session,
+          session,
           tab,
           paneId: pane.id,
           error: null,
@@ -658,6 +744,46 @@ export const useTerminalsStore = defineStore("terminals", () => {
     }
   }
 
+  /**
+   * 拖拽页签合并分屏：把 source 页签的全部窗格并入 target 页签的
+   * targetPaneId 处（新窗格在右/下，或 `before` 时在左/上）。
+   *
+   * 窗格对象与后端实例原样迁移（不重建连接）；source 页签随后从列表移除
+   * 且**不**断开其后端实例。仅支持两个终端页签；source 存在连接中/重连中
+   * 的窗格时拒绝合并——连接完成回调以页签仍在 tab 列表为前提，迁移期间
+   * 页签消失会被误判为"用户已关闭"而回收新实例。
+   *
+   * @returns 是否完成合并。
+   */
+  function mergeTabInto(
+    target: TerminalTab,
+    source: TerminalTab,
+    targetPaneId: string,
+    dir: SplitDirection,
+    before = false,
+  ): boolean {
+    if (source === target) return false;
+    if (target.kind !== "terminal" || source.kind !== "terminal") return false;
+    if (!tabs.value.includes(target) || !tabs.value.includes(source)) return false;
+    if (source.panes.length === 0) return false;
+    if (!target.panes.some((p) => p.id === targetPaneId)) return false;
+    if (source.panes.some((p) => p.connecting || p.reconnecting)) return false;
+    const sourceIdx = tabs.value.indexOf(source);
+    if (sourceIdx < 0) return false;
+    // 最大化状态下先还原，否则并入的窗格落在隐藏区域。
+    target.zoomedPaneId = null;
+    // 迁移窗格（保持 reactive 对象引用；后端实例与回放缓冲随窗格保留）。
+    for (const p of source.panes) target.panes.push(p);
+    target.layout = insertSubtree(target.layout, targetPaneId, dir, source.layout, before);
+    const moved = collectPaneIds(source.layout);
+    if (moved[0]) target.activePaneId = moved[0];
+    // 源页签从列表移除；连接已归 target，不能走 stopBackend。
+    tabs.value.splice(sourceIdx, 1);
+    if (manualAuth.value?.tab === source) manualAuth.value = null;
+    if (activeTabId.value === source.id) activeTabId.value = target.id;
+    return true;
+  }
+
   /** 从窗格列表与布局树中移除窗格（不断开后端实例，供内部复用）。 */
   function removePaneLocal(tab: TerminalTab, paneId: string) {
     const idx = tab.panes.findIndex((p) => p.id === paneId);
@@ -671,6 +797,14 @@ export const useTerminalsStore = defineStore("terminals", () => {
     // 会把最大化卡死在无法还原的状态。
     if (tab.panes.length < 2) tab.zoomedPaneId = null;
     if (tab.activePaneId === paneId) tab.activePaneId = tab.panes[0]?.id ?? "";
+    // 主会话的最后一个窗格被关闭（合并页签后可能还有其它会话的窗格）：
+    // 页签以剩余窗格的会话为准，避免标题/复制/新建窗格仍指向已移除的会话。
+    if (
+      tab.panes.length > 0 &&
+      !tab.panes.some((p) => p.session.id === tab.session.id)
+    ) {
+      tab.session = tab.panes[0].session;
+    }
     if (manualAuth.value?.tab === tab && manualAuth.value.paneId === paneId) {
       manualAuth.value = null;
     }
@@ -773,7 +907,7 @@ export const useTerminalsStore = defineStore("terminals", () => {
       tab.activePane;
     if (!pane || pane.instanceId) return;
     manualAuth.value = {
-      session: tab.session,
+      session: pane.session,
       tab,
       paneId: pane.id,
       error: null,
@@ -840,7 +974,7 @@ export const useTerminalsStore = defineStore("terminals", () => {
       pane.error = null;
       tab.activePaneId = pane.id;
       activeTabId.value = tab.id;
-      runStartupScript(instanceId, tab.session.startupScript);
+      runStartupScript(instanceId, session.startupScript);
       manualAuth.value = null;
       return true;
     } catch (e) {
@@ -859,12 +993,33 @@ export const useTerminalsStore = defineStore("terminals", () => {
     }
   }
 
-  /** 关闭某个会话配置对应的全部已开 tab（删除会话配置时调用）。
-   *  含该会话的监控页签（会话配置已删除，监控也失去意义）。 */
+  /** 关闭某个会话配置对应的终端实例（删除会话配置时调用）。
+   *
+   *  常规页签整页关闭（含监控页签：会话配置已删除，监控也失去意义）。
+   *  合并过其它页签的混合页签只移除属于该会话的窗格，保留其它会话的
+   *  连接——否则删一个会话会连带断开无关的主机。 */
   async function closeBySessionId(sessionId: string) {
-    const matches = tabs.value.filter((t) => t.session.id === sessionId);
-    for (const t of matches) {
-      await close(t.id);
+    for (const t of [...tabs.value]) {
+      if (t.kind === "monitor") {
+        if (t.session.id === sessionId) await close(t.id);
+        continue;
+      }
+      const doomed = t.panes.filter((p) => p.session.id === sessionId);
+      if (doomed.length === 0) continue;
+      if (doomed.length === t.panes.length) {
+        await close(t.id);
+        continue;
+      }
+      for (const pane of doomed) {
+        removePaneLocal(t, pane.id);
+        if (pane.instanceId) {
+          try {
+            await sessionApi.disconnectSession(pane.instanceId);
+          } catch {
+            /* 已断开或已被清理，忽略 */
+          }
+        }
+      }
     }
   }
 
@@ -960,12 +1115,14 @@ export const useTerminalsStore = defineStore("terminals", () => {
     renameTab,
     markDisconnected,
     handleTerminalClosed,
+    disconnectTab,
     reconnect,
     moveTab,
     openManualAuth,
     cancelManualAuth,
     retryWithManualAuth,
     splitPane,
+    mergeTabInto,
     closePane,
     setActivePane,
     toggleZoomPane,
@@ -973,3 +1130,10 @@ export const useTerminalsStore = defineStore("terminals", () => {
     toggleBroadcast,
   };
 });
+
+// 开发态 HMR：Pinia 默认保留旧 store 实例，新增/修改的 action 不会生效
+//（页面不整刷时表现为"新加的按钮点了没反应"）。显式接受更新，保留状态
+// 的同时替换为新定义的 action。
+if (import.meta.hot) {
+  import.meta.hot.accept(acceptHMRUpdate(useTerminalsStore, import.meta.hot));
+}

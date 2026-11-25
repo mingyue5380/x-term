@@ -1,9 +1,10 @@
 <!--
-  FileExplorerView.vue — 文件传输页（原 SFTP 视图与对象存储视图合并）
+  FileExplorerView.vue — 文件传输页（SFTP / FTP / FTPS / SMB / NFS / S3）
 
   左右双栏：本地（@tauri-apps/plugin-fs）+ 远端。远端后端由顶部统一连接选择器决定：
   - SSH 会话 → SFTP（openSftpForSession / sftp_* API，Unix 绝对路径）
-  - 对象存储账号 → file_* API（后端走 S3 SigV4，bucket 内相对路径）
+  - 文件账号 → file_* API（S3 / FTP / FTPS / SMB / NFS；S3/SMB/NFS 为容器内
+    相对路径，FTP/FTPS 为 Unix 绝对路径）
   两类目标分组列在同一个下拉里，选中谁就以对应后端连接，点击路径与旧的两个
   一级入口一致（点导航 → 选连接）。
 
@@ -45,6 +46,7 @@ import {
   fileAccountDelete,
   fileConnect,
   fileDisconnect,
+  filePwd,
   fileList,
   fileStat,
   fileMkdir,
@@ -53,6 +55,7 @@ import {
   fileDownload,
   fileUpload,
   type FileAccount,
+  type FileBackendKind,
 } from "@/api/fileBackend";
 import FileAccountDialog from "@/components/FileAccountDialog.vue";
 import TransferQueue from "@/components/TransferQueue.vue";
@@ -64,47 +67,76 @@ const sessionsStore = useSessionsStore();
 const transfer = useTransferStore();
 
 // ---------------------------------------------------------------------------
-// 连接目标（统一选择器："sftp:<sessionId>" / "s3:<accountId>"）
+// 连接目标（统一选择器："sftp:<sessionId>" / "account:<accountId>"）
 // ---------------------------------------------------------------------------
 const LAST_TARGET_KEY = "xterm.files.lastTarget";
 
 const accounts = ref<FileAccount[]>([]);
 const selectedTarget = ref("");
 
+/** 可作 SFTP 目标的 SSH 会话（Telnet 不支持 SFTP，RDP/VNC 不是终端会话）。 */
+const sshSessions = computed(() =>
+  sessionsStore.sessions.filter((s) => !s.protocol || s.protocol === "ssh"),
+);
+
 /** 选择器当前指向的后端类型（与「已连接」的类型独立：选择器只是意向）。 */
-const targetKind = computed<"sftp" | "s3" | null>(() => {
+const targetKind = computed<"sftp" | "account" | null>(() => {
   if (selectedTarget.value.startsWith("sftp:")) return "sftp";
-  if (selectedTarget.value.startsWith("s3:")) return "s3";
+  if (selectedTarget.value.startsWith("account:")) return "account";
   return null;
 });
 const selectedSessionId = computed(() =>
   targetKind.value === "sftp" ? selectedTarget.value.slice(5) : "",
 );
-const selectedAccountId = computed(() =>
-  targetKind.value === "s3" ? selectedTarget.value.slice(3) : "",
-);
+const selectedAccount = computed<FileAccount | null>(() => {
+  if (targetKind.value !== "account") return null;
+  const id = selectedTarget.value.slice(8);
+  return accounts.value.find((a) => a.id === id) ?? null;
+});
+
+const PROTOCOL_LABELS: Record<FileBackendKind, string> = {
+  s3: "S3",
+  ftp: "FTP",
+  ftps: "FTPS",
+  smb: "SMB",
+  nfs: "NFS",
+};
+
+/** 账号下拉的展示文案：名称 + 协议 + 目标（bucket/share/export/host）。 */
+function accountLabel(a: FileAccount): string {
+  const detail =
+    a.kind === "s3"
+      ? a.bucket || a.endpoint
+      : a.kind === "smb" || a.kind === "nfs"
+        ? a.bucket
+        : a.host;
+  const protocol = PROTOCOL_LABELS[a.kind] ?? a.kind.toUpperCase();
+  return detail ? `${a.name} (${protocol} · ${detail})` : `${a.name} (${protocol})`;
+}
 
 // ---------------------------------------------------------------------------
 // 连接生命周期
 // ---------------------------------------------------------------------------
 /** 当前已连接的后端类型；null = 未连接。 */
-const activeKind = ref<"sftp" | "s3" | null>(null);
+const activeKind = ref<"sftp" | FileBackendKind | null>(null);
 const sftpId = ref("");
 const backendId = ref("");
 const connecting = ref(false);
 /** 连接成功时记录的显示名（会话名 / 账号名），用于标题与状态标签。 */
 const connectedName = ref("");
-/** S3 连接的账号 ID（删除账号时判断是否断开当前连接；名字可能重复，不能用名字比）。 */
+/** 文件账号连接的账号 ID（删除账号时判断是否断开当前连接；名字可能重复，不能用名字比）。 */
 const connectedAccountId = ref("");
-/** S3 连接的 bucket 名（面包屑根段标签）。 */
-const connectedBucket = ref("");
+/** 相对路径模式下列表根的显示名（S3 bucket / SMB 共享 / NFS 导出路径）。 */
+const connectedRootLabel = ref("");
+
+/** S3 / SMB / NFS 用容器内相对路径；SFTP / FTP / FTPS 用绝对路径。 */
+const usesRelativePaths = computed(
+  () =>
+    activeKind.value === "s3" || activeKind.value === "smb" || activeKind.value === "nfs",
+);
 
 const isConnected = computed(() =>
-  activeKind.value === "sftp"
-    ? !!sftpId.value
-    : activeKind.value === "s3"
-      ? !!backendId.value
-      : false,
+  activeKind.value === "sftp" ? !!sftpId.value : !!backendId.value,
 );
 
 /** 远端操作的连接句柄（按当前已连接的类型取）。 */
@@ -112,10 +144,26 @@ function activeBackendId(): string {
   return activeKind.value === "sftp" ? sftpId.value : backendId.value;
 }
 
+/** 文件账号连接失败/无 PWD 时的初始路径回退。 */
+function initialRootFallback(account: FileAccount): string {
+  if (account.kind === "ftp" || account.kind === "ftps") {
+    return account.basePath || "/";
+  }
+  if (account.kind === "smb" || account.kind === "nfs") {
+    return account.basePath.replace(/^[\\/]+|[\\/]+$/g, "").replace(/\\/g, "/");
+  }
+  return "";
+}
+
 async function connect() {
   const kind = targetKind.value;
   if (!kind) {
-    ElMessage.warning("请先选择 SSH 会话或对象存储账号");
+    ElMessage.warning("请先选择 SSH 会话或文件账号");
+    return;
+  }
+  const account = kind === "account" ? selectedAccount.value : null;
+  if (kind === "account" && !account) {
+    ElMessage.warning("请先选择文件账号");
     return;
   }
   // 已连接时先关闭旧连接（任意类型），避免后端连接与 sftp_sessions 注册条目
@@ -130,7 +178,7 @@ async function connect() {
       activeKind.value = "sftp";
       connectedName.value =
         sessionsStore.sessions.find((s) => s.id === selectedSessionId.value)?.name ?? "";
-      connectedBucket.value = "";
+      connectedRootLabel.value = "";
       msg.close();
       ElMessage.success("SFTP 连接已建立");
       // 用 REALPATH 解析会话家目录的绝对路径，之后统一用绝对路径导航；
@@ -143,17 +191,23 @@ async function connect() {
         root = "."; // pwd 失败（老服务器不支持 REALPATH 等）回退相对路径，不阻断。
       }
       await remotePane.navigate(root);
-    } else {
-      const id = await fileConnect(selectedAccountId.value);
+    } else if (account) {
+      const id = await fileConnect(account.id);
       backendId.value = id;
-      activeKind.value = "s3";
-      const account = accounts.value.find((a) => a.id === selectedAccountId.value);
-      connectedName.value = account?.name ?? "";
-      connectedAccountId.value = selectedAccountId.value;
-      connectedBucket.value = account?.bucket ?? "";
+      activeKind.value = account.kind;
+      connectedName.value = account.name;
+      connectedAccountId.value = account.id;
+      connectedRootLabel.value = account.bucket;
       msg.close();
       ElMessage.success("已连接");
-      await remotePane.navigate("");
+      // FTP 的根是登录后的 PWD（可能是家目录）；SMB/NFS 是起始子目录；S3 为 bucket 根。
+      let root: string;
+      try {
+        root = (await filePwd(id)) || initialRootFallback(account);
+      } catch {
+        root = initialRootFallback(account);
+      }
+      await remotePane.navigate(root);
     }
     localStorage.setItem(LAST_TARGET_KEY, selectedTarget.value);
   } catch (e) {
@@ -182,7 +236,7 @@ async function disconnect() {
 }
 
 /**
- * 关闭当前连接（SFTP 或对象存储）并清空远端栏状态。
+ * 关闭当前连接（SFTP 或文件后端）并清空远端栏状态。
  *
  * 无确认弹窗/无成功提示：供 disconnect 确认后调用，也供切换连接与视图卸载时
  * 静默调用（组件可能已销毁，此时不应弹 ElMessage）。
@@ -197,7 +251,8 @@ async function closeActiveConnection() {
       // 连接已死时 sftpClose 失败属正常。
       console.warn("关闭 SFTP 连接失败:", e);
     }
-  } else if (activeKind.value === "s3" && backendId.value) {
+  } else if (backendId.value) {
+    // 任意文件后端（S3/FTP/FTPS/SMB/NFS）：命令层会按协议执行优雅关闭。
     const id = backendId.value;
     backendId.value = "";
     try {
@@ -209,12 +264,12 @@ async function closeActiveConnection() {
   activeKind.value = null;
   connectedName.value = "";
   connectedAccountId.value = "";
-  connectedBucket.value = "";
+  connectedRootLabel.value = "";
   remotePane.reset();
 }
 
 // ---------------------------------------------------------------------------
-// 账号管理（对象存储）
+// 账号管理（所有文件存储账号）
 // ---------------------------------------------------------------------------
 const accountDialogVisible = ref(false);
 const editingAccount = ref<FileAccount | null>(null);
@@ -237,16 +292,14 @@ function openEditAccount(a: FileAccount) {
   accountDialogVisible.value = true;
 }
 
-/** 编辑当前选中的存储账号（选中项已不存在时静默忽略）。 */
+/** 编辑当前选中的文件账号（选中项已不存在时静默忽略）。 */
 function editSelectedAccount() {
-  const a = accounts.value.find((x) => "s3:" + x.id === selectedTarget.value);
-  if (a) openEditAccount(a);
+  if (selectedAccount.value) openEditAccount(selectedAccount.value);
 }
 
-/** 删除当前选中的存储账号。 */
+/** 删除当前选中的文件账号。 */
 function removeSelectedAccount() {
-  const a = accounts.value.find((x) => "s3:" + x.id === selectedTarget.value);
-  if (a) void removeAccount(a);
+  if (selectedAccount.value) void removeAccount(selectedAccount.value);
 }
 
 async function removeAccount(a: FileAccount) {
@@ -260,10 +313,10 @@ async function removeAccount(a: FileAccount) {
   try {
     await fileAccountDelete(a.id);
     ElMessage.success("已删除账号");
-    if (activeKind.value === "s3" && connectedAccountId.value === a.id) {
+    if (connectedAccountId.value === a.id) {
       await closeActiveConnection();
     }
-    if ("s3:" + a.id === selectedTarget.value) selectedTarget.value = "";
+    if ("account:" + a.id === selectedTarget.value) selectedTarget.value = "";
     await loadAccounts();
   } catch (e) {
     ElMessage.error("删除失败: " + String(e));
@@ -311,7 +364,7 @@ const localPane = useFilePane(loadLocal, {
   crumbsOf: () => [],
 });
 
-// --- 远端栏（SFTP / S3 路径语义不同，按「已连接」的类型分发） ---
+// --- 远端栏（绝对路径 / 容器内相对路径两套语义，按「已连接」的协议分发） ---
 function fromFileEntry(e: FileEntry): UnifiedEntry {
   return { name: e.name, isDir: e.isDir, size: e.size, modified: e.modified };
 }
@@ -324,24 +377,29 @@ function remoteList(path: string): Promise<UnifiedEntry[]> {
   return p.then((list) => list.map(fromFileEntry));
 }
 
+/** 容器内相对路径规范化（S3/SMB/NFS）：去首尾分隔符、反斜杠统一为 `/`。 */
+function stripRelativePath(p: string): string {
+  return p.replace(/^[/\\]+|[/\\]+$/g, "").replace(/\\/g, "/");
+}
+
 function remoteJoinPath(p: string, name: string): Promise<string> {
-  if (activeKind.value === "s3") {
-    // S3：以 `/` 分隔的 bucket 相对路径，根为空串。
-    const base = p.replace(/^\/+|\/+$/g, "");
+  if (usesRelativePaths.value) {
+    // S3 / SMB / NFS：以 `/` 分隔的容器内相对路径，根为空串。
+    const base = stripRelativePath(p);
     return Promise.resolve(base ? `${base}/${name}` : name);
   }
-  // SFTP：Unix 绝对路径拼接。
+  // SFTP / FTP / FTPS：Unix 绝对路径拼接。
   const sep = "/";
   return Promise.resolve(p.endsWith(sep) ? p + name : p + sep + name);
 }
 
 function remoteParentOf(p: string): Promise<string | null> {
-  if (activeKind.value === "s3") {
-    const parts = p.replace(/\/+$/g, "").split("/").filter(Boolean);
+  if (usesRelativePaths.value) {
+    const parts = stripRelativePath(p).split("/").filter(Boolean);
     parts.pop();
-    return Promise.resolve(parts.join("/")); // 根（""）的上级仍是根，goUp 自然no-op。
+    return Promise.resolve(parts.join("/")); // 根（""）的上级仍是根，goUp 自然 no-op。
   }
-  // SFTP 相对路径（pwd 解析失败的回退场景）无法可靠计算父目录，返回 null 保持
+  // 绝对路径（pwd 解析失败的回退场景）无法可靠计算父目录，返回 null 保持
   // 不动（旧实现会把 "." 的父目录误算成根目录，从家目录"向上"直接跳到 /）。
   if (!p.startsWith("/") && !p.startsWith("\\")) return Promise.resolve(null);
   const parts = p.split("/").filter(Boolean);
@@ -351,10 +409,16 @@ function remoteParentOf(p: string): Promise<string | null> {
 }
 
 function remoteCrumbsOf(p: string) {
-  if (activeKind.value === "s3") {
-    // 根段 label 为 bucket 名。
-    const rootLabel = connectedBucket.value || "根";
-    const parts = p.replace(/^\/+|\/+$/g, "").split("/").filter(Boolean);
+  if (usesRelativePaths.value) {
+    // 根段 label：S3 bucket / SMB 共享名 / NFS 导出路径。
+    const rootLabel =
+      connectedRootLabel.value ||
+      (activeKind.value === "smb"
+        ? "共享根"
+        : activeKind.value === "nfs"
+          ? "导出根"
+          : "根");
+    const parts = stripRelativePath(p).split("/").filter(Boolean);
     const crumbs = [{ name: rootLabel, path: "" }];
     let acc = "";
     for (const part of parts) {
@@ -363,7 +427,7 @@ function remoteCrumbsOf(p: string) {
     }
     return crumbs;
   }
-  // SFTP：兼容 Unix（/）和 Windows（\）分隔符，远程通常用 /。
+  // SFTP / FTP / FTPS：兼容 Unix（/）和 Windows（\）分隔符，远程通常用 /。
   if (!p) return [];
   const parts = p.split(/[\\/]/).filter(Boolean);
   const isAbs = p.startsWith("/") || p.startsWith("\\");
@@ -377,7 +441,7 @@ function remoteCrumbsOf(p: string) {
 }
 
 function remoteNormalizeInput(p: string): string {
-  return activeKind.value === "s3" ? p.replace(/^\/+|\/+$/g, "") : p;
+  return usesRelativePaths.value ? stripRelativePath(p) : p;
 }
 
 const remotePane = useFilePane(remoteList, {
@@ -415,7 +479,7 @@ async function joinLocal(name: string): Promise<string> {
   return await join(localPane.path, name);
 }
 
-// --- 远端目录操作（SFTP / S3 后端分发） ---
+// --- 远端目录操作（SFTP 走 sftp_*，其余协议走 file_*） ---
 async function remoteMkdir() {
   const id = activeBackendId();
   if (!id) return;
@@ -582,7 +646,7 @@ async function startDownload(remoteAbs: string, savePath: string, name: string, 
     total,
     status: "pending",
     cancellable: activeKind.value === "sftp",
-    source: "sftp",
+    source: activeKind.value === "sftp" ? "sftp" : activeKind.value ?? "s3",
     localPath: savePath,
   });
   transfer.update(taskId, { status: "running" });
@@ -767,12 +831,12 @@ let unmounted = false;
 // ---------------------------------------------------------------------------
 function targetExists(t: string): boolean {
   if (t.startsWith("sftp:")) return sessionsStore.sessions.some((s) => "sftp:" + s.id === t);
-  if (t.startsWith("s3:")) return accounts.value.some((a) => "s3:" + a.id === t);
+  if (t.startsWith("account:")) return accounts.value.some((a) => "account:" + a.id === t);
   return false;
 }
 
 onMounted(async () => {
-  // 两类连接目标并行加载，互不阻断（会话列表失败仍可浏览本地/用存储账号）。
+  // 两类连接目标并行加载，互不阻断（会话列表失败仍可浏览本地/用文件账号）。
   if (!sessionsStore.loaded) {
     try {
       await sessionsStore.load();
@@ -782,14 +846,17 @@ onMounted(async () => {
   }
   await loadAccounts();
 
-  // 恢复上次使用的连接目标；未记录或已失效时默认第一个 SSH 会话，否则第一个账号。
-  const last = localStorage.getItem(LAST_TARGET_KEY);
+  // 恢复上次使用的连接目标；旧版本存的是 "s3:<accountId>"，迁移到 "account:"。
+  let last = localStorage.getItem(LAST_TARGET_KEY);
+  if (last?.startsWith("s3:")) {
+    last = "account:" + last.slice(3);
+  }
   if (last && targetExists(last)) {
     selectedTarget.value = last;
-  } else if (sessionsStore.sessions.length > 0) {
-    selectedTarget.value = "sftp:" + sessionsStore.sessions[0].id;
+  } else if (sshSessions.value.length > 0) {
+    selectedTarget.value = "sftp:" + sshSessions.value[0].id;
   } else if (accounts.value.length > 0) {
-    selectedTarget.value = "s3:" + accounts.value[0].id;
+    selectedTarget.value = "account:" + accounts.value[0].id;
   }
 
   // 默认进入本地家目录。
@@ -856,52 +923,63 @@ const remoteTitle = computed(() =>
   connectedName.value ? `远端 · ${connectedName.value}` : "远端",
 );
 const remoteIcon = computed(() => (activeKind.value === "sftp" ? "Connection" : "Files"));
-const remotePlaceholder = computed(() =>
-  activeKind.value === "sftp" ? "远程绝对路径" : "（bucket 根）",
-);
+const remotePlaceholder = computed(() => {
+  switch (activeKind.value) {
+    case "sftp":
+    case "ftp":
+    case "ftps":
+      return "远程绝对路径";
+    case "smb":
+      return "共享根或子路径";
+    case "nfs":
+      return "导出根或子路径";
+    default:
+      return "（bucket 根）";
+  }
+});
 </script>
 
 <template>
   <div class="file-explorer-view">
-    <!-- 顶部工具栏：统一连接选择器（SSH 会话 / 对象存储账号分组） -->
+    <!-- 顶部工具栏：统一连接选择器（SSH 会话 / 文件存储账号分组） -->
     <header class="toolbar">
       <div class="target-picker">
         <span class="picker-label">连接目标</span>
         <el-select
           v-model="selectedTarget"
-          placeholder="选择 SSH 会话或存储账号"
+          placeholder="选择 SSH 会话或文件账号"
           size="default"
           filterable
           class="target-select"
           :disabled="connecting"
         >
-          <el-option-group v-if="sessionsStore.sessions.length" label="SSH 会话">
+          <el-option-group v-if="sshSessions.length" label="SSH 会话">
             <el-option
-              v-for="s in sessionsStore.sessions"
+              v-for="s in sshSessions"
               :key="'sftp:' + s.id"
               :label="`${s.name} (${s.host}:${s.port})`"
               :value="'sftp:' + s.id"
             />
           </el-option-group>
-          <el-option-group v-if="accounts.length" label="对象存储账号">
+          <el-option-group v-if="accounts.length" label="文件存储账号">
             <el-option
               v-for="a in accounts"
-              :key="'s3:' + a.id"
-              :label="`${a.name} (${a.bucket || a.endpoint})`"
-              :value="'s3:' + a.id"
+              :key="'account:' + a.id"
+              :label="accountLabel(a)"
+              :value="'account:' + a.id"
             />
           </el-option-group>
         </el-select>
-        <!-- 账号管理仅在选择存储账号时有意义（SSH 会话在终端侧管理） -->
-        <template v-if="targetKind === 's3'">
+        <!-- 账号管理仅在选择文件账号时有意义（SSH 会话在终端侧管理） -->
+        <template v-if="targetKind === 'account'">
           <el-button :icon="'Plus'" @click="openNewAccount">新建账号</el-button>
-          <el-button :disabled="!selectedAccountId" @click="editSelectedAccount">
+          <el-button :disabled="!selectedAccount" @click="editSelectedAccount">
             编辑
           </el-button>
           <el-button
             type="danger"
             plain
-            :disabled="!selectedAccountId"
+            :disabled="!selectedAccount"
             @click="removeSelectedAccount"
           >
             删除
@@ -983,21 +1061,21 @@ const remotePlaceholder = computed(() =>
         v-else
         class="fe-placeholder"
         icon="Files"
-        title="选择 SSH 会话或对象存储账号并连接"
-        description="SFTP 服务器文件与 S3 / 兼容存储的上传下载"
+        title="选择 SSH 会话或文件账号并连接"
+        description="SFTP、FTP/FTPS、SMB、NFS 与 S3 / 兼容存储的上传下载"
         size="lg"
       >
         <el-button type="primary" :icon="'Link'" :loading="connecting" @click="connect">
           连接
         </el-button>
-        <el-button :icon="'Plus'" @click="openNewAccount">新建存储账号</el-button>
+        <el-button :icon="'Plus'" @click="openNewAccount">新建文件账号</el-button>
       </EmptyState>
     </div>
 
     <!-- 底部传输队列 -->
     <TransferQueue />
 
-    <!-- 存储账号配置弹窗 -->
+    <!-- 文件账号配置弹窗 -->
     <FileAccountDialog
       v-model:visible="accountDialogVisible"
       :account="editingAccount"

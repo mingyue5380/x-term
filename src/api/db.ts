@@ -109,6 +109,28 @@ export function dbDefaultTableQuery(
   return invoke<string>("db_default_table_query", { connId, table, limit, offset });
 }
 
+/** SQL 控制台的执行前判定结果（`db_classify_sql` 返回）。 */
+export interface SqlGuard {
+  /** 实际将被执行的语句（输入里最后一条非空语句）。 */
+  statement: string;
+  /** 多语句里最后一个 USE 的库名；null = 本次不需要切库。 */
+  useDatabase: string | null;
+  /** 只读模式的拒绝原因；null = 放行。 */
+  readonlyBlocked: string | null;
+  /** 危险二次确认的原因；null = 无需确认。 */
+  danger: string | null;
+}
+
+/**
+ * 执行前判定（引号/注释感知的切分 + 只读闸门 + 危险判定，全部在后端）。
+ *
+ * 前端不再自己猜关键字：行尾注释（`DELETE FROM t -- x`）、块注释
+ * （`DROP/**\/TABLE`）、字符串里的分号（`SELECT ';'`）都不会绕过判定。
+ */
+export function dbClassifySql(connId: string, sql: string): Promise<SqlGuard> {
+  return invoke<SqlGuard>("db_classify_sql", { connId, sql });
+}
+
 /** 脚本中一条语句的执行结果。 */
 export interface ScriptStmtResult {
   /** 语句起始行号（1-based，失败定位）。 */
@@ -171,9 +193,16 @@ export function aiAskUserRespond(
 }
 
 /**
- * 把一条命令前缀加入白名单并持久化到 settings.json。
- * 卡片"加入白名单并执行"按钮触发；后端只取首个 token 作为白名单条目。
+ * 把一条命令加入 SSH 命令白名单并持久化到 settings.json。
+ * 卡片"加入白名单并执行"按钮触发；后端把命令**收窄为前缀**后写入
+ * （`systemctl restart nginx` → `systemctl restart nginx`，而不是 `systemctl`），
+ * 返回实际写入的条目。含元字符 / 敏感路径 / 危险命令会被拒绝并抛出原因。
  */
-export function aiAddToWhitelist(command: string): Promise<void> {
-  return invoke<void>("ai_add_to_whitelist", { command });
+export function aiAddToWhitelist(command: string): Promise<string> {
+  return invoke<string>("ai_add_to_whitelist", { command });
+}
+
+/** 内置默认 SSH 命令白名单（唯一来源在后端；设置页「恢复默认」用）。 */
+export function aiDefaultCommandWhitelist(): Promise<string[]> {
+  return invoke<string[]>("ai_default_command_whitelist");
 }

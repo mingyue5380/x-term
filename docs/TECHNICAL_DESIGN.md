@@ -1,6 +1,6 @@
 # X-Term
 
-> 现代化运维终端客户端 —— 集 SSH 终端、SFTP 文件传输、端口转发与 AI 智能助手于一体的桌面应用。
+> 现代化运维终端客户端 —— 集 SSH 终端、多协议文件传输（SFTP/FTP/FTPS/SMB/NFS/S3）、端口转发与 AI 智能助手于一体的桌面应用。
 
 类似 SecureCRT / XShell / Tabby / Termius，但用更现代的技术栈（Rust 原生后端 + Vue 3）重写：体积小、性能好、UI 现代、且内置 AI 运维助手。
 
@@ -14,7 +14,7 @@
 | 模块 | 能力 |
 |---|---|
 | **SSH 终端** | 多标签、xterm.js + WebGL 渲染、分组会话树、密码/密钥认证、跳转器、主题与字体可配、URL 可点、选中复制 |
-| **SFTP 文件传输** | 双栏浏览（本地/远程）、上传/下载、断点续传、传输队列、进度实时显示、新建/重命名/删除/改权限 |
+| **文件传输** | SFTP / FTP / FTPS / SMB2/3 / NFSv3-4.x / S3 双栏浏览（本地/远程）、上传/下载、传输队列、进度实时显示、新建/重命名/删除；各协议共用同一 `FileBackend` 抽象与 UI |
 | **端口转发** | 本地（-L）/ 远程（-R）/ 动态 SOCKS5（-D）；规则持久化、按需启停；本地转发已实现，远程/动态为占位 |
 | **MySQL 数据库** | SQL 控制台、表结构浏览、表格化结果展示；支持**直连**与**经 SSH 隧道**两种连接方式；只读/读写模式切换 |
 | **AI 智能助手** | BYOK 多模型；流式响应；**智能体模式**——AI 可实际操作 SSH 执行命令、操作 MySQL 执行 SQL（人确认后执行） |
@@ -52,7 +52,7 @@ AI：根分区 / 使用 45%（可用 12G），未满。/data 用了 87%，接近
 
 ## 🏗 技术栈
 
-**后端（Rust）**：russh 0.45（SSH/SFTP）、russh-sftp、rusqlite（bundled SQLite）+ r2d2 连接池、sqlx（MySQL，runtime-tokio-rustls）、aes-gcm + argon2（加密）、reqwest（AI HTTP）、regex（安全护栏）。
+**后端（Rust）**：russh 0.45（SSH/SFTP）、russh-sftp、suppaftp 13（FTP/FTPS）、smb2 0.43（SMB2/3）、nfs-rs 0.12（NFSv3/4.x）、rusqlite（bundled SQLite）+ r2d2 连接池、sqlx（MySQL，runtime-tokio-rustls）、aes-gcm + argon2（加密）、reqwest（AI HTTP）、regex（安全护栏）。
 
 **前端（TypeScript）**：Vue 3.5 + Vite、Element Plus、Pinia、Vue Router、xterm.js（终端）。
 
@@ -78,6 +78,8 @@ x-term/
 │   │   │   ├── sftp.rs  forward.rs  ai.rs  db.rs  config.rs
 │   │   ├── ssh/                # SSH 核心
 │   │   │   ├── client.rs  session.rs  sftp.rs  tunnel.rs
+│   │   ├── file_backend/       # 统一文件后端（S3 / FTP / FTPS / SMB / NFS）
+│   │   │   ├── mod.rs  s3.rs  ftp.rs  smb.rs  nfs.rs
 │   │   ├── storage/            # 持久化（SQLite + JSON + 加密）
 │   │   │   ├── db.rs  sessions_repo.rs  history_repo.rs
 │   │   │   ├── json_store.rs  secure.rs
@@ -111,7 +113,7 @@ x-term/
 ### 环境要求
 
 - **Node.js** ≥ 20（推荐 24）、**pnpm** ≥ 10
-- **Rust** ≥ 1.90（stable，MSVC 工具链 `x86_64-pc-windows-msvc`）
+- **Rust** ≥ 1.95（stable，MSVC 工具链 `x86_64-pc-windows-msvc`；nfs-rs 要求）
 - **Microsoft Visual Studio 2022**（含 "Desktop development with C++" 工作负载）或 Build Tools
 - **Windows 10/11 SDK**
 
@@ -159,7 +161,7 @@ pnpm build        # 类型检查 + 打包到 dist/
 1. **首次启动**：创建凭据保险库（设置一个 ≥6 位主密码，务必记牢）。
 2. **添加会话**：左侧"会话"区点 + 新建，填主机/端口/用户名/认证方式。
 3. **连接**：单击会话节点 → 自动打开终端 tab。
-4. **SFTP**：顶部导航切到"SFTP"，选会话 → 打开 SFTP → 双栏浏览传输。
+4. **文件传输**：顶部导航切到"文件"，选 SSH 会话（SFTP）或文件账号（FTP/FTPS/SMB/NFS/S3）→ 连接 → 双栏浏览传输。文件账号在页面顶部"新建账号"中按协议创建。
 5. **MySQL**：导航到"SQL"，新建 DB profile（主机/端口/用户/密码；可选 SSH 隧道）→ 连接 → 写 SQL 执行，或点左侧表名快速 SELECT。
 6. **端口转发**：导航到"转发"，新建规则（本地/远程/动态）→ 启动。
 7. **AI 助手**：右侧折叠条点击展开，先到"设置 → AI 助手"配置 provider 与 API Key。

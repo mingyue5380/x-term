@@ -510,79 +510,94 @@ pub fn migrate_legacy_ai(ai: &mut AiSettings) {
     ai.terminal_visualization = false;
 }
 
-/// `exec_ssh` 的内置默认命令白名单（常用只读命令）。
+/// `exec_ssh` 的内置默认命令白名单。
 ///
-/// 用户可在设置页增删。设计原则：默认只放**无副作用、只读**的命令，避免任何
-/// 可能修改系统状态的操作（rm/mv/dd/systemctl start 等）。
-fn default_command_whitelist() -> Vec<String> {
-    vec![
-        // 系统状态
-        "df".into(),
-        "du".into(),
-        "free".into(),
-        "uptime".into(),
-        "uname".into(),
-        "hostname".into(),
-        "date".into(),
-        "id".into(),
-        "who".into(),
-        "w".into(),
-        "pwd".into(),
+/// 这是**安全边界**，不是"常用命令清单"：白名单模式下命中即免确认执行，
+/// 所以只放"写不了文件、执行不了任意命令、不接管终端"的形态。
+///
+/// 明确不收的命令（每一条都曾被默认表放行过，2026-11-25 审查 A2）：
+/// - `find`：`-delete` 删文件、`-exec` 执行任意命令；
+/// - `awk`：`BEGIN{system("…")}` 可执行任意命令；
+/// - `sort`：`-o` 写文件；
+/// - `ip` / `ifconfig`：`link set … down` 断网；`ip` 只放只读子命令形态；
+/// - `mount`：`-o remount,rw` 改挂载；`date`：`-s` 改系统时间；
+/// - `hostname`：可改主机名；`env` / `printenv`：`env CMD` 可执行任意命令；
+/// - `journalctl`：`--vacuum-*` 会删日志；
+/// - `top` / `htop` / `less`：交互式，会接管共享终端（终端可视化默认开启）；
+/// - `sed`：`-i` 静默改写文件（后端历来的决定，前端"恢复默认"曾把它写回）。
+///
+/// 敏感路径（`.ssh/`、`/etc/shadow`、云凭据等）由
+/// [`crate::ai::tools::is_whitelisted`] 统一拦截，与具体命令无关。
+pub(crate) fn default_command_whitelist() -> Vec<String> {
+    [
+        // 系统状态（纯输出）
+        "df", "du", "free", "uptime", "uname", "id", "who", "w", "pwd",
         // 进程 / 负载
-        "ps".into(),
-        "top".into(),
-        "htop".into(),
-        // 文件查看（只读）
-        "ls".into(),
-        "cat".into(),
-        "head".into(),
-        "tail".into(),
-        "less".into(),
-        "stat".into(),
-        "file".into(),
-        "wc".into(),
-        "sort".into(),
-        "uniq".into(),
-        "find".into(),
-        // 环境变量
-        "env".into(),
-        "printenv".into(),
-        // 网络
-        "netstat".into(),
-        "ss".into(),
-        "ip".into(),
-        "ifconfig".into(),
-        "ping".into(),
-        "traceroute".into(),
-        "nslookup".into(),
-        "dig".into(),
-        "host".into(),
-        // 文本处理（管道一侧常用）
-        // 注意：不放 sed——`sed -i` 会静默修改文件，前缀匹配无法区分；
-        // 需要 sed 的用户可自行在设置页加入白名单（is_dangerous 仍会拦截 sed -i）。
-        "grep".into(),
-        "egrep".into(),
-        "fgrep".into(),
-        "awk".into(),
-        // 服务状态（只读查询）
-        "systemctl status".into(),
-        "systemctl list-units".into(),
-        "systemctl list-unit-files".into(),
-        "journalctl".into(),
-        // 磁盘 / 文件系统
-        "mount".into(),
-        "lsof".into(),
-        "lsblk".into(),
-        "fdisk -l".into(),
-        // 容器查看（只读）
-        "docker ps".into(),
-        "docker images".into(),
-        "docker logs".into(),
-        "docker inspect".into(),
-        "docker stats".into(),
+        "ps",
+        // 文件查看：读敏感路径由 is_whitelisted 统一拒绝
+        "ls", "cat", "head", "tail", "stat", "file", "wc", "uniq",
+        // 文本过滤（不含 sed / awk / sort）
+        "grep", "egrep", "fgrep",
+        // 网络查看
+        "netstat", "ss",
+        // ip：只放只读子命令（`ip link set` / `ip addr add` 会改网络）
+        "ip addr show", "ip link show", "ip route show", "ip -br addr", "ip -br link",
+        "ping", "traceroute", "nslookup", "dig", "host",
+        // 服务状态（只读子命令）
+        "systemctl status", "systemctl list-units", "systemctl list-unit-files",
+        // 磁盘 / 文件系统（fdisk 只放 -l 列表形态）
+        "lsof", "lsblk", "fdisk -l",
+        // 容器查看（只读子命令）
+        "docker ps", "docker images", "docker logs", "docker inspect", "docker stats",
     ]
     .into_iter()
+    .map(String::from)
     .collect()
+}
+
+/// 旧版内置默认白名单里"可写 / 可执行 / 交互式"的条目。
+///
+/// 这些条目曾是内置默认值——用户即使没主动添加也会出现在表里，而白名单命中
+/// 即免确认执行，`find -delete`、`awk 'BEGIN{system(…)}'`、`ip link set … down`、
+/// `mount -o remount` 都能借它绕过确认。加载时统一移除（见
+/// [`migrate_unsafe_whitelist`]）；确实需要的用户可在设置页改成带参数的窄前缀
+/// （如 `find /var/log -name`）重新加入。
+///
+/// `sed` 是旧版前端"恢复默认"按钮写入的条目（后端默认表从未包含它）。
+const UNSAFE_LEGACY_WHITELIST: &[&str] = &[
+    "hostname",
+    "date",
+    "top",
+    "htop",
+    "less",
+    "sort",
+    "find",
+    "env",
+    "printenv",
+    "awk",
+    "ifconfig",
+    "journalctl",
+    "mount",
+    "ip",
+    "sed",
+];
+
+/// 从存量配置里移除旧版默认白名单中的不安全条目。
+///
+/// 只删本表列出的**历史默认值**，用户自己添加的其它条目原样保留。返回被移除
+/// 的条目（调用方记日志，便于用户知道设置被调整过）。
+pub fn migrate_unsafe_whitelist(ai: &mut AiSettings) -> Vec<String> {
+    let mut removed = Vec::new();
+    ai.ssh_agent.command_whitelist.retain(|entry| {
+        let is_unsafe = UNSAFE_LEGACY_WHITELIST
+            .iter()
+            .any(|u| entry.trim().eq_ignore_ascii_case(u));
+        if is_unsafe {
+            removed.push(entry.clone());
+        }
+        !is_unsafe
+    });
+    removed
 }
 
 impl AiSettings {
@@ -611,7 +626,7 @@ impl ProviderConfig {
 }
 
 /// 全局设置根。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     #[serde(default)]
@@ -639,6 +654,35 @@ pub struct Settings {
     /// （主密钥只存进程内存）。
     #[serde(default = "default_vault_lock_enabled")]
     pub vault_lock_enabled: bool,
+    /// 点击窗口关闭按钮时最小化到托盘（不退出程序）。
+    ///
+    /// 开启时托盘图标常驻，窗口隐藏后连接/页面状态全部保留；真正退出走托盘
+    /// 菜单「退出 X-Term」（有活动会话时仍会确认）。关闭时不创建托盘图标，
+    /// 关闭窗口回到原有行为（有活动会话时确认后退出）。默认 true。
+    #[serde(default = "default_close_to_tray")]
+    pub close_to_tray: bool,
+}
+
+/// `Default` 与各字段的 serde 默认值保持一致。
+///
+/// `settings.json` 不存在时直接返回 `Settings::default()`（见
+/// [`json_store::read_json_or_default`](crate::storage::json_store::read_json_or_default)），
+/// 若沿用 derive 的零值默认，首启会与应用内声明的默认值不一致（如锁定功能
+/// 被意外关闭、快捷命令为空、关闭到托盘失效）。
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            terminal: TerminalSettings::default(),
+            ai: AiSettings::default(),
+            shortcuts: default_shortcuts(),
+            first_run: false,
+            sidebar_width: default_sidebar_width(),
+            sidebar_collapsed: false,
+            recent_session_ids: Vec::new(),
+            vault_lock_enabled: default_vault_lock_enabled(),
+            close_to_tray: default_close_to_tray(),
+        }
+    }
 }
 
 fn default_sidebar_width() -> f32 {
@@ -646,6 +690,10 @@ fn default_sidebar_width() -> f32 {
 }
 
 fn default_vault_lock_enabled() -> bool {
+    true
+}
+
+fn default_close_to_tray() -> bool {
     true
 }
 
@@ -701,9 +749,91 @@ pub fn settings_load_inner(state: &AppState) -> AppResult<Settings> {
     }
     let path = state.settings_path.as_path().join(SETTINGS_FILENAME);
     let mut settings = json_store::read_json_or_default::<Settings>(&path)?;
-    migrate_legacy_ai(&mut settings.ai);
+    normalize_loaded_settings(&mut settings);
     *state.settings_cache.write() = Some(settings.clone());
     Ok(settings)
+}
+
+/// 读取后的统一迁移/收敛：旧字段迁移 + 不安全默认白名单清理。
+///
+/// 两个入口共用（缓存加载与"绕过缓存的磁盘读取"），保证不论从哪条路读到，
+/// 存量配置都会被收敛到同一形态。
+pub(crate) fn normalize_loaded_settings(settings: &mut Settings) {
+    migrate_legacy_ai(&mut settings.ai);
+    // 旧版内置默认白名单里的可写/可执行条目（find -delete、awk system() 等）
+    // 不允许继续免确认执行，加载时统一剔除。只影响历史默认值，用户自加条目保留。
+    let removed = migrate_unsafe_whitelist(&mut settings.ai);
+    if !removed.is_empty() {
+        log::info!(
+            "[settings] 已从 SSH 命令白名单移除不安全的内置默认条目: {}",
+            removed.join("、")
+        );
+    }
+}
+
+/// 从磁盘读取当前设置（**绕过**内存缓存）。
+///
+/// 用于"读-改-写"型命令（加白名单、设置工作目录等）：必须基于磁盘最新内容
+/// 修改，否则会把启动时的旧副本整份写回，覆盖另一实例刚做的修改。
+pub fn settings_load_from_disk(state: &AppState) -> AppResult<Settings> {
+    let path = state.settings_path.as_path().join(SETTINGS_FILENAME);
+    match json_store::read_json::<Settings>(&path) {
+        Ok(mut settings) => {
+            normalize_loaded_settings(&mut settings);
+            Ok(settings)
+        }
+        // 文件不存在/损坏：回退到缓存/默认值（与 read_json_or_default 的容错一致）。
+        Err(_) => settings_load_inner(state),
+    }
+}
+
+/// 记录设置基线（前端加载或备份导入后调用），供 [`merge_settings_on_save`] 合并。
+pub fn settings_mark_base(state: &AppState, settings: &Settings) {
+    match serde_json::to_value(settings) {
+        Ok(v) => *state.settings_base.write() = Some(v),
+        Err(e) => log::warn!("[settings] 记录设置基线失败: {e}"),
+    }
+}
+
+/// 保存前把"本次提交"与磁盘上的最新内容做三方合并。
+///
+/// 背景（2026-11-25 审查 A5）：应用支持多开，`settings_save` 是整份覆盖写，
+/// 而前端副本是启动时加载的——A 实例改了设置、B 实例随手连一台机器触发一次
+/// 全量保存，A 的修改就被整份冲掉。
+///
+/// 这里以"前端内存副本的基线"为参照：本实例没动过的字段沿用磁盘（保留另一
+/// 实例的修改），本实例改过的字段以本实例为准。基线由 [`settings_mark_base`]
+/// 在加载/保存（前端已回灌合并结果）/备份导入时推进，始终与前端同一份值。
+pub fn merge_settings_on_save(
+    state: &AppState,
+    submitted: &Settings,
+) -> Settings {
+    let mine = match serde_json::to_value(submitted) {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("[settings] 序列化待保存设置失败，按原样保存: {e}");
+            return submitted.clone();
+        }
+    };
+    let Some(base) = state.settings_base.read().clone() else {
+        // 没有基线（本进程还没给前端加载过设置）：维持整份覆盖。
+        return submitted.clone();
+    };
+    let path = state.settings_path.as_path().join(SETTINGS_FILENAME);
+    let disk = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    let Some(disk) = disk else {
+        return submitted.clone();
+    };
+    let merged = json_store::merge_three_way(&base, &mine, &disk);
+    match serde_json::from_value::<Settings>(merged) {
+        Ok(s) => s,
+        Err(e) => {
+            log::warn!("[settings] 三方合并结果解析失败，按提交内容保存: {e}");
+            submitted.clone()
+        }
+    }
 }
 
 /// 失效设置缓存（`settings_save` 成功写盘后调用，下次读取重新落盘）。

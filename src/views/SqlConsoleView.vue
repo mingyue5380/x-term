@@ -37,7 +37,7 @@ import { useCodeMirror } from "@/composables/useCodeMirror";
 import { useMenuKeyboard } from "@/composables/useMenuKeyboard";
 import ResultTableV2 from "@/components/ResultTableV2.vue";
 import StatusDot from "@/components/StatusDot.vue";
-import { stripLeadingComments, useSqlConsole } from "@/composables/useSqlConsole";
+import { useSqlConsole } from "@/composables/useSqlConsole";
 
 // KeepAlive 按 name 匹配缓存本组件（保留 DB 助手面板状态）。
 defineOptions({ name: "SqlConsoleView" });
@@ -702,9 +702,10 @@ interface TabState {
 
 const tabStates = new Map<string, TabState>();
 
-function confirmDangerous(kw: string, noWhere: boolean): Promise<boolean> {
+/** 危险 SQL 确认：原因由后端给出（DROP/TRUNCATE、无 WHERE 的 DELETE、数据修改 CTE…）。 */
+function confirmDangerous(reason: string): Promise<boolean> {
   return ElMessageBox.confirm(
-    `检测到危险操作：${kw}${noWhere ? "（DELETE 无 WHERE）" : ""}。确认继续吗？`,
+    `检测到危险操作：${reason}。确认继续吗？`,
     "危险操作确认",
     { type: "warning", confirmButtonText: "确认执行", cancelButtonText: "取消", confirmButtonClass: "el-button--danger" },
   )
@@ -1020,30 +1021,27 @@ function clearSql() {
 
 // --- 执行（按活动标签路由） -----------------------------------------------------
 
-/** USE 语句同步：后端已拦截更新 current_db，这里把标签绑定的库同步到前端状态。 */
-const USE_RE = /^\s*use\s+`?([A-Za-z0-9_]+)`?\s*;?\s*$/i;
-function maybeSyncUse(sql: string) {
-  // 与 composable execute 的提取逻辑一致：先剥行首注释（`-- 注释\nUSE x`），
-  // 再按分号切分，多语句里最后一个 USE 生效（`USE db; SELECT 1` 也会同步）。
-  const stmts = stripLeadingComments(sql)
-    .split(";")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
-  let useDb: string | null = null;
-  for (const stmt of stmts) {
-    const m = USE_RE.exec(stmt);
-    if (m) useDb = m[1];
-  }
-  if (useDb && db.activeTab) db.activeTab.database = useDb;
+/**
+ * USE 语句同步：切库由 composable 按**后端提取的**库名完成（多语句里最后一个
+ * 生效），这里只把该标签绑定的库同步到前端状态。
+ *
+ * 按 `state.tabId` 精确定位标签（而不是 `db.activeTab`）：执行期间用户可能已
+ * 切到别的标签，用活动标签会把库名写到错误的标签上。此前视图还自己再跑一遍
+ * 正则，库名含 `-` 等字符时会与实际切库结果不一致（2026-11-25 审查 B17）。
+ */
+function syncUseFromConsole(state: TabState) {
+  const useDb = state.console.lastUseDatabase.value;
+  if (!useDb) return;
+  const tab = db.tabs.find((t) => t.id === state.tabId);
+  if (tab) tab.database = useDb;
 }
 
 /** 适配视图：执行（带只读模式判定，代码模式从 CodeMirror 读 sqlText）。 */
 async function execute() {
   const s = activeState.value;
   if (!s) return;
-  const sql = s.sqlText.value.trim();
   const ok = await s.console.execute(s.readOnly.value);
-  if (ok && sql) maybeSyncUse(sql);
+  if (ok) syncUseFromConsole(s);
 }
 
 /**
@@ -1092,7 +1090,7 @@ async function onCliKeydown(e: KeyboardEvent) {
   if (!sql || s.console.executing.value) return;
   const ok = await s.console.execute(s.readOnly.value, sql);
   if (ok) {
-    if (sql) maybeSyncUse(sql);
+    syncUseFromConsole(s);
     s.cliInput.value = ""; // 清空输入框，等待下一条
     await nextTick();
     s.cliInputRef.value?.focus();

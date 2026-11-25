@@ -437,8 +437,12 @@ pub async fn exec_ssh_terminal(
 
         // 构造实际执行的命令：原命令 + 哨兵 echo。
         // 用 `;` 连接（无论原命令成功与否哨兵都会输出），保证能检测到完成。
+        // 多行 / heredoc 用 eval 包成单行（与 AI 可视化执行同一处理，见
+        // crate::ai::tools::visual_exec_text）：否则 heredoc 失配会把共享终端卡在
+        // 续行提示符，之后所有命令被当正文吞掉。
         let cmd = command.trim_end_matches(['\n', '\r']);
-        let wrapped = format!("{cmd}; echo {sentinel}\n");
+        let exec_text = crate::ai::tools::visual_exec_text(cmd);
+        let wrapped = format!("{exec_text}; echo {sentinel}\n");
 
         log::info!(
             "[mcp] exec_ssh（终端绑定）开始：终端 {}, 命令：{}",
@@ -558,7 +562,14 @@ pub async fn exec_ssh_terminal(
             last_total = total;
 
             if std::time::Instant::now() >= deadline {
-                // 超时：返回基准之后已收集的输出（可能命令还在跑或卡住等输入）。
+                // 超时：先补发 Ctrl-C，把仍在运行的前台程序（top/less/tail -f 等）
+                // 打断，避免它继续占着共享终端（2026-11-25 审查 B1）。
+                let interrupted =
+                    crate::ai::tools::write_terminal_raw(state, instance_id, vec![0x03]).await;
+                if interrupted {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                // 返回基准之后已收集的输出（可能命令还在跑或卡住等输入）。
                 let (window, overflow) = {
                     let terminals = state.terminals.lock();
                     match terminals.get(instance_id) {
@@ -572,8 +583,13 @@ pub async fn exec_ssh_terminal(
                 };
                 let cleaned = strip_ansi(&window);
                 let mut result = format!(
-                    "命令已写入终端执行，但 {} 秒内未检测到完成（可能仍在运行或等待输入）。\n目前输出：\n{}",
+                    "命令已写入终端执行，但 {} 秒内未检测到完成（可能仍在运行或等待输入）。{}目前输出：\n{}",
                     exec_timeout.as_secs(),
+                    if interrupted {
+                        "已发送 Ctrl-C 尝试中断它。"
+                    } else {
+                        ""
+                    },
                     truncate_output(&cleaned)
                 );
                 if overflow {
@@ -596,7 +612,7 @@ pub async fn exec_ssh_terminal(
                 }
             }
         };
-        let cleaned = crate::ai::tools::clean_window(&strip_ansi(&window), cmd, &sentinel);
+        let cleaned = crate::ai::tools::clean_window(&strip_ansi(&window), &exec_text, &sentinel);
         let mut result = truncate_output(&cleaned);
         if overflow {
             result.push_str(&crate::ai::tools::output_overflow_note());
@@ -1589,6 +1605,14 @@ async fn open_s3_for_account(
     state: &AppState,
     account: FileAccount,
 ) -> AppResult<std::sync::Arc<dyn FileBackend>> {
+    // File MCP 目前只支持 S3 账号；FTP/SMB/NFS 账号请在「文件传输」页使用。
+    // 前端绑定列表已过滤，这里再挡一层，避免 hand-edited mcp.json 把新账号当 S3。
+    if account.kind != "s3" {
+        return Err(AppError::InvalidInput(format!(
+            "File MCP 目前只支持 S3 文件账号（`{}` 是 {}）",
+            account.name, account.kind
+        )));
+    }
     let cred_id = account
         .credential_id
         .as_ref()

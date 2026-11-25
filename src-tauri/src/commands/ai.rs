@@ -407,36 +407,45 @@ pub async fn ai_stop(
 
 /// 把一条命令前缀加入白名单并持久化（前端卡片"加入白名单并执行"按钮触发）。
 ///
-/// - 读取当前 settings，把 `command` 去空白后加入 `ai.ssh_agent.command_whitelist`（去重），
-///   重新保存到 settings.json。
-/// - `command` 可以是完整命令（如 `df -h`），函数只取**第一个 token**作为白名单条目
-///   （与 `is_whitelisted` 的前缀匹配规则一致）。
+/// 把一条命令加入 SSH 命令白名单（`ai.ssh_agent.command_whitelist`）。
+///
+/// 写入的是**收窄后的前缀**（见 [`crate::ai::tools::whitelist_prefix_for`]）：
+/// - 纯只读命令（`ls` / `grep` / `df` 等内置默认项）→ 只写程序名；
+/// - 其它命令 → 前 3 个 token，例如 `systemctl restart nginx` 写入
+///   `systemctl restart nginx`，而不是 `systemctl`（旧实现只取首 token，
+///   加白一次等于放行该程序的全部子命令，2026-11-25 审查 A3）；
+/// - 含元字符 / 涉及敏感路径 / 危险命令 → 报错不写入（这类命令永远不会命中
+///   白名单，写进去只是给用户一个假的"已白名单"承诺）。
+///
+/// 返回实际写入的白名单条目，前端据此提示用户"到底放行了什么"。
 ///
 /// async + `spawn_blocking`：settings.json 的读 + 写属阻塞文件 IO（缓存未命中时
 /// 必定读盘），跑在主线程会冻结整个窗口。
 #[tauri::command]
-pub async fn ai_add_to_whitelist(command: String, state: State<'_, AppState>) -> AppResult<()> {
+pub async fn ai_add_to_whitelist(
+    command: String,
+    state: State<'_, AppState>,
+) -> AppResult<String> {
     let app = state.app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        // 取首个 token 作为白名单前缀。
-        let prefix = command.split_whitespace().next().unwrap_or("").trim();
-        if prefix.is_empty() {
-            return Err(AppError::InvalidInput("命令前缀为空".into()));
-        }
-        let mut settings = settings_load_inner(state.inner())?;
+        let prefix =
+            crate::ai::tools::whitelist_prefix_for(&command).map_err(AppError::InvalidInput)?;
+        // 读-改-写必须基于磁盘最新内容（而非内存缓存）：多开时缓存可能是
+        // 启动时的旧副本，整份写回会覆盖另一实例的修改。
+        let mut settings = crate::config::settings_load_from_disk(state.inner())?;
         if !settings
             .ai
             .ssh_agent
             .command_whitelist
             .iter()
-            .any(|w| w == prefix)
+            .any(|w| w.eq_ignore_ascii_case(&prefix))
         {
             settings
                 .ai
                 .ssh_agent
                 .command_whitelist
-                .push(prefix.to_string());
+                .push(prefix.clone());
             let path = state
                 .settings_path
                 .as_path()
@@ -446,10 +455,19 @@ pub async fn ai_add_to_whitelist(command: String, state: State<'_, AppState>) ->
             // 缓存时返回的是修改前的设置，不失效则新增条目要等下次保存或重启才生效。
             crate::config::settings_invalidate_cache(state.inner());
         }
-        Ok(())
+        Ok(prefix)
     })
     .await
     .map_err(|e| AppError::Config(format!("写入白名单任务失败: {}", e)))?
+}
+
+/// 内置默认 SSH 命令白名单（设置页「恢复默认」用）。
+///
+/// 前端不再维护手写副本：旧实现有三处默认值（前端 store 兜底 10 项、后端 53 项、
+/// 设置页 54 项且多一个 `sed`），互相漂移且都比后端宽松（2026-11-25 审查 A2）。
+#[tauri::command]
+pub fn ai_default_command_whitelist() -> Vec<String> {
+    crate::config::default_command_whitelist()
 }
 
 /// 设置某个助手域的工作目录并持久化（设置页「本地文件读写」卡片触发）。
@@ -468,7 +486,9 @@ pub async fn set_workspace_dir(
         if domain != "ssh" && domain != "db" {
             return Err(AppError::InvalidInput(format!("无效的助手域: {domain}")));
         }
-        let mut settings = settings_load_inner(state.inner())?;
+        // 同 ai_add_to_whitelist：读-改-写基于磁盘最新内容，避免多开时覆盖
+        // 另一实例的修改。
+        let mut settings = crate::config::settings_load_from_disk(state.inner())?;
         if path.trim().is_empty() {
             settings.ai.file_access.workspace_dirs.remove(&domain);
         } else {
@@ -634,9 +654,11 @@ fn plan_call<'a>(
             .and_then(Value::as_str)
             .unwrap_or("");
         if !tools::sql_allowed_by_mode(sql_text, &sql_cfg.sql_mode) {
-            // 副作用类拒绝（INTO OUTFILE / LOAD_FILE 等）给出具体原因，
-            // 比笼统的"首个关键字被拦截"更能帮模型自我纠正。
-            let reason = match tools::readonly_side_effect(sql_text) {
+            // 副作用类拒绝（INTO OUTFILE / LOAD_FILE / 数据修改 CTE 等）给出具体
+            // 原因，比笼统的"首个关键字被拦截"更能帮模型自我纠正。
+            let reason = match tools::readonly_side_effect(sql_text)
+                .or_else(|| tools::strict_readonly_side_effect(sql_text))
+            {
                 Some(r) => format!("（{r}）"),
                 None => "（首个关键字被拦截）".to_string(),
             };
@@ -1789,19 +1811,126 @@ fn conversations_path(domain: &str) -> AppResult<std::path::PathBuf> {
 
 /// 读取指定 domain 的对话历史列表。
 ///
+/// 返回的列表同时记为**基线**：之后保存时按会话 id 逐条三方合并，多开时两个
+/// 实例各自新增/编辑/删除自己的会话互不覆盖（见 [`merge_conversations_with_disk`]）。
+///
 /// async：对话历史 JSON（含历史消息/图片 base64）可达数 MB，读盘 + 反序列化
 /// 放阻塞线程池，避免主线程卡顿。
 #[tauri::command]
-pub async fn ai_list_conversations(domain: String) -> AppResult<Vec<SerializableConversation>> {
+pub async fn ai_list_conversations(
+    domain: String,
+    state: State<'_, AppState>,
+) -> AppResult<Vec<SerializableConversation>> {
+    let app = state.app.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
         let path = conversations_path(&domain)?;
-        crate::storage::json_store::read_json_or_default(&path)
+        let list: Vec<SerializableConversation> =
+            crate::storage::json_store::read_json_or_default(&path)?;
+        if let Ok(v) = serde_json::to_value(&list) {
+            state.ai_conversations_base.lock().insert(domain, v);
+        }
+        Ok(list)
     })
     .await
     .map_err(|e| AppError::Ai(format!("读取对话历史任务失败: {}", e)))?
 }
 
-/// 全量保存指定 domain 的对话历史（原子写，覆盖旧文件）。
+/// 按 `id` 逐条三方合并对话列表（背景与判据见
+/// [`merge_conversations_with_disk`]）。
+fn merge_conversations(
+    base: &Value,
+    mine: &Value,
+    disk: &Value,
+) -> Value {
+    fn id_of(v: &Value) -> Option<&str> {
+        v.get("id").and_then(Value::as_str)
+    }
+    fn index(v: &Value) -> std::collections::HashMap<String, Value> {
+        v.as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|it| id_of(it).map(|id| (id.to_string(), it.clone())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    let b = index(base);
+    let d = index(disk);
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for item in mine.as_array().into_iter().flatten() {
+        let Some(id) = id_of(item) else {
+            // 没有 id 的条目（异常数据）：原样保留。
+            out.push(item.clone());
+            continue;
+        };
+        let id = id.to_string();
+        seen.insert(id.clone());
+        let merged = match (b.get(&id), d.get(&id)) {
+            (Some(bv), Some(dv)) => {
+                crate::storage::json_store::merge_three_way(bv, item, dv)
+            }
+            // 本实例新增（基线里没有），磁盘也没有 → 保留。
+            (None, None) => item.clone(),
+            // 本实例新增、磁盘意外已有同 id（并发新建极小概率）→ 合并取本实例修改。
+            (None, Some(dv)) => {
+                crate::storage::json_store::merge_three_way(&Value::Null, item, dv)
+            }
+            // 磁盘删了这条：本实例没动 → 跟随删除；改过 → 保留（冲突取本实例）。
+            (Some(bv), None) => {
+                if item == bv {
+                    continue;
+                }
+                item.clone()
+            }
+        };
+        out.push(merged);
+    }
+    // 磁盘上由另一实例新增、本实例还没加载过的会话：追加，不能丢。
+    // （基线里有的就不追加了——那是本实例删掉的，删除要保持。）
+    for item in disk.as_array().into_iter().flatten() {
+        let Some(id) = id_of(item) else { continue };
+        if !seen.contains(id) && !b.contains_key(id) {
+            out.push(item.clone());
+        }
+    }
+    Value::Array(out)
+}
+
+/// 保存对话历史前与磁盘最新内容做"按会话 id"的三方合并。
+///
+/// 背景（2026-11-25 审查 A5）：应用支持多开，`ai_save_conversations` 是整份
+/// 覆盖写——A 实例正在对话、B 实例随手发一条，A 的整个会话列表就被冲掉。
+///
+/// 以"本实例加载时的基线"为参照逐条判断：
+/// - 本实例没动（与基线相同）→ 用磁盘版本（另一实例的编辑保留）；
+/// - 本实例改过 → 用本实例版本（刚发出的消息不能被丢弃）；
+/// - 磁盘上新增（基线里没有）→ 追加；
+/// - 磁盘上删除且本实例没动 → 跟随删除（删除不会被"复活"）。
+fn merge_conversations_with_disk(
+    state: &AppState,
+    domain: &str,
+    local: &[SerializableConversation],
+) -> AppResult<Vec<SerializableConversation>> {
+    let path = conversations_path(domain)?;
+    let disk: Vec<SerializableConversation> =
+        crate::storage::json_store::read_json_or_default(&path)?;
+    let base = state
+        .ai_conversations_base
+        .lock()
+        .get(domain)
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    let mine = serde_json::to_value(local)?;
+    let disk_v = serde_json::to_value(&disk)?;
+    let merged = merge_conversations(&base, &mine, &disk_v);
+    serde_json::from_value(merged)
+        .map_err(|e| AppError::Ai(format!("对话历史合并结果解析失败: {}", e)))
+}
+
+/// 保存指定 domain 的对话历史（原子写；写前与磁盘做按 id 的三方合并）。
 ///
 /// async：整份历史序列化 + 写盘放阻塞线程池（前端 agent 多轮工具调用时
 /// 会高频触发持久化）。
@@ -1809,10 +1938,14 @@ pub async fn ai_list_conversations(domain: String) -> AppResult<Vec<Serializable
 pub async fn ai_save_conversations(
     domain: String,
     conversations: Vec<SerializableConversation>,
+    state: State<'_, AppState>,
 ) -> AppResult<()> {
+    let app = state.app.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
         let path = conversations_path(&domain)?;
-        crate::storage::json_store::write_json(&path, &conversations)
+        let merged = merge_conversations_with_disk(&state, &domain, &conversations)?;
+        crate::storage::json_store::write_json(&path, &merged)
     })
     .await
     .map_err(|e| AppError::Ai(format!("保存对话历史任务失败: {}", e)))?
@@ -2314,6 +2447,42 @@ mod tests {
         assert!(p.rejected.unwrap().contains("readonly"));
     }
 
+    /// 数据修改 CTE（PostgreSQL）在"白名单运行"模式下必须人工确认。
+    ///
+    /// 历史缺陷（2026-11-25 审查 A1/P0）：主语句关键字是 SELECT → 被判"只读"
+    /// → `auto_run` 成立 → 删除在 CTE 体内免确认执行。
+    #[test]
+    fn plan_cte_write_requires_approval_in_whitelist() {
+        let a = allowed(&["exec_sql"]);
+        let cfg = sql_cfg("whitelist", "readonly");
+        let sql = "WITH d AS (DELETE FROM users RETURNING *) SELECT count(*) FROM d";
+        let c = tc("exec_sql", serde_json::json!({ "sql": sql }));
+        let p = plan_call(&c, &a, &ssh_cfg("manual"), &cfg, None).unwrap();
+        assert!(!p.whitelisted, "数据修改 CTE 不能标成白名单内的安全查询");
+        assert!(!p.auto_run, "数据修改 CTE 必须人工确认，不能自动执行");
+        assert!(
+            p.rejected.is_some(),
+            "readonly 模式下数据修改 CTE 应预拒绝（给出具体原因）"
+        );
+        assert!(p.rejected.unwrap().contains("CTE"));
+
+        // restricted 明确允许 DML：不预拒绝，但同样不能标成"只读/免确认"。
+        let cfg = sql_cfg("whitelist", "restricted");
+        let c = tc("exec_sql", serde_json::json!({ "sql": sql }));
+        let p = plan_call(&c, &a, &ssh_cfg("manual"), &cfg, None).unwrap();
+        assert!(p.rejected.is_none(), "restricted 允许 DML，不应预拒绝");
+        assert!(!p.whitelisted && !p.auto_run, "restricted 下仍需人工确认");
+
+        // 纯查询 CTE 不受影响：白名单模式下照常自动执行。
+        let c = tc(
+            "exec_sql",
+            serde_json::json!({ "sql": "WITH c AS (SELECT 1 AS x) SELECT x FROM c" }),
+        );
+        let p = plan_call(&c, &a, &ssh_cfg("manual"), &sql_cfg("whitelist", "readonly"), None)
+            .unwrap();
+        assert!(p.whitelisted && p.auto_run, "纯查询 CTE 应免确认执行");
+    }
+
     /// sql_mode 是"允许什么语句"的硬边界：查询形态的写副作用（INTO OUTFILE /
     /// LOAD_FILE）在 readonly / restricted 下必须预拒绝——包括 run_mode=auto
     ///（auto 只跳过危险确认，不改写 sql_mode）。
@@ -2563,5 +2732,59 @@ mod tests {
         assert_eq!(answers[0]["id"], "q1");
         assert_eq!(answers[0]["selected"][0], "22");
         assert_eq!(answers[1]["custom"], "自由输入");
+    }
+
+    /// 对话历史按会话 id 逐条三方合并：多开时各自的新增/编辑/删除互不覆盖
+    /// （2026-11-25 审查 A5）。
+    #[test]
+    fn conversations_merge_by_id() {
+        let v = |id: &str, msgs: usize| serde_json::json!({"id": id, "messages": vec![0; msgs]});
+        // 基线：a、b 两个会话。
+        let base = serde_json::json!([v("a", 1), v("b", 1)]);
+        // 本实例：给 a 追加消息、新建 c。
+        let mine = serde_json::json!([v("a", 2), v("b", 1), v("c", 1)]);
+        // 另一实例：给 b 追加消息、删除 a、新建 d。
+        let disk = serde_json::json!([v("b", 2), v("d", 1)]);
+        let merged = merge_conversations(&base, &mine, &disk);
+        let arr = merged.as_array().expect("合并结果应是数组");
+        let ids: Vec<&str> = arr
+            .iter()
+            .map(|x| x["id"].as_str().unwrap_or(""))
+            .collect();
+        // 本实例的会话在前（含新建的 c），另一实例新建的 d 追加在后。
+        assert_eq!(ids, vec!["a", "b", "c", "d"]);
+        let msgs = |id: &str| {
+            arr.iter()
+                .find(|x| x["id"] == id)
+                .map(|x| x["messages"].as_array().map(|a| a.len()).unwrap_or(0))
+                .unwrap_or(0)
+        };
+        assert_eq!(msgs("a"), 2, "本实例改过的会话以本实例为准");
+        assert_eq!(msgs("b"), 2, "本实例没动的会话沿用磁盘（另一实例的编辑保留）");
+        assert_eq!(msgs("c"), 1);
+        assert_eq!(msgs("d"), 1);
+
+        // 本实例删掉的会话不会被"复活"（即便磁盘上还有）。
+        let mine2 = serde_json::json!([v("a", 1)]);
+        let disk2 = serde_json::json!([v("a", 1), v("b", 1)]);
+        let merged2 = merge_conversations(&base, &mine2, &disk2);
+        let ids2: Vec<&str> = merged2
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["id"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(ids2, vec!["a"], "本实例删除的 b 不应被磁盘上的副本复活");
+
+        // 磁盘删掉的会话，本实例没动 → 跟随删除。
+        let disk3 = serde_json::json!([v("a", 1)]);
+        let merged3 = merge_conversations(&base, &serde_json::json!([v("a", 1), v("b", 1)]), &disk3);
+        let ids3: Vec<&str> = merged3
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["id"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(ids3, vec!["a"], "另一实例删除的 b 应跟随删除");
     }
 }

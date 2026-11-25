@@ -4,14 +4,14 @@
  * 重连覆盖层。
  *
  * 由 SplitArea 按 tab.panes 平铺渲染（key = pane.id，永不重排卸载）。
- * 窗格动作（拆分/关闭/最大化/激活/重连/手动认证）直接走 terminals store；
- * 按键输入以 input 事件上报父级做广播路由；TerminalPane 实例引用经
- * inject 注册回 Workspace（工具栏/广播按 tabId::paneId 索引）。
+ * 窗格动作（关闭/最大化/激活/重连/手动认证）直接走 terminals store；
+ * 分屏由「拖拽页签到终端内容区」或顶栏「更多」菜单触发（本组件不再放
+ * 分屏按钮）。按键输入以 input 事件上报父级做广播路由；TerminalPane
+ * 实例引用经 inject 注册回 Workspace（工具栏/广播按 tabId::paneId 索引）。
  */
 import { computed, inject } from "vue";
 import TerminalPane from "@/components/TerminalPane.vue";
 import { useTerminalsStore, type TerminalPaneState, type TerminalTab } from "@/stores/terminals";
-import type { SplitDirection } from "@/utils/splitLayout";
 import { isAuthError } from "@/utils/error";
 
 const props = defineProps<{
@@ -40,22 +40,25 @@ function onRef(el: unknown) {
   registerPaneRef?.(props.tab.id, props.pane.id, el);
 }
 
-/** 窗格标题：页签显示标题（尊重重命名）；多窗格时追加序号区分。 */
+/** 窗格标题：多窗格时追加序号区分。
+ *  同会话分屏沿用页签显示标题（尊重重命名）；合并了其它页签的窗格后，
+ *  各窗格按自己的会话名称展示，避免张冠李戴。 */
 const title = computed(() => {
   const idx = props.tab.panes.indexOf(props.pane);
-  return props.tab.panes.length > 1 && idx >= 0
-    ? `${props.tab.displayTitle} · ${idx + 1}`
-    : props.tab.displayTitle;
+  if (props.tab.panes.length <= 1 || idx < 0) return props.tab.displayTitle;
+  const sameSession = props.tab.panes.every(
+    (p) => p.session.id === props.tab.session.id
+  );
+  const base = sameSession
+    ? props.tab.displayTitle
+    : props.pane.session.name || props.tab.displayTitle;
+  return `${base} · ${idx + 1}`;
 });
 const isActive = computed(() => props.tab.activePaneId === props.pane.id);
 const zoomed = computed(() => props.tab.zoomedPaneId === props.pane.id);
 
 function activate() {
   terminals.setActivePane(props.tab, props.pane.id);
-}
-function split(dir: SplitDirection) {
-  terminals.setActivePane(props.tab, props.pane.id);
-  void terminals.splitPane(props.tab, dir);
 }
 function close() {
   if (requestClosePane) requestClosePane(props.tab, props.pane.id);
@@ -66,6 +69,10 @@ function toggleZoom() {
 }
 function reconnect() {
   if (props.pane.instanceId) void terminals.reconnect(props.pane.instanceId);
+}
+/** 关闭断开覆盖层：保持断开状态，重连入口在标签右键「连接」。 */
+function dismissOverlay() {
+  props.pane.overlayDismissed = true;
 }
 function manualAuth() {
   terminals.openManualAuth(props.tab, props.pane.id);
@@ -87,16 +94,6 @@ function manualAuth() {
         title="广播输入已开启：按键将同步到本页签全部窗格"
       >广播</span>
       <span class="term-item-spacer" />
-      <el-tooltip content="向右分屏 (Alt+Shift+=)" placement="bottom" :show-after="400">
-        <button class="mini-btn" @click.stop="split('row')">
-          <el-icon class="rot-90"><Menu /></el-icon>
-        </button>
-      </el-tooltip>
-      <el-tooltip content="向下分屏 (Alt+Shift+-)" placement="bottom" :show-after="400">
-        <button class="mini-btn" @click.stop="split('col')">
-          <el-icon><Menu /></el-icon>
-        </button>
-      </el-tooltip>
       <el-tooltip :content="zoomed ? '还原布局 (Alt+Shift+Enter)' : '最大化窗格 (Alt+Shift+Enter)'" placement="bottom" :show-after="400">
         <button class="mini-btn" :class="{ on: zoomed }" @click.stop="toggleZoom">
           <el-icon><FullScreen /></el-icon>
@@ -113,14 +110,22 @@ function manualAuth() {
         <TerminalPane
           :ref="onRef"
           :instance-id="pane.instanceId"
-          :session-config-id="tab.session.id"
-          :remote="tab.session.protocol !== 'local'"
+          :session-config-id="pane.session.id"
+          :remote="pane.session.protocol !== 'local'"
           @closed="terminals.handleTerminalClosed(pane.instanceId)"
           @input="(d: string) => emit('input', d)"
         />
-        <!-- 断开重连覆盖层 -->
-        <div v-if="pane.disconnected" class="reconnect-overlay">
+        <!-- 断开重连覆盖层（可手动关闭；主动断开不弹，见 store.disconnectTab） -->
+        <div v-if="pane.disconnected && !pane.overlayDismissed" class="reconnect-overlay">
           <div class="reconnect-card">
+            <button
+              class="reconnect-close"
+              title="关闭提示（保持断开，可从标签右键重新连接）"
+              aria-label="关闭断开提示"
+              @click.stop="dismissOverlay"
+            >
+              <el-icon><Close /></el-icon>
+            </button>
             <div class="reconnect-title">连接已断开</div>
             <!-- 最近一次重连失败的原因（reconnect 失败写入 pane.error） -->
             <div v-if="pane.error" class="reconnect-error" :title="pane.error">
@@ -227,9 +232,6 @@ function manualAuth() {
 .mini-btn.danger:hover {
   color: var(--el-color-danger);
 }
-.rot-90 {
-  transform: rotate(90deg);
-}
 .term-item-body {
   flex: 1;
   min-height: 0;
@@ -292,6 +294,7 @@ function manualAuth() {
 }
 .reconnect-card {
   pointer-events: auto;
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -301,6 +304,29 @@ function manualAuth() {
   border: 1px solid var(--el-border-color-lighter);
   border-radius: var(--app-radius-xl);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22);
+}
+/* 关闭提示：保持断开状态，仅收起覆盖层（终端内容不再被遮挡） */
+.reconnect-close {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: var(--app-radius-xs);
+  background: transparent;
+  color: var(--el-text-color-secondary);
+  font-size: 14px;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+.reconnect-close:hover {
+  background: var(--el-fill-color);
+  color: var(--el-text-color-primary);
 }
 .reconnect-title {
   font-size: 14px;

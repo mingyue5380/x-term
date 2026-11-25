@@ -301,7 +301,9 @@ pub async fn db_use_database(
 /// （SELECT/SHOW/EXPLAIN/DESCRIBE/DESC/TABLE/VALUES，WITH 引导的 CTE 由
 /// sql_first_keyword 解析成主语句关键字后再判定），且不携带"查询形态的写
 /// 副作用"（`SELECT ... INTO OUTFILE/DUMPFILE`、`LOAD_FILE` 等，见
-/// [`crate::ai::tools::readonly_side_effect`]）。违反任一即返回错误。
+/// [`crate::ai::tools::readonly_side_effect`]）。主语句是 SELECT 但 CTE 体内
+/// 带 INSERT/UPDATE/DELETE/MERGE 的"数据修改 CTE"由
+/// [`crate::ai::tools::strict_readonly_side_effect`] 拦截。违反任一即返回错误。
 ///
 /// 副作用检测与控制台 / AI / MCP 共用同一实现（`is_readonly_sql` 内部已含），
 /// 避免"一处修了别处漏了"。
@@ -318,6 +320,11 @@ fn enforce_read_only(sql: &str, kind: &str) -> AppResult<()> {
         if let Some(reason) = crate::ai::tools::readonly_side_effect(s) {
             return Err(AppError::Auth(format!("只读模式不允许：{reason}")));
         }
+        // 严格只读项（数据修改 CTE、nextval、advisory 锁）：主语句关键字是
+        // SELECT 却带写副作用，`is_readonly_sql` 已判 false，这里先给出具体原因。
+        if let Some(reason) = crate::ai::tools::strict_readonly_side_effect(s) {
+            return Err(AppError::Auth(format!("只读模式不允许：{reason}")));
+        }
         if !crate::ai::tools::is_readonly_sql(s) {
             let kw = s.split_whitespace().next().unwrap_or("?");
             return Err(AppError::Auth(format!(
@@ -327,6 +334,96 @@ fn enforce_read_only(sql: &str, kind: &str) -> AppResult<()> {
         }
     }
     Ok(())
+}
+
+/// 执行前判定结果（`db_classify_sql` 返回，前端据此决定拦 / 确认 / 执行）。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlGuard {
+    /// 实际将被执行的语句（输入里最后一条非空语句；引号/注释感知切分）。
+    pub statement: String,
+    /// 多语句里最后一个 `USE` 的库名（前端据此切库）。
+    pub use_database: Option<String>,
+    /// 只读模式的拒绝原因；`None` = 放行。
+    pub readonly_blocked: Option<String>,
+    /// 危险二次确认的原因；`None` = 无需确认。
+    pub danger: Option<String>,
+}
+
+/// SQL 控制台的执行前判定（**引号/注释感知**）。
+///
+/// 历史缺陷（2026-11-25 审查 A7）：前端用关键字启发式判定——`DELETE FROM t -- 清理`
+/// 因行尾注释不触发危险确认；`DELETE/**/FROM` 的首 token 既不在只读集合也不在
+/// 危险集合；`SELECT ';' AS a` 被裸 split(';') 切成残段。这里把判定下沉到后端，
+/// 与 AI/MCP 共用同一套实现：
+/// - 语句切分：`script_split::top_level_fragments`（引号/注释/方言感知）；
+/// - 只读闸门：`is_readonly_sql`（含数据修改 CTE、`SELECT … INTO`、副作用函数）；
+/// - 危险判定：`sql_confirm_reason`。
+///
+/// 执行语义与前端既有行为一致：只执行**最后一条**非空语句；`USE` 单独提取
+/// （多语句里最后一个生效），因为后端执行 `USE` 只更新连接的 current_db。
+#[tauri::command]
+pub async fn db_classify_sql(
+    conn_id: String,
+    sql: String,
+    state: State<'_, AppState>,
+) -> AppResult<SqlGuard> {
+    // 方言决定切分规则（字符串/注释边界、PG 的 $$、SQL Server 的 GO）。
+    let kind = {
+        let conns = state.db_conns.lock();
+        conns
+            .get(&conn_id)
+            .map(|c| c.kind())
+            .ok_or_else(|| AppError::NotFound(format!("DB 连接 {conn_id} 不存在")))?
+    };
+    let fragments = crate::database::script_split::top_level_fragments(&sql, kind);
+
+    // 最后一条非空语句 = 实际执行目标（与"只执行最后一条"的语义一致）。
+    let statement = fragments
+        .iter()
+        .rev()
+        .find(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    // 多语句里的 USE（最后一个生效）。
+    let mut use_database: Option<String> = None;
+    for stmt in &fragments {
+        if let Some(Some(db)) = crate::database::mysql::parse_use_statement(stmt) {
+            use_database = Some(db);
+        }
+    }
+
+    if statement.is_empty() {
+        return Ok(SqlGuard {
+            statement,
+            use_database,
+            readonly_blocked: Some("没有可执行的语句".to_string()),
+            danger: None,
+        });
+    }
+
+    // 纯 USE 语句在只读模式下放行（后端 db_exec_sql 也先拦 USE、不走只读闸门）。
+    let is_pure_use = crate::database::mysql::parse_use_statement(&statement).is_some();
+    let readonly_blocked = if is_pure_use || crate::ai::tools::is_readonly_sql(&statement) {
+        None
+    } else {
+        Some(
+            crate::ai::tools::readonly_side_effect(&statement)
+                .or_else(|| crate::ai::tools::strict_readonly_side_effect(&statement))
+                .unwrap_or_else(|| {
+                    "只读模式只允许 SELECT / SHOW / EXPLAIN / DESCRIBE / DESC / TABLE / VALUES"
+                        .to_string()
+                }),
+        )
+    };
+
+    Ok(SqlGuard {
+        danger: crate::ai::tools::sql_confirm_reason(&statement),
+        statement,
+        use_database,
+        readonly_blocked,
+    })
 }
 
 /// 执行一条 SQL，结果通过 `db:query_result` 事件推送（前端用 queryId 匹配）。
@@ -678,4 +775,45 @@ fn preview(sql: &str) -> String {
         p.push('…');
     }
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::enforce_read_only;
+
+    /// 控制台只读模式的最后一道闸门：数据修改 CTE / SELECT INTO 表 /
+    /// nextval 必须按"只读模式不允许"拒绝。
+    ///
+    /// 历史缺陷（2026-11-25 审查 A1/P0）：主语句关键字是 SELECT，只读闸门
+    /// 只看首关键字，删除在 CTE 体内被放行。
+    #[test]
+    fn enforce_read_only_rejects_query_shaped_writes() {
+        for sql in [
+            "WITH d AS (DELETE FROM users RETURNING *) SELECT count(*) FROM d",
+            "WITH u AS (UPDATE accounts SET balance = 0 RETURNING id) SELECT * FROM u",
+            "SELECT * INTO users_backup FROM users",
+            "SELECT nextval('order_seq')",
+            "WITH cte AS (SELECT 1) DELETE FROM t",
+        ] {
+            let err = enforce_read_only(sql, "postgres")
+                .expect_err("只读模式必须拒绝查询形态的写操作");
+            let msg = format!("{err}");
+            assert!(msg.contains("只读模式不允许"), "错误信息应指明只读模式: {msg}");
+        }
+
+        // 只读查询与控制台多语句里的纯查询片段不能被误拒。
+        assert!(enforce_read_only("SELECT * FROM users WHERE id = 1", "postgres").is_ok());
+        assert!(enforce_read_only(
+            "WITH c AS (SELECT 1 AS x) SELECT x FROM c",
+            "postgres"
+        )
+        .is_ok());
+        assert!(enforce_read_only(
+            "SELECT ';' AS a; SELECT 2 AS b",
+            "postgres"
+        )
+        .is_ok());
+        // MySQL 的会话变量赋值不算写库。
+        assert!(enforce_read_only("SELECT COUNT(*) INTO @cnt FROM t", "mysql").is_ok());
+    }
 }

@@ -367,6 +367,13 @@ export interface Settings {
   recentSessionIds: string[];
   /** 是否启用锁定功能（导航栏显示「锁定」按钮）。默认 true。 */
   vaultLockEnabled: boolean;
+  /**
+   * 点击窗口关闭按钮时最小化到托盘（不退出程序）。默认 true。
+   *
+   * 开启时托盘图标常驻，关闭后连接/页面状态保留，真正退出走托盘菜单
+   * 「退出 X-Term」；关闭时恢复原有行为（有活动会话时确认后退出）。
+   */
+  closeToTray: boolean;
 }
 
 export type ChatRole = "system" | "user" | "assistant" | "tool";

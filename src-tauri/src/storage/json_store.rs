@@ -92,6 +92,71 @@ where
     }
 }
 
+/// 三方合并（多开实例同时修改同一份 JSON 时的冲突消解）。
+///
+/// `base` 是本进程**上次加载**到的快照（前端内存副本的基线），`mine` 是本次
+/// 提交的完整副本，`disk` 是磁盘上的最新副本（可能已被另一实例修改）。
+///
+/// 规则：
+/// - `mine == base`（本实例没动这个字段）→ 取 `disk`：保留其它实例的修改；
+/// - `disk == base`（其它实例没动）或两边结果一致 → 取 `mine`；
+/// - 两边都改了同一个值 → 取 `mine`（用户刚做的修改不能被静默丢弃）；
+/// - 两边都是对象时**递归按字段**处理；数组按整体比较（字段级粒度已足够：
+///   用户改的是某个开关，而不是数组里的半个元素）。
+///
+/// 关键点：`base` 必须保持"前端加载时的值"，不能每次保存后改成合并结果——
+/// 否则前端内存里没有的（别的实例刚加进来的）字段，下一次保存会被判成
+/// "本实例改过"而覆盖掉。
+pub fn merge_three_way(base: &serde_json::Value, mine: &serde_json::Value, disk: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+
+    if mine == base {
+        return disk.clone();
+    }
+    if disk == base || mine == disk {
+        return mine.clone();
+    }
+    if let (Value::Object(b), Value::Object(m), Value::Object(d)) = (base, mine, disk) {
+        // 三边键的并集（BTreeSet 保证输出顺序稳定，便于肉眼比对文件）。
+        let keys: std::collections::BTreeSet<&String> =
+            b.keys().chain(m.keys()).chain(d.keys()).collect();
+        let mut out = serde_json::Map::new();
+        for k in keys {
+            let bv = b.get(k);
+            let mv = m.get(k);
+            let dv = d.get(k);
+            let merged = match (bv, mv, dv) {
+                (_, Some(mv), Some(dv)) => {
+                    let bv = bv.cloned().unwrap_or(Value::Null);
+                    merge_three_way(&bv, mv, dv)
+                }
+                // 本实例删了该字段：别人没动 → 保持删除；别人改了 → 保留别人的。
+                (Some(bv), None, Some(dv)) => {
+                    if dv == bv {
+                        continue;
+                    }
+                    dv.clone()
+                }
+                (None, None, Some(dv)) => dv.clone(),
+                // 别人删了：本实例没动 → 跟随删除；本实例改过 → 保留。
+                (Some(bv), Some(mv), None) => {
+                    if mv == bv {
+                        continue;
+                    }
+                    mv.clone()
+                }
+                (None, Some(mv), None) => mv.clone(),
+                // 三方都已删除 → 保持删除。
+                (Some(_), None, None) | (None, None, None) => continue,
+            };
+            out.insert(k.clone(), merged);
+        }
+        return Value::Object(out);
+    }
+    // 类型不同或都不是对象：冲突取本实例。
+    mine.clone()
+}
+
 /// 把值序列化为 JSON 并原子化写入。
 ///
 /// 写入流程：先写到唯一临时文件（`"<path>.tmp-<pid>-<seq>"`），再两阶段替换：
@@ -146,4 +211,78 @@ pub fn write_json<T: Serialize>(path: &Path, v: &T) -> AppResult<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_three_way;
+    use serde_json::json;
+
+    /// 多开：两个实例各改各的字段，合并后两边的修改都保留（2026-11-25 审查 A5）。
+    #[test]
+    fn three_way_keeps_both_edits() {
+        let base = json!({"a": 1, "b": 2, "c": {"x": 1, "y": 2}});
+        let mine = json!({"a": 10, "b": 2, "c": {"x": 1, "y": 2}}); // 本实例改 a
+        let disk = json!({"a": 1, "b": 20, "c": {"x": 1, "y": 9}}); // 另一实例改 b、c.y
+        assert_eq!(
+            merge_three_way(&base, &mine, &disk),
+            json!({"a": 10, "b": 20, "c": {"x": 1, "y": 9}})
+        );
+    }
+
+    /// 同一个值两边都改了：取本实例（用户刚做的修改不能被静默丢弃）。
+    #[test]
+    fn three_way_conflict_prefers_local() {
+        assert_eq!(
+            merge_three_way(&json!({"a": 1}), &json!({"a": 2}), &json!({"a": 3})),
+            json!({"a": 2})
+        );
+    }
+
+    /// 另一实例删除的字段本实例没动 → 跟随删除；另一实例新增的 → 保留。
+    #[test]
+    fn three_way_follows_remote_delete_and_keeps_remote_add() {
+        let base = json!({"keep": 1, "gone": 2});
+        let mine = json!({"keep": 1, "gone": 2});
+        let disk = json!({"keep": 1, "added": 3});
+        assert_eq!(
+            merge_three_way(&base, &mine, &disk),
+            json!({"keep": 1, "added": 3})
+        );
+    }
+
+    /// 本实例删除的字段另一实例没动 → 保持删除（不会被"复活"）。
+    #[test]
+    fn three_way_local_delete_wins() {
+        let base = json!({"keep": 1, "gone": 2});
+        let mine = json!({"keep": 1});
+        let disk = json!({"keep": 1, "gone": 2});
+        assert_eq!(merge_three_way(&base, &mine, &disk), json!({"keep": 1}));
+    }
+
+    /// 数组按整体比较：本实例没动 → 用磁盘（另一实例新增的元素不丢）。
+    #[test]
+    fn three_way_array_untouched_takes_disk() {
+        let base = json!({"list": [1]});
+        let mine = json!({"list": [1]});
+        let disk = json!({"list": [1, 2]});
+        assert_eq!(
+            merge_three_way(&base, &mine, &disk),
+            json!({"list": [1, 2]})
+        );
+    }
+
+    /// 改回原值必须生效：基线随每次保存推进后，"改回"是一次本地修改而不是
+    /// "没动过"——否则会被磁盘上的中间值覆盖（自检发现的缺陷，A5 修复的一部分）。
+    #[test]
+    fn three_way_revert_after_save_takes_effect() {
+        let base0 = json!({"x": "off"});
+        let disk0 = json!({"x": "off"});
+        // 第一次保存：打开。
+        let merged1 = merge_three_way(&base0, &json!({"x": "on"}), &disk0);
+        assert_eq!(merged1, json!({"x": "on"}));
+        // 基线推进到落盘值后，第二次保存改回关闭 → 必须写入关闭。
+        let merged2 = merge_three_way(&merged1, &json!({"x": "off"}), &merged1);
+        assert_eq!(merged2, json!({"x": "off"}));
+    }
 }

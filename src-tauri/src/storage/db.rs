@@ -207,6 +207,11 @@ pub fn run_migrations(conn: &Connection) -> AppResult<()> {
             bucket        TEXT NOT NULL DEFAULT '',
             credential_id TEXT,
             path_style    INTEGER NOT NULL DEFAULT 1,
+            host          TEXT NOT NULL DEFAULT '',
+            port          INTEGER NOT NULL DEFAULT 0,
+            base_path     TEXT NOT NULL DEFAULT '',
+            username      TEXT NOT NULL DEFAULT '',
+            options       TEXT NOT NULL DEFAULT '{}',
             sort_order    INTEGER NOT NULL DEFAULT 0,
             created_at    TEXT NOT NULL,
             updated_at    TEXT NOT NULL
@@ -241,6 +246,12 @@ pub fn run_migrations(conn: &Connection) -> AppResult<()> {
         "path_style",
         "INTEGER NOT NULL DEFAULT 1",
     )?;
+    // 文件账号多协议字段（FTP/FTPS/SMB/NFS）；旧数据取默认值，S3 逻辑不受影响。
+    add_column_if_missing(conn, "file_accounts", "host", "TEXT NOT NULL DEFAULT ''")?;
+    add_column_if_missing(conn, "file_accounts", "port", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column_if_missing(conn, "file_accounts", "base_path", "TEXT NOT NULL DEFAULT ''")?;
+    add_column_if_missing(conn, "file_accounts", "username", "TEXT NOT NULL DEFAULT ''")?;
+    add_column_if_missing(conn, "file_accounts", "options", "TEXT NOT NULL DEFAULT '{}'")?;
     // 给 desktops 加 group_id 列：桌面连接所属分组（NULL = 未分组）。
     add_column_if_missing(conn, "desktops", "group_id", "TEXT")?;
     // 给 desktops 加 desktop_size 列：上次使用的 RDP 分辨率（"宽x高"，NULL = 未记忆）。
