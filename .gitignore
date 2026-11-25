@@ -110,6 +110,7 @@ new-*.md
 
 # ---- 调试会话产物（本地复现 UI 卡顿等问题的临时文件）----
 .dbg/
+__tmp_*
 
 # ---- 截图生成工具链（本地渲染用；产物 docs/screenshots/ 才入库）----
 scripts/_shots/

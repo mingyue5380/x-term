@@ -171,6 +171,8 @@ async fn run_capture_inner(
             .map_err(|_| AppError::Ssh("写入 sudo 密码超时".into()))?
             .map_err(|e| AppError::Ssh(format!("写入 sudo 密码失败: {}", e)))?;
     }
+    // 密码已写入 channel：立即 zeroize 内存副本，避免抓包期间长期驻留。
+    drop(stdin);
     let _ = tokio::time::timeout(STDIN_WRITE_TIMEOUT, channel.eof()).await;
 
     emit_state(app, capture_id, "running", 0, 0, &params.local_path, None);
@@ -179,6 +181,7 @@ async fn run_capture_inner(
     let mut pending: Vec<String> = Vec::new();
     let mut last_flush = Instant::now();
     let mut stderr_buf = String::new();
+    let mut stderr_tail = String::new();
     let mut bytes = 0u64;
     let mut exit_status: Option<u32> = None;
     let mut stop_requested = false;
@@ -221,7 +224,9 @@ async fn run_capture_inner(
                         }
                     }
                     Some(ChannelMsg::ExtendedData { data, .. }) => {
-                        stderr_buf.push_str(&String::from_utf8_lossy(data.as_ref()));
+                        let text = String::from_utf8_lossy(data.as_ref());
+                        stderr_buf.push_str(&text);
+                        append_tail(&mut stderr_tail, &text);
                         for line in drain_log_lines(&mut stderr_buf) {
                             emit_log(app, capture_id, &line);
                         }
@@ -270,10 +275,12 @@ async fn run_capture_inner(
     }
 
     if exit_status.is_some_and(|code| code != 0) {
-        let tail = if stderr_buf.trim().is_empty() {
-            format!("tcpdump 退出码 {}", exit_status.unwrap_or_default())
-        } else {
+        let tail = if !stderr_tail.trim().is_empty() {
+            stderr_tail.trim().to_string()
+        } else if !stderr_buf.trim().is_empty() {
             stderr_buf.trim().to_string()
+        } else {
+            format!("tcpdump 退出码 {}", exit_status.unwrap_or_default())
         };
         return Ok(CaptureEnd {
             state: "error".into(),
@@ -375,6 +382,19 @@ fn drain_log_lines(buf: &mut String) -> Vec<String> {
         lines.push(std::mem::take(buf));
     }
     lines
+}
+
+/// stderr 尾部（用于最终错误提示，独立于会被逐行取走的 stderr_buf）。
+fn append_tail(dst: &mut String, text: &str) {
+    const TAIL_CAP: usize = 4096;
+    dst.push_str(text);
+    if dst.len() > TAIL_CAP {
+        let mut cut = dst.len() - TAIL_CAP;
+        while cut < dst.len() && !dst.is_char_boundary(cut) {
+            cut += 1;
+        }
+        dst.drain(..cut);
+    }
 }
 
 #[cfg(test)]

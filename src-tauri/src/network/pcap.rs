@@ -536,6 +536,23 @@ mod tests {
         v
     }
 
+    fn pcap_be(link_type: u32, ts_sec: u32, packet: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&0xa1b2_c3d4u32.to_be_bytes());
+        v.extend_from_slice(&2u16.to_be_bytes());
+        v.extend_from_slice(&4u16.to_be_bytes());
+        v.extend_from_slice(&0i32.to_be_bytes());
+        v.extend_from_slice(&0u32.to_be_bytes());
+        v.extend_from_slice(&65535u32.to_be_bytes());
+        v.extend_from_slice(&link_type.to_be_bytes());
+        v.extend_from_slice(&ts_sec.to_be_bytes());
+        v.extend_from_slice(&123_456u32.to_be_bytes());
+        v.extend_from_slice(&(packet.len() as u32).to_be_bytes());
+        v.extend_from_slice(&(packet.len() as u32).to_be_bytes());
+        v.extend_from_slice(packet);
+        v
+    }
+
     fn ethernet_ipv4_tcp() -> Vec<u8> {
         let mut p = vec![0u8; 14];
         p[12] = 0x08;
@@ -568,6 +585,15 @@ mod tests {
         assert!(s.contains("> 10.0.0.2:80"), "{s}");
         assert!(s.contains("TCP [SYN]"), "{s}");
         assert_eq!(parser.packet_count(), 1);
+    }
+
+    #[test]
+    fn parses_big_endian_pcap() {
+        let bytes = pcap_be(1, 1_700_000_000, &ethernet_ipv4_tcp());
+        let mut parser = PcapParser::new();
+        let out = parser.feed(&bytes);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].contains("TCP [SYN]"), "{}", out[0]);
     }
 
     #[test]

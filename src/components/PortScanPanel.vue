@@ -470,6 +470,10 @@ onBeforeUnmount(() => {
   color: var(--el-text-color-secondary);
 }
 
+.field :deep(.el-input-number) {
+  width: 100%;
+}
+
 .field.wide {
   grid-column: span 2;
 }

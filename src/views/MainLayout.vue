@@ -39,10 +39,10 @@ const navItems = [
   { key: "terminals", label: "终端", icon: "Monitor" },
   { key: "files", label: "文件", icon: "FolderOpened" },
   { key: "sql", label: "DB", icon: "Coin" },
-  { key: "forward", label: "转发", icon: "Connection" },
+  { key: "network", label: "网络", icon: "Connection" },
   { key: "remote", label: "桌面", icon: "Platform" },
-  { key: "keys", label: "密钥", icon: "Key" },
-  { key: "mfa", label: "MFA", icon: "Iphone" },
+  // 密钥管理与 MFA 合并为一个「凭据」入口（页内分段切换）。
+  { key: "credentials", label: "凭据", icon: "Key" },
   { key: "mcp", label: "MCP", icon: "Link" },
 ];
 const navFooterItems = [{ key: "settings", label: "设置", icon: "Setting" }];
@@ -69,10 +69,9 @@ const activeNav = computed(() => {
     route.name === "terminals" ||
     route.name === "files" ||
     route.name === "sql" ||
-    route.name === "forward" ||
+    route.name === "network" ||
     route.name === "remote" ||
-    route.name === "keys" ||
-    route.name === "mfa" ||
+    route.name === "credentials" ||
     route.name === "mcp" ||
     route.name === "settings"
   ) {
@@ -460,10 +459,10 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onNumberKeydown));
       >
         <el-icon><DArrowRight /></el-icon>
       </button>
-      <!-- KeepAlive 缓存终端页/SQL 页/桌面页：保留 AI 助手面板的滚动位置/输入草稿，
-           且桌面页已连接的 VNC/RDP 会话在切走再切回时不中断（store 单例常驻 + 组件不卸载）。 -->
+      <!-- KeepAlive 缓存终端页/SQL 页/桌面页/网络页：保留 AI 助手面板的滚动位置/输入草稿，
+           且桌面页已连接的 VNC/RDP 会话、网络页进行中的扫描/抓包在切走再切回时不中断。 -->
       <router-view v-slot="{ Component }">
-        <KeepAlive :include="['Workspace', 'SqlConsoleView', 'RemoteDesktopView']">
+        <KeepAlive :include="['Workspace', 'SqlConsoleView', 'RemoteDesktopView', 'NetworkView']">
           <component :is="Component" />
         </KeepAlive>
       </router-view>

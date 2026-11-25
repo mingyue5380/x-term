@@ -15,7 +15,7 @@
 |---|---|
 | **SSH 终端** | 多标签、xterm.js + WebGL 渲染、分组会话树、密码/密钥认证、跳转器、主题与字体可配、URL 可点、选中复制 |
 | **文件传输** | SFTP / FTP / FTPS / SMB2/3 / NFSv3-4.x / S3 双栏浏览（本地/远程）、上传/下载、传输队列、进度实时显示、新建/重命名/删除；各协议共用同一 `FileBackend` 抽象与 UI |
-| **端口转发** | 本地（-L）/ 远程（-R）/ 动态 SOCKS5（-D）；规则持久化、按需启停；本地转发已实现，远程/动态为占位 |
+| **网络工具** | 端口转发（本地/远程/SOCKS5）、本机/SSH 端口扫描、SSH 远程 tcpdump 抓包（实时摘要 + pcap 落盘）；本地转发已实现，远程/动态为占位 |
 | **MySQL 数据库** | SQL 控制台、表结构浏览、表格化结果展示；支持**直连**与**经 SSH 隧道**两种连接方式；只读/读写模式切换 |
 | **AI 智能助手** | BYOK 多模型；流式响应；**智能体模式**——AI 可实际操作 SSH 执行命令、操作 MySQL 执行 SQL（人确认后执行） |
 
@@ -80,6 +80,8 @@ x-term/
 │   │   │   ├── client.rs  session.rs  sftp.rs  tunnel.rs
 │   │   ├── file_backend/       # 统一文件后端（S3 / FTP / FTPS / SMB / NFS）
 │   │   │   ├── mod.rs  s3.rs  ftp.rs  smb.rs  nfs.rs
+│   │   ├── network/            # 网络工具（端口扫描 / 远程抓包 / pcap 解析）
+│   │   │   ├── mod.rs  scan.rs  capture.rs  pcap.rs  ssh_exec.rs
 │   │   ├── storage/            # 持久化（SQLite + JSON + 加密）
 │   │   │   ├── db.rs  sessions_repo.rs  history_repo.rs
 │   │   │   ├── json_store.rs  secure.rs
@@ -163,7 +165,7 @@ pnpm build        # 类型检查 + 打包到 dist/
 3. **连接**：单击会话节点 → 自动打开终端 tab。
 4. **文件传输**：顶部导航切到"文件"，选 SSH 会话（SFTP）或文件账号（FTP/FTPS/SMB/NFS/S3）→ 连接 → 双栏浏览传输。文件账号在页面顶部"新建账号"中按协议创建。
 5. **MySQL**：导航到"SQL"，新建 DB profile（主机/端口/用户/密码；可选 SSH 隧道）→ 连接 → 写 SQL 执行，或点左侧表名快速 SELECT。
-6. **端口转发**：导航到"转发"，新建规则（本地/远程/动态）→ 启动。
+6. **网络**：导航到"网络"，三个 Tab——端口转发（本地/远程/动态）、端口扫描（本机或经 SSH 会话）、抓包（SSH 远程 tcpdump，实时摘要 + 本地 pcap）。
 7. **AI 助手**：右侧折叠条点击展开，先到"设置 → AI 助手"配置 provider 与 API Key。
    - **对话/翻译/诊断/解释模式**：纯问答。
    - **智能体模式**：让 AI 实际操作。先连接一个终端（和/或 MySQL），切到"智能体"模式，描述任务（如"看看磁盘满没满""找出最大的 5 张表"）。AI 提出要执行的命令/SQL，你点"执行"确认后它真正调用，再根据结果继续。

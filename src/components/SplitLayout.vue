@@ -3,12 +3,13 @@
  * 分屏布局骨架（递归渲染分屏树）。
  *
  * 只负责**布局几何**：分支节点按方向 flex 二分 + 可拖拽分隔条；叶子节点
- * 渲染为空盒子（data-split-leaf 标记窗格 id）。真正的终端窗格实例由父级
- * SplitArea 以「稳定挂载 + 几何同步」方式叠放在骨架之上——布局树增删/塌缩
- * 不会卸载任何 TerminalPane（scrollback 不丢）。
+ * 渲染为空盒子（data-split-leaf 标记叶子 id）。真正的终端窗格 / 工作区
+ * 面板实例由父级以「稳定挂载 + 几何同步」方式叠放在骨架之上——布局树
+ * 增删/塌缩不会卸载任何终端内容（scrollback 不丢）。
  *
- * 最大化（zoomId）时：包含目标窗格的分支只保留对应孩子占满空间，其余
- * 孩子与分隔条隐藏（display:none，窗格仍挂载、持续接收数据）。
+ * 叶子 id 由调用方解释：终端页签内为窗格 id，工作区为页签 id。
+ * 最大化（zoomId）时：包含目标叶子的分支只保留对应孩子占满空间，其余
+ * 孩子与分隔条隐藏（display:none，内容仍挂载、持续接收数据）。
  */
 import { onBeforeUnmount, ref } from "vue";
 import type { SplitBranchNode, SplitNode } from "@/utils/splitLayout";
@@ -18,16 +19,16 @@ defineOptions({ name: "SplitLayout" });
 
 const props = defineProps<{
   node: SplitNode;
-  /** 最大化中的窗格 id（null = 正常布局）。 */
+  /** 最大化中的叶子 id（null = 正常布局）。 */
   zoomId?: string | null;
 }>();
 const emit = defineEmits<{
   (e: "ratio-change", node: SplitBranchNode, ratio: number): void;
 }>();
 
-// 叶子窗格以具名插槽下发 paneId（递归组件自引用时插槽类型可自解析）。
+// 叶子以具名插槽下发 leafId（递归组件自引用时插槽类型可自解析）。
 defineSlots<{
-  leaf(props: { paneId: string }): unknown;
+  leaf(props: { leafId: string }): unknown;
 }>();
 
 const branchEl = ref<HTMLElement | null>(null);
@@ -88,8 +89,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="node.type === 'leaf'" class="split-leaf" :data-split-leaf="node.paneId">
-    <slot name="leaf" :pane-id="node.paneId" />
+  <div v-if="node.type === 'leaf'" class="split-leaf" :data-split-leaf="node.id">
+    <slot name="leaf" :leaf-id="node.id" />
   </div>
   <div v-else ref="branchEl" class="split-branch" :class="node.dir">
     <div class="split-child" :style="childStyle(0)">

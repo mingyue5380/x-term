@@ -29,7 +29,7 @@ X-Term 是一款面向运维工程师和开发者的 **现代化桌面运维客�
 | **文件传输 · 本地远程双栏**<br>![文件传输](docs/screenshots/05-sftp.png) | **MySQL · 控制台与结果表格**<br>![MySQL 控制台](docs/screenshots/06-sql.png) |
 | **MCP 服务端 · 配置与执行日志**<br>![MCP 服务端](docs/screenshots/07-mcp.png) | **服务器监控 · 实时指标**<br>![服务器监控](docs/screenshots/03-monitor.png) |
 
-更多界面截图（外部 AI 调用审批、端口转发、对象存储、密钥保险库、MFA、远程桌面、设置与更新）见 [`docs/screenshots/`](docs/screenshots/)。
+更多界面截图（外部 AI 调用审批、网络工具、对象存储、密钥保险库、MFA、远程桌面、设置与更新）见 [`docs/screenshots/`](docs/screenshots/)。
 
 ---
 
@@ -101,9 +101,13 @@ S3 及兼容对象存储（AWS S3 / MinIO / COS / OSS 等，SigV4 认证）双�
 
 统一的密钥保险库，密码 / 私钥加密存储（AES-256-GCM），主密码保护。支持添加、查看、重命名、删除。
 
-### 端口转发
+### 网络工具（端口转发 / 扫描 / 抓包）
 
-本地转发（-L）、远程转发（-R）、动态 SOCKS5（-D），规则持久化、按需启停。
+「网络」页集中了三类工具：
+
+- **端口转发**：本地转发（-L）、远程转发（-R）、动态 SOCKS5（-D），规则持久化、按需启停。
+- **端口扫描**：本机 TCP 扫描，或经所选 SSH 会话在服务器侧扫描（优先 nmap，回退 python3）；实时进度与开放端口结果。
+- **远程抓包**：SSH 远程 `tcpdump` 流式抓包，实时显示报文摘要并把原始 pcap 保存到本地；支持 `sudo`（密码仅本次使用，不落盘）。
 
 ### 应用自更新（关于页）
 

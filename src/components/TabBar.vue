@@ -7,8 +7,8 @@
   - Ctrl 序号提示（前 9 个 tab 显示序号）
   - 连接状态圆点（connecting 黄 / disconnected 红 / 正常绿）
   - 滚轮纵向转横向滚动
-  - HTML5 拖拽排序（过半即换位，通过 move 事件交给 store 执行）；
-    dragStart/dragEnd 事件供终端页把页签拖到内容区做分屏
+  - Pointer Events 标签拖拽（自绘跟随浮层）：标签栏内显示插入线并排序；
+    拖到内容区时通过 dragStart/dragMove/contentDrop/dragEnd 事件由父级做分屏
   - 右键菜单（复制/复制 SSH 通道/重命名/断开连接/关闭/关闭其他/关闭全部/
     断开时显示重新连接），带视口钳制（窗口右/下边缘右键时菜单不会被裁掉）
     与统一 z-index。
@@ -50,6 +50,8 @@ export interface TabBarItem {
   /** 是否可在右键菜单中"连接"（存在已断开的终端窗格；覆盖层关闭后的
    *  统一重连入口）。桌面页签不设置，按 disconnected 显示"重新连接"。 */
   connectable?: boolean;
+  /** 是否正在工作区分屏中同屏显示（非活动页签也可同时可见）。 */
+  inSplit?: boolean;
 }
 
 const props = defineProps<{
@@ -69,6 +71,10 @@ const emit = defineEmits<{
   move: [from: string, to: string, before: boolean];
   /** 开始拖拽某个页签（Workspace 用于终端区域的分屏落点判定）。 */
   dragStart: [key: string];
+  /** 拖拽中指针移动（client 坐标；overOwnStrip 表示在本标签条上排序）。 */
+  dragMove: [key: string, x: number, y: number, overOwnStrip: boolean];
+  /** 在标签条之外松手（终端页据此判断是否落入分屏区域）。 */
+  contentDrop: [key: string, x: number, y: number];
   /** 拖拽结束/取消（清除分屏落点预览）。 */
   dragEnd: [];
   /** 右键菜单命令（作用于右键的 tab）。 */
@@ -109,42 +115,200 @@ function onWheel(e: WheelEvent) {
   el.scrollLeft += e.deltaY;
 }
 
-// --- 拖拽排序（HTML5 DnD，dragover 时按过半即换位） -------------------------
+// --- 拖拽（Pointer Events） --------------------------------------------------
+// HTML5 DnD 在 Tauri/WebView2 下会被原生文件拖放干扰（拖拽影像不稳定、
+// 光标可能变成"禁止"），这里与参考实现一致，改用 Pointer Events：
+// - 自绘跟随指针的标签浮层；
+// - 拖动经过标签条时显示插入位置、松手排序；
+// - 拖动到标签条外时把坐标交给父级（终端页据此计算分屏落点）。
 
 const dragKey = ref<string | null>(null);
+/** 拖动经过本标签条时的插入位置：画在 beforeKey 标签左侧，或整条末尾。 */
+const dropBeforeKey = ref<string | null>(null);
+const dropAtEnd = ref(false);
+const overStrip = ref(false);
+const stripRef = ref<HTMLElement | null>(null);
 
-function onDragStart(e: DragEvent, key: string) {
-  dragKey.value = key;
-  emit("dragStart", key);
-  if (e.dataTransfer) {
-    e.dataTransfer.effectAllowed = "move";
-    // 自定义类型供终端内容区识别"页签拖拽"（dragover 阶段读不到数据，
-    // 内容区主要靠 dragStart 事件同步的 key 判断，这里是 drop 兜底）。
-    try {
-      e.dataTransfer.setData("application/x-x-term-tab", key);
-    } catch {
-      /* 个别 webview 拒绝自定义 MIME：不影响排序与 dragStart 同步的 key */
+interface PointerDragState {
+  key: string;
+  startX: number;
+  startY: number;
+  active: boolean;
+}
+
+interface StripDropTarget {
+  over: boolean;
+  beforeKey: string | null;
+  atEnd: boolean;
+  lastKey: string | null;
+}
+
+let dragPointer: PointerDragState | null = null;
+/** 跟随指针的标签浮层（body 下 fixed 定位，pointer-events:none）。 */
+let ghostEl: HTMLElement | null = null;
+
+/** 克隆当前标签作为拖拽浮层（去掉关闭按钮，保留标题/序号/状态点）。 */
+function makeDragGhost(key: string): HTMLElement | null {
+  const el = Array.from(stripRef.value?.querySelectorAll<HTMLElement>(".tab") ?? []).find(
+    (t) => t.dataset.tabKey === key,
+  );
+  if (!el) return null;
+  const rect = el.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
+  const ghost = el.cloneNode(true) as HTMLElement;
+  ghost.classList.remove("dragging");
+  ghost.classList.add("tab-drag-ghost");
+  ghost.querySelector(".close")?.remove();
+  ghost.style.position = "fixed";
+  ghost.style.left = "0";
+  ghost.style.top = "0";
+  ghost.style.width = `${rect.width}px`;
+  ghost.style.height = `${rect.height}px`;
+  ghost.style.boxSizing = "border-box";
+  ghost.style.margin = "0";
+  ghost.style.pointerEvents = "none";
+  ghost.style.willChange = "transform";
+  ghost.setAttribute("aria-hidden", "true");
+  document.body.appendChild(ghost);
+  return ghost;
+}
+
+function positionGhost(x: number, y: number) {
+  if (!ghostEl) return;
+  ghostEl.style.transform = `translate3d(${x + 14}px, ${y + 12}px, 0)`;
+}
+
+/** 指针是否在本标签条上；是则计算插入位置（排除拖拽源）。 */
+function resolveStripTarget(x: number, y: number, sourceKey: string): StripDropTarget {
+  const strip = stripRef.value;
+  const el = document.elementFromPoint(x, y) as HTMLElement | null;
+  if (!strip || !el || !strip.contains(el)) {
+    return { over: false, beforeKey: null, atEnd: false, lastKey: null };
+  }
+  const others = Array.from(strip.querySelectorAll<HTMLElement>(".tab")).filter(
+    (t) => t.dataset.tabKey !== sourceKey,
+  );
+  let index = 0;
+  for (const t of others) {
+    const r = t.getBoundingClientRect();
+    if (x > r.left + r.width / 2) index += 1;
+    else break;
+  }
+  return {
+    over: true,
+    beforeKey: others[index]?.dataset.tabKey ?? null,
+    atEnd: index >= others.length,
+    lastKey: others[others.length - 1]?.dataset.tabKey ?? null,
+  };
+}
+
+function clearStripDrop() {
+  dropBeforeKey.value = null;
+  dropAtEnd.value = false;
+  overStrip.value = false;
+}
+
+function cleanupDrag() {
+  const notified = dragKey.value !== null;
+  ghostEl?.remove();
+  ghostEl = null;
+  document.body.classList.remove("tab-dragging");
+  dragPointer = null;
+  dragKey.value = null;
+  clearStripDrop();
+  // 只在真正进入过拖拽时通知（普通点击不发 dragStart/dragEnd）。
+  if (notified) emit("dragEnd");
+}
+
+function abortDrag() {
+  if (!dragPointer) return;
+  cleanupDrag();
+}
+
+function onTabPointerDown(e: PointerEvent, tab: TabBarItem) {
+  if (e.button !== 0) return;
+  // 关闭按钮按下不启动拖拽（点击关闭照常）。
+  if ((e.target as HTMLElement).closest(".close")) return;
+  // 打开中的右键菜单先收起，避免拖拽落点被菜单遮挡/误判。
+  closeMenu();
+  // 捕获指针：拖出标签条甚至窗口仍能收到 move/up；失败时靠 window 监听兜底。
+  try {
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+  } catch {
+    /* 个别环境不支持指针捕获 */
+  }
+  dragPointer = {
+    key: tab.key,
+    startX: e.clientX,
+    startY: e.clientY,
+    active: false,
+  };
+}
+
+function onWindowPointerMove(e: PointerEvent) {
+  const d = dragPointer;
+  if (!d) return;
+  if (!d.active) {
+    const dx = e.clientX - d.startX;
+    const dy = e.clientY - d.startY;
+    // 移动 5px 后才进入拖拽，保留普通点击。
+    if (dx * dx + dy * dy < 25) return;
+    d.active = true;
+    dragKey.value = d.key;
+    ghostEl = makeDragGhost(d.key);
+    positionGhost(e.clientX, e.clientY);
+    document.body.classList.add("tab-dragging");
+    emit("dragStart", d.key);
+  }
+  e.preventDefault();
+  positionGhost(e.clientX, e.clientY);
+  const t = resolveStripTarget(e.clientX, e.clientY, d.key);
+  overStrip.value = t.over;
+  dropBeforeKey.value = t.beforeKey;
+  dropAtEnd.value = t.atEnd;
+  emit("dragMove", d.key, e.clientX, e.clientY, t.over);
+}
+
+function finishPointerDrag(e: PointerEvent, dropped: boolean) {
+  const d = dragPointer;
+  if (!d) return;
+  const active = d.active;
+  const target = active ? resolveStripTarget(e.clientX, e.clientY, d.key) : null;
+  try {
+    if (active && dropped) {
+      if (target?.over) {
+        // 标签条内：排序（插到 beforeKey 之前，或整条末尾）。
+        if (target.beforeKey) emit("move", d.key, target.beforeKey, true);
+        else if (target.lastKey) emit("move", d.key, target.lastKey, false);
+      } else {
+        // 标签条外：交给终端页判断是否落入分屏区域并执行移动。
+        emit("contentDrop", d.key, e.clientX, e.clientY);
+      }
     }
-    e.dataTransfer.setData("text/plain", key);
+  } finally {
+    // 无论父级处理是否抛错，都清理浮层/光标/拖拽状态。
+    cleanupDrag();
   }
 }
 
-function onDragOver(e: DragEvent, targetKey: string) {
-  const from = dragKey.value;
-  if (!from || from === targetKey) return;
-  e.preventDefault();
-  if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
-  const el = e.currentTarget as HTMLElement;
-  // offsetX 相对 e.target（tab 内的 dot/标题等子元素，各自左缘重新计数），
-  // 与整个 tab 的宽度比会判错方向；统一换算到 tab 自身的坐标空间。
-  const rect = el.getBoundingClientRect();
-  const before = e.clientX - rect.left < rect.width / 2;
-  emit("move", from, targetKey, before);
+function onWindowPointerUp(e: PointerEvent) {
+  if (!dragPointer) return;
+  finishPointerDrag(e, true);
 }
 
-function onDragEnd() {
-  dragKey.value = null;
-  emit("dragEnd");
+function onWindowPointerCancel() {
+  abortDrag();
+}
+
+function onWindowBlur() {
+  abortDrag();
+}
+
+/** Esc 取消拖拽（捕获阶段，优先于终端/菜单的 Esc 处理）。 */
+function onDragKeydown(e: KeyboardEvent) {
+  if (e.key !== "Escape" || !dragPointer) return;
+  e.preventDefault();
+  abortDrag();
 }
 
 // --- 右键菜单（视口钳制 + 统一 z-index） -------------------------------------
@@ -207,26 +371,56 @@ function onWindowKeydown(e: KeyboardEvent) {
 onMounted(() => {
   window.addEventListener("click", onWindowClick);
   window.addEventListener("keydown", onWindowKeydown);
+  window.addEventListener("keydown", onDragKeydown, true);
+  // passive:false：拖拽中 preventDefault，避免拖过文本/输入框时选中文本。
+  window.addEventListener("pointermove", onWindowPointerMove, { passive: false });
+  window.addEventListener("pointerup", onWindowPointerUp);
+  window.addEventListener("pointercancel", onWindowPointerCancel);
+  window.addEventListener("blur", onWindowBlur);
 });
 onBeforeUnmount(() => {
   window.removeEventListener("click", onWindowClick);
   window.removeEventListener("keydown", onWindowKeydown);
+  window.removeEventListener("keydown", onDragKeydown, true);
+  window.removeEventListener("pointermove", onWindowPointerMove);
+  window.removeEventListener("pointerup", onWindowPointerUp);
+  window.removeEventListener("pointercancel", onWindowPointerCancel);
+  window.removeEventListener("blur", onWindowBlur);
+  // 拖拽中组件被卸载（切页/关窗）：清理浮层与 body 光标类。
+  dragPointer = null;
+  ghostEl?.remove();
+  ghostEl = null;
+  dragKey.value = null;
+  clearStripDrop();
+  document.body.classList.remove("tab-dragging");
 });
 
 defineExpose({ closeMenu });
 </script>
 
 <template>
-  <div class="tabs-scroll" role="tablist" @wheel="onWheel">
+  <div
+    ref="stripRef"
+    class="tabs-scroll"
+    role="tablist"
+    :class="{ 'drop-active': overStrip }"
+    @wheel="onWheel"
+  >
     <div
       v-for="(tab, i) in props.tabs"
       :key="tab.key"
       class="tab"
-      :class="{ active: tab.key === props.activeKey, dragging: dragKey === tab.key }"
+      :class="{
+        active: tab.key === props.activeKey,
+        dragging: dragKey === tab.key,
+        'in-split': tab.inSplit && tab.key !== props.activeKey,
+        'drop-before': dropBeforeKey === tab.key,
+        'drop-after': dropAtEnd && i === props.tabs.length - 1,
+      }"
+      :data-tab-key="tab.key"
       role="tab"
       :aria-selected="tab.key === props.activeKey"
       tabindex="0"
-      draggable="true"
       :title="tab.title"
       @click="onSelect(tab)"
       @keydown.enter.prevent="onSelect(tab)"
@@ -234,9 +428,7 @@ defineExpose({ closeMenu });
       @auxclick="(e: MouseEvent) => onAuxClick(tab, e)"
       @mousedown.middle.prevent
       @contextmenu.prevent="(e: MouseEvent) => onContextMenu(tab, e)"
-      @dragstart="(e: DragEvent) => onDragStart(e, tab.key)"
-      @dragover="(e: DragEvent) => onDragOver(e, tab.key)"
-      @dragend="onDragEnd"
+      @pointerdown="(e: PointerEvent) => onTabPointerDown(e, tab)"
     >
       <StatusDot
         v-if="!tab.hideDot"
@@ -451,9 +643,62 @@ defineExpose({ closeMenu });
   font-size: 12px;
   flex-shrink: 0;
 }
-/* 拖拽中的 tab 半透明提示 */
+/* 拖拽中的 tab 半透明提示（源位置） */
 .tab.dragging {
-  opacity: 0.5;
+  opacity: 0.4;
+}
+/* 分屏中可见但非活动的页签：底部细线提示它正显示在另一个分屏面板 */
+.tab.in-split {
+  box-shadow: inset 0 -2px 0 var(--el-color-primary-light-5);
+}
+/* 拖动经过标签条：整条轻微高亮，提示松手可排序 */
+.tabs-scroll.drop-active {
+  border-radius: var(--app-radius-sm);
+  background: var(--el-color-primary-light-9);
+}
+/* 插入位置指示线（beforeKey 左侧 / 整条末尾） */
+.tab.drop-before::before,
+.tab.drop-after::before {
+  content: "";
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--el-color-primary);
+  box-shadow: 0 0 8px var(--el-color-primary-light-5);
+}
+.tab.drop-before::before {
+  left: 0;
+}
+.tab.drop-after::before {
+  right: 0;
+}
+/* 跟随指针的标签浮层：DOM 克隆 + transform 跟随，不依赖浏览器 drag image */
+.tab-drag-ghost {
+  position: fixed;
+  top: 0;
+  left: 0;
+  background: var(--el-bg-color-overlay) !important;
+  border: 1px solid var(--el-color-primary-light-5);
+  border-radius: var(--app-radius-sm);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.28);
+  color: var(--el-text-color-primary);
+  opacity: 1 !important;
+  pointer-events: none;
+  will-change: transform;
+  z-index: 9999;
+}
+/* 源标签的激活顶部高光线不在浮层里显示 */
+.tab-drag-ghost::after {
+  display: none;
+}
+/* 拖拽期间统一抓取光标，避免经过不可放置区域时出现"禁止"标志 */
+:global(body.tab-dragging),
+:global(body.tab-dragging *) {
+  cursor: grabbing !important;
+  user-select: none;
+  -webkit-user-select: none;
 }
 /* 关闭按钮：悬浮/激活时才显示（Chrome/VS Code 惯例），悬停红色警示 */
 .tab .close {

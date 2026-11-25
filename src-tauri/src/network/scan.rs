@@ -190,16 +190,20 @@ where
     (results, cancelled)
 }
 
-/// 解析主机（IP 直接使用；域名交给系统解析，取第一个地址）。
+/// 解析主机（IP 直接使用；域名交给系统解析，优先 IPv4，避免双栈主机只扫到
+/// 不可达的 IPv6 地址）。
 async fn resolve_host(host: &str) -> AppResult<IpAddr> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(ip);
     }
-    let mut addrs = tokio::net::lookup_host((host, 0))
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, 0))
         .await
-        .map_err(|e| AppError::Storage(format!("解析主机 `{}` 失败: {}", host, e)))?;
+        .map_err(|e| AppError::Storage(format!("解析主机 `{}` 失败: {}", host, e)))?
+        .collect();
     addrs
-        .next()
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first())
         .map(|addr| addr.ip())
         .ok_or_else(|| AppError::Storage(format!("主机 `{}` 没有可用地址", host)))
 }
@@ -306,15 +310,21 @@ fn parse_nmap_output(stdout: &[u8], stderr: &str, requested: &[u16]) -> AppResul
     let text = String::from_utf8_lossy(stdout);
     let wanted: std::collections::HashSet<u16> = requested.iter().copied().collect();
     let mut found: HashMap<u16, String> = HashMap::new();
-    let mut ignored_filtered = false;
+    // nmap 把未逐条列出的端口汇总为 `Ignored State: filtered (N)` / closed。
+    let mut ignored_state: Option<String> = None;
     let mut host_down = false;
 
     for line in text.lines() {
         if line.contains("Status: Down") {
             host_down = true;
         }
-        if line.contains("Ignored State: filtered") {
-            ignored_filtered = true;
+        if let Some(idx) = line.find("Ignored State: ") {
+            let rest = &line[idx + "Ignored State: ".len()..];
+            if let Some(state) = rest.split_whitespace().next() {
+                if !state.is_empty() {
+                    ignored_state = Some(normalize_nmap_state(state));
+                }
+            }
         }
         let Some(idx) = line.find("Ports: ") else {
             continue;
@@ -344,24 +354,25 @@ fn parse_nmap_output(stdout: &[u8], stderr: &str, requested: &[u16]) -> AppResul
                 "目标主机不可达（nmap Status: Down）".into(),
             ));
         }
-        let stderr = stderr.trim();
-        return Err(AppError::Storage(if stderr.is_empty() {
-            "nmap 未返回端口结果".to_string()
-        } else {
-            format!("nmap 扫描失败: {}", stderr)
-        }));
+        // 所有端口都被 nmap 汇总为 filtered 时没有 Ports 明细，仍应返回结果。
+        if ignored_state.is_none() {
+            let stderr = stderr.trim();
+            return Err(AppError::Storage(if stderr.is_empty() {
+                "nmap 未返回端口结果".to_string()
+            } else {
+                format!("nmap 扫描失败: {}", stderr)
+            }));
+        }
     }
 
+    let missing_state = ignored_state.unwrap_or_else(|| "closed".to_string());
     let mut results: Vec<ScanResult> = requested
         .iter()
         .map(|&port| {
-            let state = found.get(&port).cloned().unwrap_or_else(|| {
-                if ignored_filtered {
-                    "filtered".to_string()
-                } else {
-                    "closed".to_string()
-                }
-            });
+            let state = found
+                .get(&port)
+                .cloned()
+                .unwrap_or_else(|| missing_state.clone());
             ScanResult {
                 host: String::new(),
                 port,
@@ -463,18 +474,20 @@ for part in sys.argv[2].split(","):
     else:
         ports.append(int(part))
 timeout=float(sys.argv[3])/1000.0
+try:
+    socket.getaddrinfo(host,None)
+except OSError as e:
+    sys.stderr.write("DNS_ERROR "+str(e)+"\n")
+    sys.exit(1)
 def check(p):
-    s=socket.socket()
-    s.settimeout(timeout)
     try:
-        s.connect((host,p))
+        s=socket.create_connection((host,p),timeout)
+        s.close()
         return str(p)+" open"
     except socket.timeout:
         return str(p)+" filtered"
     except OSError:
         return str(p)+" closed"
-    finally:
-        s.close()
 with concurrent.futures.ThreadPoolExecutor(max_workers=100) as ex:
     for r in ex.map(check,ports):
         print(r)
@@ -510,6 +523,14 @@ mod tests {
         let stdout = b"Host: 10.0.0.5 ()\tStatus: Down\n";
         let err = parse_nmap_output(stdout, "", &[22]).unwrap_err();
         assert!(err.to_string().contains("不可达"));
+    }
+
+    #[test]
+    fn nmap_all_filtered_returns_ports() {
+        let stdout = b"Host: 10.0.0.5 ()\tStatus: Up\tPorts: \tIgnored State: filtered (3)\n";
+        let results = parse_nmap_output(stdout, "", &[22, 80, 443]).unwrap();
+        assert_eq!(results.len(), 3);
+        assert!(results.iter().all(|r| r.state == "filtered"));
     }
 
     #[tokio::test]

@@ -801,6 +801,19 @@ const structureVisibleModel = computed({
 const activeLastResult = computed(() => activeState.value?.console.lastResult.value ?? null);
 const activeExecuting = computed(() => activeState.value?.console.executing.value ?? false);
 const activeHistory = computed(() => activeState.value?.console.history.value ?? []);
+/**
+ * 可发送给 AI 的 SQL：优先当前输入（命令行取 cliInput / 代码模式取编辑器），
+ * 输入为空时回退到最近一次执行过的 SQL——命令行执行后输入框会被清空，
+ * 此时用户往往正想优化/解释刚跑过的语句。
+ */
+const activeAiSql = computed(() => {
+  const s = activeState.value;
+  if (!s) return "";
+  const current = (
+    s.editorMode.value === "console" ? s.cliInput.value : s.sqlText.value
+  ).trim();
+  return current || (activeHistory.value[0]?.sql ?? "").trim();
+});
 const activeSelectedTable = computed(
   () => activeState.value?.console.selectedTable.value ?? null,
 );
@@ -908,6 +921,9 @@ const tabMenu = ref<{ x: number; y: number; tab: DbTab | null }>({ x: 0, y: 0, t
 /** 右键菜单根元素（键盘导航用）。 */
 const tabMenuEl = ref<HTMLElement | null>(null);
 
+/** 使用指南弹窗（顶部「更多」菜单入口，替代原悬浮 popover）。 */
+const helpVisible = ref(false);
+
 function openTabMenu(tab: DbTab, e: MouseEvent) {
   tabMenu.value = { x: e.clientX, y: e.clientY, tab };
   void focusFirst();
@@ -937,9 +953,28 @@ function onTabMenuCommand(cmd: "close" | "closeOthers" | "closeAll") {
   }
 }
 
-/** 工具栏"断开"：关闭当前标签。 */
-async function closeActiveTab() {
-  if (db.activeTabId) await db.closeTab(db.activeTabId);
+/**
+ * 顶部「更多」菜单：清屏 / AI 优化 / AI 解释 / 历史 / 使用指南。
+ * 高频操作（命令行/代码切换、表结构、只读/读写）留在主栏，低频工具收纳。
+ */
+function onMoreCommand(cmd: string) {
+  switch (cmd) {
+    case "clear":
+      activeState.value?.console.clear();
+      break;
+    case "ai-optimize":
+      aiOptimize();
+      break;
+    case "ai-explain":
+      aiExplain();
+      break;
+    case "history":
+      historyDrawerModel.value = true;
+      break;
+    case "guide":
+      helpVisible.value = true;
+      break;
+  }
 }
 
 // 左侧数据库树宽度（可拖拽调整）与收起状态（收起后编辑区占满全宽）。
@@ -1161,10 +1196,11 @@ function exportJson() {
 }
 
 // --- AI 集成 ----------------------------------------------------------------
+/** 取当前可优化的 SQL（命令行输入/代码编辑器/最近执行，见 activeAiSql）。 */
 function requireSql(): string | null {
-  const sql = activeState.value?.sqlText.value.trim() ?? "";
+  const sql = activeAiSql.value;
   if (!sql) {
-    ElMessage.warning("请先输入 SQL");
+    ElMessage.warning("请先输入或执行一条 SQL");
     return null;
   }
   return sql;
@@ -1392,8 +1428,9 @@ onBeforeUnmount(() => {
       </el-dropdown>
 
       <div class="main-bar-right">
-        <!-- 命令行模式：模式切换 + 表结构 + 图标操作并入本行 -->
-        <template v-if="activeState && activeState.editorMode.value === 'console'">
+        <!-- 模式切换 + 表结构在两种模式下都固定在顶栏，避免切到代码模式时
+             控件"跳到"编辑区第二行；代码专属的执行/清空才放在编辑区工具行。 -->
+        <template v-if="activeState">
           <el-radio-group v-model="editorModeModel" size="small">
             <el-radio-button value="console">命令行</el-radio-button>
             <el-radio-button value="code">代码</el-radio-button>
@@ -1409,48 +1446,35 @@ onBeforeUnmount(() => {
               表结构
             </el-button>
           </el-tooltip>
-          <el-divider direction="vertical" />
-          <el-tooltip content="清屏" placement="bottom">
-            <el-button :icon="'Delete'" size="small" link @click="activeState.console.clear()" />
-          </el-tooltip>
-          <el-tooltip content="AI 优化" placement="bottom">
-            <el-button :icon="'MagicStick'" size="small" link @click="aiOptimize" />
-          </el-tooltip>
-          <el-tooltip content="AI 解释" placement="bottom">
-            <el-button :icon="'View'" size="small" link @click="aiExplain" />
-          </el-tooltip>
-          <el-tooltip content="历史" placement="bottom">
-            <el-button :icon="'Clock'" size="small" link @click="historyDrawerModel = true" />
-          </el-tooltip>
         </template>
 
         <div class="bar-flex" />
 
-        <!-- 断开当前标签 -->
-        <el-tooltip v-if="db.activeTab" content="断开当前标签" placement="bottom">
-          <el-button :icon="'VideoPause'" size="small" type="warning" plain @click="closeActiveTab" />
-        </el-tooltip>
-        <!-- 帮助：悬浮显示使用指南 -->
-        <el-popover placement="bottom-end" :width="380" trigger="hover">
-          <template #reference>
-            <el-button :icon="'QuestionFilled'" size="small" link class="help-btn" title="使用指南" />
+        <!-- 更多：清屏 / AI 优化 / AI 解释 / 历史 / 使用指南 -->
+        <el-dropdown trigger="click" placement="bottom-end" @command="onMoreCommand">
+          <el-button size="small" link title="更多">
+            <el-icon><MoreFilled /></el-icon>
+          </el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="clear" :icon="'Delete'" :disabled="!activeState">
+                清屏
+              </el-dropdown-item>
+              <el-dropdown-item command="ai-optimize" :icon="'MagicStick'" :disabled="!activeAiSql">
+                AI 优化
+              </el-dropdown-item>
+              <el-dropdown-item command="ai-explain" :icon="'View'" :disabled="!activeAiSql">
+                AI 解释
+              </el-dropdown-item>
+              <el-dropdown-item command="history" :icon="'Clock'" :disabled="!activeState">
+                历史
+              </el-dropdown-item>
+              <el-dropdown-item command="guide" :icon="'QuestionFilled'" divided>
+                使用指南
+              </el-dropdown-item>
+            </el-dropdown-menu>
           </template>
-          <div class="help-content">
-            <div class="help-title">SQL 控制台使用指南</div>
-            <ul class="help-list">
-              <li>每个标签绑定一个库：点击左侧<b>库名</b>会打开/切换到该库的标签并自动 <b>USE</b>，之后 SQL 无需带库前缀（如 <b>SELECT * FROM `表名`</b>）</li>
-              <li>点击左侧<b>表名</b>：自动填入 SELECT 模板并加载表结构（当前库的表不带前缀）</li>
-              <li>输入 SQL 后按 <b>Enter</b> 执行，<b>Shift+Enter</b> 换行；执行后语句置顶、结果向下展开</li>
-              <li><b>↑ / ↓</b> 浏览历史命令（↑ 取上一条，↓ 回最新，可循环翻找）</li>
-              <li>顶部<b>标签栏</b>可切换库标签；中键或 × 可关闭标签；<b>+</b> 新建标签</li>
-              <li><b>表结构</b>：查看当前选中表的字段定义</li>
-              <li><b>清屏</b>：清空输出流；<b>AI 优化 / AI 解释</b>：把当前 SQL 发给右侧 AI 助手</li>
-              <li><b>历史</b>：打开查询历史抽屉，点击条目回填执行</li>
-              <li><b>只读模式</b>下写操作（INSERT/UPDATE 等）会被拦截，需切换到读写模式</li>
-              <li>DROP / TRUNCATE 及无 WHERE 的 DELETE 需二次确认后才执行</li>
-            </ul>
-          </div>
-        </el-popover>
+        </el-dropdown>
         <span class="mode-label">模式</span>
         <el-radio-group v-model="readOnlyModel" size="small" :disabled="!db.activeTab">
           <el-radio-button :value="true">只读</el-radio-button>
@@ -1600,38 +1624,9 @@ onBeforeUnmount(() => {
             <el-button type="primary" size="small" :icon="'CaretRight'" :loading="activeExecuting" @click="execute">
               执行
             </el-button>
-            <!-- 模式切换：命令行 / 代码 + 表结构（位于清空左侧） -->
-            <el-radio-group v-model="editorModeModel" size="small">
-              <el-radio-button value="console">命令行</el-radio-button>
-              <el-radio-button value="code">代码</el-radio-button>
-            </el-radio-group>
-            <el-tooltip :content="activeSelectedTable ? `表结构: ${activeSelectedTable}` : '选中表后可查看表结构'" placement="bottom">
-              <el-button
-                size="small"
-                link
-                :icon="'Coin'"
-                :disabled="!activeSelectedTable"
-                @click="showStructure"
-              >
-                表结构
-              </el-button>
-            </el-tooltip>
+            <!-- 代码模式专属操作；模式切换/表结构固定在顶栏 -->
+            <div class="bar-flex" />
             <el-button size="small" :icon="'Delete'" @click="clearSql">清空</el-button>
-            <!-- 辅助操作：从顶部工具栏移到执行行右侧（仅图标） -->
-            <div class="code-toolbar-right">
-              <el-tooltip content="清屏" placement="bottom">
-                <el-button :icon="'Delete'" size="small" link @click="activeState.console.clear()" />
-              </el-tooltip>
-              <el-tooltip content="AI 优化" placement="bottom">
-                <el-button :icon="'MagicStick'" size="small" link @click="aiOptimize" />
-              </el-tooltip>
-              <el-tooltip content="AI 解释" placement="bottom">
-                <el-button :icon="'View'" size="small" link @click="aiExplain" />
-              </el-tooltip>
-              <el-tooltip content="历史" placement="bottom">
-                <el-button :icon="'Clock'" size="small" link @click="historyDrawerModel = true" />
-              </el-tooltip>
-            </div>
           </div>
           <!-- 复用同一个 CodeMirror 实例：命令行/代码模式共享 sqlEditorRef。
                注意：v-if 切换会销毁重建 DOM，CM 需重新挂载，由 watch 后的 remount 保证。 -->
@@ -1725,6 +1720,23 @@ onBeforeUnmount(() => {
         />
       </el-table>
       <div v-else class="empty-tip">未选择表</div>
+    </el-dialog>
+
+    <!-- 使用指南（顶部「更多」菜单入口） -->
+    <el-dialog v-model="helpVisible" title="SQL 控制台使用指南" width="560px" append-to-body>
+      <div class="help-content">
+        <ul class="help-list">
+          <li>每个标签绑定一个库：点击左侧<b>库名</b>会打开/切换到该库的标签并自动 <b>USE</b>，之后 SQL 无需带库前缀（如 <b>SELECT * FROM `表名`</b>）</li>
+          <li>点击左侧<b>表名</b>：自动填入 SELECT 模板并加载表结构（当前库的表不带前缀）</li>
+          <li>输入 SQL 后按 <b>Enter</b> 执行，<b>Shift+Enter</b> 换行；执行后语句置顶、结果向下展开</li>
+          <li><b>↑ / ↓</b> 浏览历史命令（↑ 取上一条，↓ 回最新，可循环翻找）</li>
+          <li>顶部<b>标签栏</b>可切换库标签；中键或 × 可关闭标签；<b>+</b> 新建标签</li>
+          <li><b>表结构</b>：查看当前选中表的字段定义</li>
+          <li><b>更多菜单</b>：清屏、AI 优化 / AI 解释（当前输入或最近执行的 SQL）、查询历史与使用指南</li>
+          <li><b>只读模式</b>下写操作（INSERT/UPDATE 等）会被拦截，需切换到读写模式</li>
+          <li>DROP / TRUNCATE 及无 WHERE 的 DELETE 需二次确认后才执行</li>
+        </ul>
+      </div>
     </el-dialog>
   </div>
 </template>
@@ -2106,18 +2118,10 @@ onBeforeUnmount(() => {
   font-family: var(--app-font-mono);
   font-size: 13px;
 }
-/* 帮助浮层内容 */
+/* 使用指南内容（「更多」菜单弹窗） */
 .help-content {
   font-size: 12px;
   line-height: 1.7;
-}
-.help-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--el-text-color-primary);
-  margin-bottom: 6px;
-  padding-bottom: 6px;
-  border-bottom: 1px solid var(--el-border-color-lighter);
 }
 .help-list {
   margin: 0;
@@ -2249,13 +2253,6 @@ onBeforeUnmount(() => {
   border-bottom: 1px solid var(--el-border-color-lighter);
   background: var(--el-bg-color-overlay);
   flex-shrink: 0;
-}
-/* 执行行右侧辅助按钮组（清屏 / AI 优化 / AI 解释 / 历史） */
-.code-toolbar-right {
-  margin-left: auto;
-  display: flex;
-  align-items: center;
-  gap: 2px;
 }
 .code-editor {
   height: 220px;

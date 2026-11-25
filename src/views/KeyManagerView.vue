@@ -3,7 +3,7 @@
   凭据加密存储于保险库，列表只读 DB 的 kind 列（不解密）。
 -->
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import {
   credentialList,
@@ -17,12 +17,23 @@ import {
   type SshKeyGenerateInput,
   type GeneratedKeyInfo,
 } from "@/api/vault";
-import PageHeader from "@/components/PageHeader.vue";
 
 defineOptions({ name: "KeyManagerView" });
 
 const list = ref<CredentialView[]>([]);
 const loading = ref(false);
+
+/** 列表搜索：按名称/类型过滤（本地过滤，凭据已解密不进列表）。 */
+const query = ref("");
+const filteredList = computed(() => {
+  const q = query.value.trim().toLowerCase();
+  if (!q) return list.value;
+  return list.value.filter(
+    (c) =>
+      c.name.toLowerCase().includes(q) ||
+      kindLabel(c.kind).toLowerCase().includes(q),
+  );
+});
 
 // 添加/编辑对话框
 const dialogVisible = ref(false);
@@ -208,21 +219,46 @@ onMounted(load);
 
 <template>
   <div class="key-manager">
-    <PageHeader title="密钥管理" icon="Key" subtitle="管理 SSH 密码与私钥凭据">
-      <template #actions>
-        <el-button :icon="'MagicStick'" @click="openGen">生成密钥对</el-button>
-        <el-button type="primary" :icon="'Plus'" @click="openAdd">添加凭据</el-button>
-      </template>
-    </PageHeader>
+    <!-- 单行工具栏：类型切换（凭据页注入）+ 搜索 + 数量 —— 帮助 + 主操作 -->
+    <div class="key-topbar">
+      <slot name="leading" />
+      <el-input
+        v-model="query"
+        class="key-search"
+        clearable
+        placeholder="搜索名称或类型…"
+        :prefix-icon="'Search'"
+      />
+      <span class="key-count">
+        {{ query.trim() ? `匹配 ${filteredList.length} 条` : `共 ${list.length} 条` }}
+      </span>
+      <div class="key-topbar-flex" />
+      <el-popover placement="bottom-end" :width="420" trigger="hover">
+        <template #reference>
+          <el-button link :icon="'QuestionFilled'" title="帮助">
+            帮助
+          </el-button>
+        </template>
+        <div class="help-content">
+          <div class="help-title">凭据安全说明</div>
+          <p class="help-text">
+            所有凭据（密码、私钥）经主密码派生密钥 AES-256-GCM 加密后存储，
+            运行时解密。列表不显示明文，需手动点「查看」。
+          </p>
+        </div>
+      </el-popover>
+      <el-button :icon="'MagicStick'" @click="openGen">生成密钥对</el-button>
+      <el-button type="primary" :icon="'Plus'" @click="openAdd">添加凭据</el-button>
+    </div>
 
     <div class="key-body">
-      <div class="hint">
-        所有凭据（密码、私钥）经主密码派生密钥 AES-256-GCM 加密后存储，运行时解密。
-        列表不显示明文，需手动点"查看"。
-      </div>
-
       <div class="key-surface surface-card">
-        <el-table :data="list" v-loading="loading" stripe>
+        <el-table
+          :data="filteredList"
+          :empty-text="query.trim() ? '没有匹配的凭据' : '暂无凭据'"
+          v-loading="loading"
+          stripe
+        >
           <el-table-column label="名称" prop="name" min-width="160">
             <template #default="{ row }">
               <el-icon class="kind-icon">
@@ -379,12 +415,44 @@ onMounted(load);
 .key-surface {
   overflow: hidden;
 }
-.hint {
-  max-width: 900px;
+/* 单行工具栏：搜索 + 数量 —— 帮助 + 主操作 */
+.key-topbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  padding: 10px 20px 11px;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+.key-search {
+  width: 260px;
+  max-width: 100%;
+  min-width: 120px;
+}
+.key-count {
+  flex-shrink: 0;
   font-size: 12px;
-  color: var(--el-text-color-secondary);
-  margin-bottom: 12px;
-  line-height: 1.6;
+  color: var(--el-text-color-placeholder);
+}
+.key-topbar-flex {
+  flex: 1;
+}
+/* 帮助浮层内容（凭据安全说明） */
+.help-content {
+  font-size: 12px;
+  line-height: 1.7;
+}
+.help-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+  margin-bottom: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+.help-text {
+  margin: 0;
+  color: var(--el-text-color-regular);
 }
 .kind-icon {
   margin-right: 4px;

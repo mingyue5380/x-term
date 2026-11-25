@@ -219,7 +219,9 @@ pub fn shell_quote(s: &str) -> String {
 // ===========================================================================
 
 /// 远程抓包参数（前端 `network_capture_start` 的 params）。
-#[derive(Debug, Clone, Deserialize)]
+///
+/// 刻意不实现 `Debug`：`sudo_password` 是明文机密，避免误打日志。
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureParams {
     /// saved SSH session id（独立新建连接）。

@@ -13,10 +13,18 @@ const routes: RouteRecordRaw[] = [
       { path: "sftp", redirect: { name: "files" } },
       { path: "files", name: "files", component: () => import("@/views/FileExplorerView.vue") },
       { path: "sql", name: "sql", component: () => import("@/views/SqlConsoleView.vue") },
-      { path: "forward", name: "forward", component: () => import("@/views/ForwardView.vue") },
+      { path: "network", name: "network", component: () => import("@/views/NetworkView.vue") },
+      // 「转发」已升级为「网络」页（端口转发 / 扫描 / 抓包），旧地址重定向保留。
+      { path: "forward", redirect: { name: "network" } },
       { path: "remote", name: "remote", component: () => import("@/views/RemoteDesktopView.vue") },
-      { path: "keys", name: "keys", component: () => import("@/views/KeyManagerView.vue") },
-      { path: "mfa", name: "mfa", component: () => import("@/views/MfaView.vue") },
+      // 密钥管理与 MFA 合并为「凭据」页；旧地址重定向保留（/mfa 直接落到 MFA 标签）。
+      {
+        path: "credentials",
+        name: "credentials",
+        component: () => import("@/views/CredentialsView.vue"),
+      },
+      { path: "keys", redirect: { name: "credentials" } },
+      { path: "mfa", redirect: { name: "credentials", query: { tab: "mfa" } } },
       { path: "mcp", name: "mcp", component: () => import("@/views/McpView.vue") },
       { path: "settings", name: "settings", component: () => import("@/views/Settings.vue") },
     ],

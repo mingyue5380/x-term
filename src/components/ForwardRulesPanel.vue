@@ -478,7 +478,7 @@ onUnmounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 10px 20px 0;
+  padding: 10px 0 0;
   flex-shrink: 0;
 }
 
@@ -491,7 +491,7 @@ onUnmounted(() => {
   flex: 1;
   min-height: 0;
   display: flex;
-  padding: 10px 20px 16px;
+  padding: 10px 0 16px;
 }
 
 .rules-surface {

@@ -13,7 +13,6 @@ import { ElMessage, ElMessageBox } from "element-plus";
 import * as totpApi from "@/api/totp";
 import type { TotpEntry, TotpCode } from "@/api/totp";
 import { useTerminalsStore } from "@/stores/terminals";
-import PageHeader from "@/components/PageHeader.vue";
 import EmptyState from "@/components/EmptyState.vue";
 
 defineOptions({ name: "MfaView" });
@@ -23,6 +22,19 @@ const terminals = useTerminalsStore();
 // --- 列表 -----------------------------------------------------------------
 const entries = ref<TotpEntry[]>([]);
 const loading = ref(false);
+
+/** 列表搜索：按发行方/账号/算法过滤（本地过滤，不触发重新生成码）。 */
+const query = ref("");
+const filteredEntries = computed(() => {
+  const q = query.value.trim().toLowerCase();
+  if (!q) return entries.value;
+  return entries.value.filter(
+    (e) =>
+      e.issuer.toLowerCase().includes(q) ||
+      e.account.toLowerCase().includes(q) ||
+      e.algorithm.toLowerCase().includes(q),
+  );
+});
 /** id -> 当前码（含周期起始时间戳，便于本地倒计时）。 */
 const codes = ref<Map<string, { code: string; codeTs: number; period: number }>>(new Map());
 
@@ -322,17 +334,37 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="mfa-view">
-    <PageHeader
-      title="MFA 验证码"
-      subtitle="TOTP 双因素验证码管理 · 自动填充到终端"
-      icon="Iphone"
-      inline-subtitle
-    >
-      <template #actions>
-        <el-button :icon="'Refresh'" @click="load">刷新</el-button>
-        <el-button type="primary" :icon="'Plus'" @click="openAdd">添加验证码</el-button>
-      </template>
-    </PageHeader>
+    <!-- 单行工具栏：类型切换（凭据页注入）+ 搜索 + 数量 —— 帮助 + 刷新/添加 -->
+    <div class="mfa-topbar">
+      <slot name="leading" />
+      <el-input
+        v-model="query"
+        class="mfa-search"
+        clearable
+        placeholder="搜索发行方、账号或算法…"
+        :prefix-icon="'Search'"
+      />
+      <span class="mfa-count">
+        {{ query.trim() ? `匹配 ${filteredEntries.length} 条` : `共 ${entries.length} 条` }}
+      </span>
+      <div class="mfa-topbar-flex" />
+      <el-popover placement="bottom-end" :width="420" trigger="hover">
+        <template #reference>
+          <el-button link :icon="'QuestionFilled'" title="帮助">
+            帮助
+          </el-button>
+        </template>
+        <div class="help-content">
+          <div class="help-title">MFA 验证码</div>
+          <p class="help-text">TOTP 双因素验证码管理 · 自动填充到终端</p>
+          <p class="help-text">
+            验证码按周期自动刷新；可复制，或填充到当前活动终端（填充后按回车提交）。
+          </p>
+        </div>
+      </el-popover>
+      <el-button :icon="'Refresh'" @click="load">刷新</el-button>
+      <el-button type="primary" :icon="'Plus'" @click="openAdd">添加验证码</el-button>
+    </div>
 
     <!-- 列表 -->
     <div v-loading="loading" class="mfa-list">
@@ -345,8 +377,15 @@ onBeforeUnmount(() => {
       >
         <el-button type="primary" :icon="'Plus'" @click="openAdd">添加验证码</el-button>
       </EmptyState>
+      <EmptyState
+        v-else-if="filteredEntries.length === 0 && !loading"
+        class="mfa-empty"
+        icon="Search"
+        title="没有匹配的 MFA 条目"
+        description="换个关键字试试"
+      />
 
-      <div v-for="e in entries" :key="e.id" class="mfa-card" :class="{ urgent: isUrgent(e) }">
+      <div v-for="e in filteredEntries" :key="e.id" class="mfa-card" :class="{ urgent: isUrgent(e) }">
         <!-- 左：发行方/账号 + 大字号码 -->
         <div class="card-main">
           <div class="card-meta">
@@ -465,6 +504,48 @@ onBeforeUnmount(() => {
   height: 100%;
   overflow: hidden;
   background: var(--el-bg-color-page);
+}
+/* 单行工具栏：搜索 + 数量 —— 帮助 + 刷新/添加 */
+.mfa-topbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  padding: 10px 20px 11px;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+.mfa-search {
+  width: 260px;
+  max-width: 100%;
+  min-width: 120px;
+}
+.mfa-count {
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--el-text-color-placeholder);
+}
+.mfa-topbar-flex {
+  flex: 1;
+}
+/* 帮助浮层内容 */
+.help-content {
+  font-size: 12px;
+  line-height: 1.7;
+}
+.help-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+  margin-bottom: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+.help-text {
+  margin: 0 0 4px;
+  color: var(--el-text-color-regular);
+}
+.help-text:last-child {
+  margin-bottom: 0;
 }
 /* 列表 */
 .mfa-list {
