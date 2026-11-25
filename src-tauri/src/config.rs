@@ -661,6 +661,9 @@ pub struct Settings {
     /// 关闭窗口回到原有行为（有活动会话时确认后退出）。默认 true。
     #[serde(default = "default_close_to_tray")]
     pub close_to_tray: bool,
+    /// Git 配置同步（仓库地址等非机密项；令牌与同步口令另存，见 commands::config_sync）。
+    #[serde(default)]
+    pub config_sync: ConfigSyncSettings,
 }
 
 /// `Default` 与各字段的 serde 默认值保持一致。
@@ -681,6 +684,50 @@ impl Default for Settings {
             recent_session_ids: Vec::new(),
             vault_lock_enabled: default_vault_lock_enabled(),
             close_to_tray: default_close_to_tray(),
+            config_sync: ConfigSyncSettings::default(),
+        }
+    }
+}
+
+/// Git 配置同步设置（随 settings.json 保存）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigSyncSettings {
+    /// Git 仓库地址（https:// 、ssh:// 或 git@ 形式）。空 = 未配置。
+    #[serde(default)]
+    pub repo_url: String,
+    /// 分支名，空 = `main`。
+    #[serde(default)]
+    pub branch: String,
+    /// HTTPS 鉴权方式：`token`（访问令牌）/ `none`（公开仓库或凭据由系统 git 提供）；
+    /// SSH 地址忽略此项（使用系统 ssh 密钥 / agent）。
+    #[serde(default)]
+    pub auth_type: String,
+    /// 提交作者名，空 = `X-Term`。
+    #[serde(default)]
+    pub git_name: String,
+    /// 提交作者邮箱，空 = `x-term@localhost`。
+    #[serde(default)]
+    pub git_email: String,
+    /// 本机名称（出现在提交信息里，便于分辨是哪台设备同步的）。空 = 主机名。
+    #[serde(default)]
+    pub device_name: String,
+    /// 自动同步间隔（分钟），0 = 关闭。
+    #[serde(default)]
+    pub auto_sync_minutes: u32,
+}
+
+/// `Default` 与各字段的 serde 默认值保持一致（见 [`Settings`] 的同名说明）。
+impl Default for ConfigSyncSettings {
+    fn default() -> Self {
+        Self {
+            repo_url: String::new(),
+            branch: String::new(),
+            auth_type: "token".into(),
+            git_name: String::new(),
+            git_email: String::new(),
+            device_name: String::new(),
+            auto_sync_minutes: 0,
         }
     }
 }

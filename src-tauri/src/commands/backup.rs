@@ -23,8 +23,8 @@ use crate::state::AppState;
 use crate::storage::secure::CredentialVault;
 
 /// `settings.json` / `mcp.json` 文件名（位于应用数据目录下）。
-const MCP_CONFIG_FILENAME: &str = "mcp.json";
-const SETTINGS_FILENAME: &str = "settings.json";
+pub(crate) const MCP_CONFIG_FILENAME: &str = "mcp.json";
+pub(crate) const SETTINGS_FILENAME: &str = "settings.json";
 
 // ===========================================================================
 // 导出
@@ -58,6 +58,29 @@ fn backup_export_inner(
     password: &str,
     state: &AppState,
 ) -> AppResult<BackupSummary> {
+    let (mut payload, credentials_skipped, totp_skipped) = collect_payload(state)?;
+    // 备份原样打包 settings.json / mcp.json（整个文件已被备份密码加密）；
+    // 配置同步则会换成剔除本机专属键之后的设置（见 commands::config_sync）。
+    payload.settings = read_json_value(&state.settings_path.join(SETTINGS_FILENAME))?;
+
+    let file = encrypt_payload(&payload, password, env!("CARGO_PKG_VERSION"))?;
+    let content = serde_json::to_string_pretty(&file)?;
+    std::fs::write(path, content)?;
+
+    Ok(BackupSummary {
+        path: path.to_string(),
+        counts: BackupCounts::from_payload(&payload),
+        credentials_skipped,
+        totp_skipped,
+        overwritten: false,
+    })
+}
+
+/// 聚合本机全部用户数据（备份导出与配置同步共用）。
+///
+/// 返回载荷与因保险库未解锁而跳过的凭据 / TOTP 数。`settings` / `mcp` 由调用方
+/// 按需填充（备份取磁盘原文，同步取剔除本机专属键后的设置）。
+pub(crate) fn collect_payload(state: &AppState) -> AppResult<(BackupPayload, usize, usize)> {
     let conn = state.conn()?;
     let mut payload = BackupPayload {
         sessions: crate::storage::sessions_repo::list_sessions(&conn)?,
@@ -93,22 +116,8 @@ fn backup_export_inner(
             totp_skipped
         );
     }
-
-    // settings.json / mcp.json 原样打包（整个文件已被备份密码加密）。
-    payload.settings = read_json_value(&state.settings_path.join(SETTINGS_FILENAME))?;
     payload.mcp = read_json_value(&state.settings_path.join(MCP_CONFIG_FILENAME))?;
-
-    let file = encrypt_payload(&payload, password, env!("CARGO_PKG_VERSION"))?;
-    let content = serde_json::to_string_pretty(&file)?;
-    std::fs::write(path, content)?;
-
-    Ok(BackupSummary {
-        path: path.to_string(),
-        counts: BackupCounts::from_payload(&payload),
-        credentials_skipped,
-        totp_skipped,
-        overwritten: false,
-    })
+    Ok((payload, credentials_skipped, totp_skipped))
 }
 
 /// 从 `credentials` 表导出全部凭据明文（需保险库已解锁）。
@@ -215,7 +224,7 @@ fn list_forward_rules(conn: &rusqlite::Connection) -> AppResult<Vec<crate::comma
 }
 
 /// 读取 JSON 文件为 Value；文件不存在返回 None，解析失败报错。
-fn read_json_value(path: &std::path::Path) -> AppResult<Option<Value>> {
+pub(crate) fn read_json_value(path: &std::path::Path) -> AppResult<Option<Value>> {
     let txt = match std::fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -303,11 +312,8 @@ fn backup_import_inner(
     let payload = decrypt_payload(&content, password)?;
     let overwrite = mode == "overwrite";
 
-    // 凭据 / TOTP 需要保险库：先校验，未解锁直接中止。
-    let has_secrets = !payload.credentials.is_empty() || !payload.totp_secrets.is_empty();
-
     // 覆盖模式 + 无凭据备份 + 未强制确认：本机凭据会被静默清空，先拦截。
-    if overwrite && !has_secrets && !force {
+    if overwrite && !force && payload.credentials.is_empty() && payload.totp_secrets.is_empty() {
         let conn = state.conn()?;
         let cred_count = count_rows(&conn, "SELECT COUNT(*) FROM credentials")?;
         let totp_count = count_rows(&conn, "SELECT COUNT(*) FROM totp_secrets")?;
@@ -319,37 +325,63 @@ fn backup_import_inner(
         }
     }
 
-    if has_secrets && !state.vault_ready() {
-        return Err(AppError::Auth(
-            "备份文件包含凭据（密码/私钥），请先创建或解锁凭据保险库再导入".into(),
-        ));
-    }
-    let vault = if has_secrets {
-        let guard = state.vault_read()?;
-        let v = guard
-            .as_ref()
-            .ok_or_else(|| AppError::Auth("保险库未解锁".into()))?
-            .clone();
-        drop(guard);
-        Some(v)
-    } else {
-        None
-    };
+    let vault = vault_for_payload(state, &payload)?;
 
     // 事务内写入全部表（覆盖模式失败自动回滚，不会留下半套数据）。
-    let mut conn = state.conn()?;
-    let tx = conn.transaction()?;
-    apply_payload(&tx, &payload, overwrite, vault.as_ref())?;
-    tx.commit()?;
-    drop(conn);
+    {
+        let mut conn = state.conn()?;
+        let tx = conn.transaction()?;
+        apply_payload(&tx, &payload, overwrite, vault.as_ref())?;
+        tx.commit()?;
+    }
 
-    // settings.json / mcp.json 写回。
-    //
-    // 历史缺陷（2026-11-25 审查 A6）：只写盘、不失效内存缓存，前端重新加载拿到
-    // 的是启动时的旧快照，确认框里看不到导入的设置；之后任意一次保存设置又会
-    // 把旧快照整份写回，导入内容静默丢失（换机迁移必现）。这里写盘后同步
-    // 失效缓存并把导入值记为**合并基线**，后续保存不会被旧值覆盖。
-    if let Some(raw) = &payload.settings {
+    write_settings_and_mcp(state, payload.settings.as_ref(), payload.mcp.as_ref())?;
+
+    Ok(BackupSummary {
+        path: path.to_string(),
+        counts: BackupCounts::from_payload(&payload),
+        credentials_skipped: 0,
+        totp_skipped: 0,
+        overwritten: overwrite,
+    })
+}
+
+/// 载荷含凭据 / TOTP 时取出保险库（未解锁直接报错，不静默丢弃）；不含则返回 None。
+pub(crate) fn vault_for_payload(
+    state: &AppState,
+    payload: &BackupPayload,
+) -> AppResult<Option<CredentialVault>> {
+    let has_secrets = !payload.credentials.is_empty() || !payload.totp_secrets.is_empty();
+    if !has_secrets {
+        return Ok(None);
+    }
+    if !state.vault_ready() {
+        return Err(AppError::Auth(
+            "数据包含凭据（密码/私钥），请先创建或解锁凭据保险库".into(),
+        ));
+    }
+    let guard = state.vault_read()?;
+    let v = guard
+        .as_ref()
+        .ok_or_else(|| AppError::Auth("保险库未解锁".into()))?
+        .clone();
+    Ok(Some(v))
+}
+
+/// 把载荷里的 settings.json / mcp.json 写回磁盘并让后端生效。
+///
+/// `settings` / `mcp` 为 None 时对应文件保持不动。
+///
+/// 历史缺陷（2026-11-25 审查 A6）：只写盘、不失效内存缓存，前端重新加载拿到
+/// 的是启动时的旧快照，确认框里看不到导入的设置；之后任意一次保存设置又会
+/// 把旧快照整份写回，导入内容静默丢失（换机迁移必现）。这里写盘后同步
+/// 失效缓存并把导入值记为**合并基线**，后续保存不会被旧值覆盖。
+pub(crate) fn write_settings_and_mcp(
+    state: &AppState,
+    settings: Option<&Value>,
+    mcp: Option<&Value>,
+) -> AppResult<()> {
+    if let Some(raw) = settings {
         let settings_path = state.settings_path.join(SETTINGS_FILENAME);
         // 导入后的托盘状态（关闭到托盘）；结构不兼容时按原始 JSON 读取。
         let mut tray_enabled = raw.get("closeToTray").and_then(|v| v.as_bool());
@@ -376,26 +408,19 @@ fn backup_import_inner(
             crate::tray::sync(&state.app, enabled);
         }
     }
-    if let Some(mcp) = &payload.mcp {
+    if let Some(mcp) = mcp {
         crate::storage::json_store::write_json(
             &state.settings_path.join(MCP_CONFIG_FILENAME),
             mcp,
         )?;
     }
-
-    Ok(BackupSummary {
-        path: path.to_string(),
-        counts: BackupCounts::from_payload(&payload),
-        credentials_skipped: 0,
-        totp_skipped: 0,
-        overwritten: overwrite,
-    })
+    Ok(())
 }
 
 /// 把载荷写入数据库（事务内执行）。
 ///
 /// `overwrite = true` 时先清空相关表；凭据 / TOTP 用目标机保险库重新加密。
-fn apply_payload(
+pub(crate) fn apply_payload(
     tx: &Transaction<'_>,
     payload: &BackupPayload,
     overwrite: bool,

@@ -19,6 +19,8 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { setWorkspaceDir } from "@/api/ai";
 import { aiDefaultCommandWhitelist } from "@/api/db";
 import * as backupApi from "@/api/backup";
+import * as syncApi from "@/api/configSync";
+import type { ConfigSyncView } from "@/api/configSync";
 import type { BackupInfo } from "@/api/backup";
 import { openLogsDir } from "@/api/config";
 import { localTerminalShells } from "@/api/local";
@@ -41,6 +43,7 @@ import {
 import { eventToCombo, isModifierOnly } from "@/utils/shortcut";
 import type {
   AppShortcutAction,
+  ConfigSyncSettings,
   AppShortcuts,
   ProviderConfig,
   ProviderKind as ProviderKindType,
@@ -61,6 +64,7 @@ const activeTab = ref<
   | "ai"
   | "security"
   | "dataMigration"
+  | "configSync"
   | "about"
 >("terminal");
 /** Tab 容器实例（切换 Tab 时把内容区滚动回顶部）。 */
@@ -71,7 +75,8 @@ const tabsRef = ref<TabsInstance | null>(null);
 // 切到关于页时按需加载应用信息与更新源；切到数据迁移页时刷新保险库状态。
 watch(activeTab, (tab) => {
   if (tab === "about") loadAbout();
-  if (tab === "dataMigration") void vaultStore.refresh();
+  if (tab === "dataMigration" || tab === "configSync") void vaultStore.refresh();
+  if (tab === "configSync") void loadSync();
   // 切换 Tab 后回到内容区顶部，避免停留在上个 Tab 的滚动位置。
   tabsRef.value?.$el.querySelector(".el-tabs__content")?.scrollTo(0, 0);
 });
@@ -829,6 +834,150 @@ async function doImport() {
     ElMessage.error("导入失败：" + errorMessage(e));
   } finally {
     importing.value = false;
+  }
+}
+
+// --- 配置同步（Git） -------------------------------------------------------
+function emptySyncForm(): ConfigSyncSettings {
+  return {
+    repoUrl: "",
+    branch: "main",
+    authType: "token",
+    gitName: "",
+    gitEmail: "",
+    deviceName: "",
+    autoSyncMinutes: 0,
+  };
+}
+/** 编辑中的同步配置（点"保存配置"才落盘）。 */
+const gitForm = reactive<ConfigSyncSettings>(emptySyncForm());
+/** 新输入的访问令牌 / 同步口令（留空 = 保持不变）。 */
+const syncToken = ref("");
+const syncPassphrase = ref("");
+const syncPassphraseConfirm = ref("");
+const syncHasToken = ref(false);
+const syncHasPassphrase = ref(false);
+const syncLastAt = ref<string | null>(null);
+const syncing = ref(false);
+
+function applySyncView(view: ConfigSyncView) {
+  Object.assign(gitForm, emptySyncForm(), view.config);
+  if (!gitForm.branch) gitForm.branch = "main";
+  syncHasToken.value = view.hasToken;
+  syncHasPassphrase.value = view.hasPassphrase;
+  syncLastAt.value = view.lastSyncAt;
+}
+
+async function loadSync() {
+  try {
+    applySyncView(await syncApi.configSyncLoad());
+  } catch (e) {
+    ElMessage.error("读取同步配置失败：" + errorMessage(e));
+  }
+}
+
+/** 用模态框展示多行同步结果（消息条放不下条目明细）。 */
+function showSyncResult(title: string, lines: string[]) {
+  ElMessageBox.alert(
+    h("div", { style: "line-height:1.9" }, lines.map((l, i) => h("div", { key: i }, l))),
+    title,
+    { type: "success", confirmButtonText: "知道了" },
+  ).catch(() => {});
+}
+
+function formatSyncTime(iso: string | null): string {
+  return iso ? new Date(iso).toLocaleString() : "从未";
+}
+
+/** 保存仓库配置与机密（访问令牌 / 同步口令留空 = 保持不变）。 */
+async function doSyncSave() {
+  const pwd = syncPassphrase.value;
+  if (pwd && (pwd.length < 6 || pwd !== syncPassphraseConfirm.value)) {
+    ElMessage.warning("同步口令至少 6 位，且两次输入需一致");
+    return;
+  }
+  if ((pwd || syncToken.value) && !vaultStore.unlocked) {
+    ElMessage.warning("访问令牌与同步口令由保险库加密保存，请先在「安全」页解锁保险库");
+    return;
+  }
+  syncing.value = true;
+  try {
+    applySyncView(
+      await syncApi.configSyncSave({ ...gitForm }, syncToken.value || undefined, pwd || undefined),
+    );
+    // 仓库配置属于应用设置的一部分：回灌 store，保持前后端一致。
+    await settings.load();
+    syncToken.value = "";
+    syncPassphrase.value = "";
+    syncPassphraseConfirm.value = "";
+    ElMessage.success("同步配置已保存");
+  } catch (e) {
+    ElMessage.error("保存失败：" + errorMessage(e));
+  } finally {
+    syncing.value = false;
+  }
+}
+
+/** 执行同步：拉取 → 合并 → 提交 → 推送。`dryRun` 时只连接远端并比对。 */
+async function doSync(dryRun: boolean) {
+  syncing.value = true;
+  try {
+    const r = await syncApi.configSyncRun(dryRun);
+    if (dryRun) {
+      const will = "将会";
+      const lines = !r.remoteExists
+        ? [
+            "远端分支上还没有配置文件。",
+            `首次同步${will}推送本机配置：${countsLines(r.counts).join("、")}`,
+          ]
+        : [
+            `远端配置：${r.remoteDevice ?? "未知设备"} 于 ${formatSyncTime(r.remoteTime)} 同步`,
+            ...(r.pulled ? [`${will}把远端配置合并到本机`] : []),
+            ...(r.pushed ? [`${will}把本机修改推送到远端`] : []),
+            ...(!r.pulled && !r.pushed ? ["本机与远端已一致，无需同步"] : []),
+          ];
+      showSyncResult("连接成功", lines);
+      return;
+    }
+    const lines = [
+      ...(r.pulled ? [`已合并远端配置：${countsLines(r.counts).join("、")}`] : []),
+      ...(r.pushed ? ["已提交并推送本机配置到远端"] : []),
+      ...(r.pulled || r.pushed ? [] : ["本机与远端已一致，无需提交"]),
+    ];
+    // 远端设置已落盘：刷新设置与 MCP 配置（会话/数据库等列表在各自页面下次进入时重新加载）。
+    if (r.pulled) {
+      await settings.load();
+      await mcpStore.loadAll();
+    }
+    await loadSync();
+    showSyncResult("同步完成", lines);
+  } catch (e) {
+    ElMessage.error((dryRun ? "连接失败：" : "同步失败：") + errorMessage(e));
+  } finally {
+    syncing.value = false;
+  }
+}
+
+/** 断开同步：删除本地克隆与机密，不动远端仓库与本机数据。 */
+async function doSyncDisconnect() {
+  try {
+    await ElMessageBox.confirm(
+      "将删除本机的同步克隆、访问令牌与同步口令。\n\n远端仓库里的配置与本机数据都不受影响；之后可重新保存配置再次启用。",
+      "断开配置同步？",
+      { type: "warning", confirmButtonText: "断开", cancelButtonText: "取消" },
+    );
+  } catch {
+    return; // 用户取消
+  }
+  try {
+    await syncApi.configSyncDisconnect();
+    await loadSync();
+    syncToken.value = "";
+    syncPassphrase.value = "";
+    syncPassphraseConfirm.value = "";
+    ElMessage.success("已断开配置同步");
+  } catch (e) {
+    ElMessage.error("断开失败：" + errorMessage(e));
   }
 }
 
@@ -1852,6 +2001,112 @@ async function clearWorkspaceDir(domain: "ssh" | "db") {
         </div>
       </el-tab-pane>
 
+      <!-- ============ 配置同步 ============ -->
+      <el-tab-pane label="配置同步" name="configSync">
+        <div class="card-grid">
+          <!-- Git 仓库 -->
+          <div class="form-card">
+            <div class="card-title">
+              <HelpTip content="把会话、数据库连接、凭据（密码/私钥）、TOTP、转发规则、桌面连接、文件账号、应用设置与 MCP 配置加密后同步到一个 Git 仓库，多台设备之间保持一致。需要本机已安装 Git。">Git 仓库</HelpTip>
+            </div>
+            <el-form :model="gitForm" label-width="96px" label-position="right" @submit.prevent>
+              <el-form-item label="仓库地址">
+                <el-input
+                  v-model="gitForm.repoUrl"
+                  placeholder="https://github.com/user/repo.git 或 git@github.com:user/repo.git"
+                />
+              </el-form-item>
+              <el-form-item label="分支">
+                <el-input v-model="gitForm.branch" placeholder="main" style="width: 200px" />
+              </el-form-item>
+              <el-form-item label="HTTPS 鉴权">
+                <el-radio-group v-model="gitForm.authType">
+                  <el-radio value="token">访问令牌</el-radio>
+                  <el-radio value="none">无（公开仓库 / 系统凭据）</el-radio>
+                </el-radio-group>
+              </el-form-item>
+              <el-form-item v-if="gitForm.authType === 'token'" label="访问令牌">
+                <el-input
+                  v-model="syncToken"
+                  type="password"
+                  show-password
+                  :placeholder="syncHasToken ? '已设置，留空保持不变' : 'GitHub / GitLab 等的访问令牌（Token）'"
+                />
+              </el-form-item>
+              <el-form-item label="提交者">
+                <div class="sync-inline-row">
+                  <el-input v-model="gitForm.gitName" placeholder="名称（默认 X-Term）" />
+                  <el-input v-model="gitForm.gitEmail" placeholder="邮箱（默认 x-term@localhost）" />
+                </div>
+              </el-form-item>
+              <el-form-item label="设备名称">
+                <el-input v-model="gitForm.deviceName" placeholder="留空使用主机名（用于分辨是哪台设备同步的）" />
+              </el-form-item>
+              <el-form-item>
+                <template #label>
+                  <HelpTip content="按间隔自动执行一次同步（拉取远端配置并推送本机修改）。需要保险库处于解锁状态，否则该次跳过。">自动同步</HelpTip>
+                </template>
+                <el-input-number
+                  v-model="gitForm.autoSyncMinutes"
+                  :min="0"
+                  :max="1440"
+                  controls-position="right"
+                />
+                <span class="sync-unit">分钟（0 = 关闭）</span>
+              </el-form-item>
+            </el-form>
+          </div>
+
+          <!-- 同步口令与操作 -->
+          <div class="form-card">
+            <div class="card-title">
+              <HelpTip content="用于加解密仓库中的配置文件（Argon2id + AES-256-GCM）。仓库里只有这一个加密文件，不落任何明文；所有设备必须使用同一个同步口令。口令由本机保险库加密保存，不会随配置同步，新设备需重新输入。">同步口令</HelpTip>
+            </div>
+            <div class="backup-pwd-row">
+              <el-input
+                v-model="syncPassphrase"
+                type="password"
+                show-password
+                :placeholder="syncHasPassphrase ? '已设置，留空保持不变' : '同步口令（至少 6 位）'"
+              />
+              <el-input
+                v-if="syncPassphrase"
+                v-model="syncPassphraseConfirm"
+                type="password"
+                show-password
+                placeholder="确认同步口令"
+              />
+            </div>
+            <div v-if="!vaultStore.unlocked" class="mode-desc">
+              提示：当前<strong>未解锁保险库</strong>。同步口令与访问令牌由保险库加密保存，
+              保存机密、执行同步前请先在「安全」页解锁保险库。
+            </div>
+            <div class="mode-desc">上次同步：{{ formatSyncTime(syncLastAt) }}</div>
+            <div class="backup-actions sync-buttons">
+              <el-button :loading="syncing" @click="doSyncSave">保存配置</el-button>
+              <el-button :loading="syncing" @click="doSync(true)">测试连接</el-button>
+              <el-button type="primary" :loading="syncing" :icon="'Refresh'" @click="doSync(false)">
+                立即同步
+              </el-button>
+              <el-button
+                v-if="gitForm.repoUrl"
+                text
+                type="danger"
+                :disabled="syncing"
+                @click="doSyncDisconnect"
+              >
+                断开同步
+              </el-button>
+            </div>
+            <div class="card-desc sync-note">
+              同步规则：先拉取远端配置<strong>合并</strong>到本机（会话、凭据等记录按 id
+              覆盖同名条目，删除不会传播；应用设置以远端为准），再把本机配置推送到远端。
+              侧栏宽度、下载目录、本机 shell 等与设备相关的设置不参与同步。
+            </div>
+          </div>
+        </div>
+      </el-tab-pane>
+
       <!-- ============ 关于 ============ -->
       <el-tab-pane label="关于" name="about">
         <div class="about-page">
@@ -2162,6 +2417,32 @@ async function clearWorkspaceDir(domain: "ssh" | "db") {
   flex-shrink: 0;
 }
 .backup-actions {
+  margin-top: 14px;
+}
+/* 配置同步：提交者双输入行 / 间隔单位 / 按钮换行 / 规则说明 */
+.sync-inline-row {
+  display: flex;
+  gap: 12px;
+  width: 100%;
+}
+.sync-inline-row :deep(.el-input) {
+  min-width: 0;
+  flex: 1;
+}
+.sync-unit {
+  margin-left: 8px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.sync-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+}
+.sync-buttons :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+.sync-note {
   margin-top: 14px;
 }
 .switch-row {

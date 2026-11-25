@@ -124,11 +124,14 @@ export const useUpdateStore = defineStore("update", () => {
     }
   }
 
-  /** 安装已下载的安装包并退出应用。 */
+  /**
+   * 安装已下载的安装包并退出应用。
+   * 路径不经过前端：后端在下载校验通过时自行登记，这里只负责触发。
+   */
   async function install() {
     if (!downloadedPath.value) return;
     try {
-      await updateInstallAndExit(downloadedPath.value);
+      await updateInstallAndExit();
     } catch (e) {
       fail(e instanceof Error ? e.message : String(e));
     }

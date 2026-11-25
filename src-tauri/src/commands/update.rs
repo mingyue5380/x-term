@@ -6,6 +6,9 @@
 //! - [`update_check`]：拉取清单比对版本，返回可用更新（无则 null）。
 //! - [`update_download`]：下载安装包（进度经 `update:progress` 事件推送）。
 //! - [`update_install_and_exit`]：拉起安装器并退出应用。
+//!
+//! 安全约束（清单必须 https 且带签名、sha256 必填、只执行后端自己下载并复验过的文件）
+//! 全部在 [`crate::updater`] 内强制执行，命令层只负责转发。
 
 use tauri::{AppHandle, Manager, State};
 
@@ -71,15 +74,19 @@ pub async fn update_get_manifest_url(state: State<'_, AppState>) -> AppResult<St
     .map_err(|e| AppError::Update(format!("读取更新源任务失败: {}", e)))?
 }
 
-/// 保存更新源地址。
+/// 保存更新源地址（必须是 https；空值表示未配置，允许保存）。
 #[tauri::command]
 pub async fn update_set_manifest_url(url: String, state: State<'_, AppState>) -> AppResult<()> {
+    let url = url.trim().to_string();
+    if !url.is_empty() {
+        crate::updater::require_https(&url, "更新源地址")?;
+    }
     let app = state.app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let path = app_config_path(&state);
         let mut cfg = crate::config::app_config_load_inner(&path)?;
-        cfg.update.manifest_url = url.trim().to_string();
+        cfg.update.manifest_url = url;
         crate::config::app_config_save_inner(&path, &cfg)
     })
     .await
@@ -102,7 +109,9 @@ pub async fn update_check(
     crate::updater::check(&url, &current_version(&app)).await
 }
 
-/// 下载安装包，返回落地文件绝对路径。进度经 `update:progress` 事件推送。
+/// 下载安装包，返回落地文件绝对路径（仅供展示）。进度经 `update:progress` 事件推送。
+///
+/// `manifest` 由前端回传、不可信：`download` 内部会重新验签并校验地址协议。
 #[tauri::command]
 pub async fn update_download(
     app: AppHandle,
@@ -115,12 +124,12 @@ pub async fn update_download(
 }
 
 /// 拉起安装器并退出应用（不可逆）。
+///
+/// 刻意不接收路径参数：只安装上一次 [`update_download`] 校验通过时由后端登记的
+/// 安装包，避免前端（或注入的脚本）让应用执行任意路径下的程序。
 #[tauri::command]
-pub async fn update_install_and_exit(app: AppHandle, path: String) -> AppResult<()> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let installer = std::path::PathBuf::from(path);
-        crate::updater::install_and_exit(&app, &installer)
-    })
-    .await
-    .map_err(|e| AppError::Update(format!("启动安装器任务失败: {}", e)))?
+pub async fn update_install_and_exit(app: AppHandle) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || crate::updater::install_and_exit(&app))
+        .await
+        .map_err(|e| AppError::Update(format!("启动安装器任务失败: {}", e)))?
 }

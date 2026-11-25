@@ -13,7 +13,6 @@ import {
   collectLeafIds,
   insertSubtree,
   removeLeafNode,
-  replaceLeafId,
   splitLeafNode,
 } from "@/utils/splitLayout";
 
@@ -81,6 +80,12 @@ export class TerminalTab {
    *  （终端=session.name，监控=`监控 · session.name`）。仅影响本页签的
    *  显示，不回写会话配置；复制页签不继承（新页签回到默认标题）。 */
   customTitle: string | null = null;
+  /**
+   * 所属的工作区标签组（分屏面板，见 [`WorkspaceGroup`]）：每个标签组有自己的
+   * 标签条和当前显示的标签，多个标签组并排即可同屏显示多个终端。null = 尚未
+   * 归组（新建页签在激活时由 activeTabId watcher 放入当前标签组）。
+   */
+  groupId: string | null = null;
 
   /** 页签显示标题：重命名优先，否则回默认标题。
    *  TabBar / AI 绑定下拉 / 窗格头等所有展示页签名的地方统一用它，
@@ -140,6 +145,20 @@ export class TerminalTab {
 }
 
 /**
+ * 工作区标签组（运行时状态，不持久化）。
+ *
+ * 一个标签组 = 工作区里的一个分屏面板：有自己的标签条（组内页签共享）和
+ * 当前显示的页签。把页签拖到终端区域会在落点侧新建一个标签组，拖到另一个
+ * 标签条则把页签并入该组——多个终端页由此同屏显示（页签本身不复制）。
+ */
+export interface WorkspaceGroup {
+  /** 稳定标签组 id（创建时生成；布局树叶子引用它）。 */
+  id: string;
+  /** 组内当前显示的页签 id；空串 = 空组（只可能是唯一的那一个组）。 */
+  activeTabId: string;
+}
+
+/**
  * 认证失败后的手动认证状态（SshManualAuthDialog 弹窗驱动）。
  *
  * 连接失败为认证类错误（密码错误 / 服务器要求口令码等二次认证）时，保留对应
@@ -183,64 +202,143 @@ export const useTerminalsStore = defineStore("terminals", () => {
   const broadcastInput = ref(false);
 
   /**
-   * 工作区分屏布局：叶子引用页签 id——让多个终端页签同时显示在同一工作区。
-   * 未分屏时只有一个叶子；页签内部的窗格分屏仍由各 tab.layout 维护，两层
-   * 布局互不干扰。
+   * 工作区标签组（分屏面板）。
+   *
+   * `groups` 是全部标签组，`workspaceLayout` 是它们的布局树（叶子引用标签组
+   * id，方向/比例与页签内的窗格分屏共用同一套树结构）；`visibleGroups` 按布局
+   * 顺序给出当前显示的组，每组显示自己的 `activeTabId`。页签归属记在
+   * `tab.groupId` 上，组内顺序沿用全局 `tabs` 数组顺序（不需要再维护每组的
+   * 页签列表）。
    */
+  const groups = ref<WorkspaceGroup[]>([]);
   const workspaceLayout = ref<SplitNode>({ type: "leaf", id: "" });
-  /** 当前工作区可见的页签 id（按布局顺序）。 */
-  const visibleTabIds = computed(() => collectLeafIds(workspaceLayout.value));
+  /** 当前拥有焦点的标签组：新页签落进它，工具栏/快捷键作用于它显示的页签。 */
+  const activeGroupId = ref<string | null>(null);
 
-  // 页签被移除（含 open/clone 失败等直接 splice 的路径）时清理布局中的
-  // 悬空叶子；布局清空后回落到活动页签/第一个页签，避免工作区空白。
+  function groupById(id: string | null | undefined): WorkspaceGroup | undefined {
+    if (!id) return undefined;
+    return groups.value.find((g) => g.id === id);
+  }
+  function groupOfTab(tab: TerminalTab): WorkspaceGroup | undefined {
+    return groupById(tab.groupId);
+  }
+  /** 组内页签（沿用全局 tabs 顺序）。 */
+  function groupTabs(groupId: string): TerminalTab[] {
+    return tabs.value.filter((t) => t.groupId === groupId);
+  }
+  /** 新建标签组（push 进响应式数组后再取出，保证后续赋值走代理）。 */
+  function makeGroup(activeTabId = ""): WorkspaceGroup {
+    groups.value.push({
+      id: `g-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      activeTabId,
+    });
+    return groups.value[groups.value.length - 1];
+  }
+  /** 组的当前页签已不在组内时，改指组内第一个页签（空组置空串）。 */
+  function syncGroupActive(g: WorkspaceGroup) {
+    if (groupTabs(g.id).some((t) => t.id === g.activeTabId)) return;
+    g.activeTabId = groupTabs(g.id)[0]?.id ?? "";
+  }
+  /** 按布局顺序排列的标签组（工作区里实际显示的分屏面板）。 */
+  const visibleGroups = computed(() =>
+    collectLeafIds(workspaceLayout.value)
+      .map((id) => groupById(id))
+      .filter((g): g is WorkspaceGroup => !!g),
+  );
+  /** 各标签组当前显示的页签 id（按布局顺序）。 */
+  const visibleTabIds = computed(() =>
+    visibleGroups.value.map((g) => g.activeTabId).filter((id) => !!id),
+  );
+  /** 移除标签组（从列表与布局树中）；布局被清空时回落到剩余的组。 */
+  function removeGroup(groupId: string) {
+    const idx = groups.value.findIndex((g) => g.id === groupId);
+    if (idx >= 0) groups.value.splice(idx, 1);
+    const next = removeLeafNode(workspaceLayout.value, groupId);
+    workspaceLayout.value = next ?? { type: "leaf", id: groups.value[0]?.id ?? "" };
+    if (activeGroupId.value === groupId) {
+      activeGroupId.value = visibleGroups.value[0]?.id ?? groups.value[0]?.id ?? null;
+    }
+  }
+
+  // 初始：一个空标签组。工作区始终保留至少一个组——全部关闭后它作为空组
+  // 承接新页签，界面不会出现没有标签条/工具的空白区。
+  const initialGroup = makeGroup();
+  workspaceLayout.value = { type: "leaf", id: initialGroup.id };
+  activeGroupId.value = initialGroup.id;
+
+  // 页签增删后同步标签组：当前页签失效的组改指组内第一个页签；没有页签的组
+  // 从布局中移除（保留最后一个组作为空组）。默认 pre flush：同一次同步操作里
+  // 的中间状态（排序时先 splice 出再插回）不会触发清理。
   watch(
     () => tabs.value.map((t) => t.id).join("\n"),
     () => {
-      const valid = new Set(tabs.value.map((t) => t.id));
-      let layout = workspaceLayout.value;
-      let changed = false;
-      for (const id of collectLeafIds(layout)) {
-        if (!id || valid.has(id)) continue;
-        const next = removeLeafNode(layout, id);
-        layout = next ?? { type: "leaf", id: "" };
-        changed = true;
+      for (const g of [...groups.value]) syncGroupActive(g);
+      while (groups.value.length > 1) {
+        const empty = groups.value.find((g) => groupTabs(g.id).length === 0);
+        if (!empty) break;
+        removeGroup(empty.id);
       }
-      if (collectLeafIds(layout).every((id) => !id)) {
-        const fallback =
-          activeTabId.value && valid.has(activeTabId.value)
-            ? activeTabId.value
-            : tabs.value[0]?.id ?? "";
-        layout = { type: "leaf", id: fallback };
-        changed = true;
+    },
+  );
+
+  // 激活页签 = 在它所在的标签组内切到它并把焦点给该组；尚未归组的页签
+  // （刚新建）放进当前焦点组并成为其显示页签，没有可用组时新建一个。
+  // sync：赋值后立刻可读到一致的标签组状态（拖拽落点/关闭回退都依赖它）。
+  watch(
+    activeTabId,
+    (id) => {
+      if (!id) return;
+      const tab = tabs.value.find((t) => t.id === id);
+      if (!tab) return;
+      let group = groupOfTab(tab);
+      if (!group) {
+        group =
+          groupById(activeGroupId.value) ??
+          visibleGroups.value[0] ??
+          groups.value[0] ??
+          null;
+        if (!group) {
+          group = makeGroup();
+          workspaceLayout.value = { type: "leaf", id: group.id };
+        }
+        tab.groupId = group.id;
       }
-      if (changed) workspaceLayout.value = layout;
+      group.activeTabId = tab.id;
+      activeGroupId.value = group.id;
     },
     { flush: "sync" },
   );
 
-  // 激活页签时保证它在工作区可见：已可见则只切焦点；隐藏页签替换当前
-  // 活动叶子（保留其它分屏），没有活动叶子则作为唯一面板显示。
-  watch(activeTabId, (newId, oldId) => {
-    if (!newId) return;
-    const leaves = collectLeafIds(workspaceLayout.value);
-    if (leaves.includes(newId)) return;
-    if (oldId && leaves.includes(oldId)) {
-      workspaceLayout.value = replaceLeafId(workspaceLayout.value, oldId, newId);
-    } else {
-      workspaceLayout.value = { type: "leaf", id: newId };
+  /**
+   * 页签即将被移除时，为它挑一个接替的活动页签（**须在移除之前调用**）。
+   *
+   * 同组的相邻页签优先（左邻先于右邻：新页签追加在组末尾，左邻通常就是
+   * 切换前的页签——新建连接失败时正好恢复原状）；所在组因此变空时，回到
+   * 布局中相邻位置正在显示的页签，保持分屏形态不跳。
+   */
+  function pickNextActive(removed: TerminalTab): string | null {
+    if (activeTabId.value !== removed.id) return activeTabId.value;
+    const idx = tabs.value.indexOf(removed);
+    const siblings = groupTabs(removed.groupId ?? "").filter((t) => t !== removed);
+    const left = siblings.filter((t) => tabs.value.indexOf(t) < idx).pop();
+    if (left) return left.id;
+    const right = siblings.find((t) => tabs.value.indexOf(t) > idx);
+    if (right) return right.id;
+    const shown = visibleTabIds.value;
+    const rest = shown.filter((id) => id !== removed.id);
+    if (rest.length > 0) {
+      return rest[Math.min(Math.max(shown.indexOf(removed.id), 0), rest.length - 1)];
     }
-  });
+    return null;
+  }
 
   /**
-   * 直接移除占位页签（连接取消/失败）后的活动页签回退。
-   *
-   * 优先回到分屏中仍可见的页签：否则 activeTabId 指向一个隐藏页签时，
-   * activeTabId watcher 会把布局折成单个面板，已有分屏会意外丢失。
+   * 占位页签被直接移除（连接取消/失败等直接 splice 的路径）后的活动页签回退。
+   * 必须在 splice 之前调用（见 [`pickNextActive`]）。
    */
-  function fallbackActiveAfterRemoval(removedId: string) {
-    if (activeTabId.value !== removedId) return;
-    const visible = visibleTabIds.value.filter((id) => !!id);
-    activeTabId.value = visible[0] ?? tabs.value[0]?.id ?? null;
+  function fallbackActiveAfterRemoval(removed: TerminalTab) {
+    if (activeTabId.value !== removed.id) return;
+    activeTabId.value = pickNextActive(removed);
   }
 
   /** 生成稳定 tab id（与消息 id 同款格式，防碰撞）。 */
@@ -373,10 +471,11 @@ export const useTerminalsStore = defineStore("terminals", () => {
         // 再弹一个 Dialog，Element Plus 遮罩/焦点陷阱清理交错会残留，导致
         // 后续页面点击失效。用户想重试可从会话树再次连接。
         if (isAuthCancelled(e)) {
+          // 须在移除前挑选接替的活动页签（按同组相邻页签）。
+          fallbackActiveAfterRemoval(tab);
           const idx = tabs.value.indexOf(tab);
           if (idx >= 0) tabs.value.splice(idx, 1);
           if (manualAuth.value?.tab === tab) manualAuth.value = null;
-          fallbackActiveAfterRemoval(tab.id);
           return false;
         }
         // 认证失败（密码错误 / 服务器要求口令码等二次认证）：保留 tab 显示
@@ -394,9 +493,10 @@ export const useTerminalsStore = defineStore("terminals", () => {
         };
         return false;
       }
+      // 须在移除前挑选接替的活动页签（按同组相邻页签）。
+      fallbackActiveAfterRemoval(tab);
       const idx = tabs.value.indexOf(tab);
       if (idx >= 0) tabs.value.splice(idx, 1);
-      fallbackActiveAfterRemoval(tab.id);
       throw e;
     } finally {
       pane.connecting = false;
@@ -455,17 +555,19 @@ export const useTerminalsStore = defineStore("terminals", () => {
     } catch {
       if (userCancelled) {
         // 用户已放弃：移除占位 tab 后直接结束，不再回退重连。
+        // 须在移除前挑选接替的活动页签（按同组相邻页签）。
+        fallbackActiveAfterRemoval(tab);
         const idx = tabs.value.indexOf(tab);
         if (idx >= 0) tabs.value.splice(idx, 1);
-        fallbackActiveAfterRemoval(tab.id);
         return false;
       }
       // 克隆失败（源刚好断开 / 服务器限制多开 channel 等）：移除占位 tab，
       // 回退全量重连（open 会重建占位 tab；认证失败走手动认证弹窗）。
+      // 须在移除前挑选接替的活动页签（按同组相邻页签）。
+      fallbackActiveAfterRemoval(tab);
       const idx = tabs.value.indexOf(tab);
       if (idx >= 0) tabs.value.splice(idx, 1);
       if (manualAuth.value?.tab === tab) manualAuth.value = null;
-      fallbackActiveAfterRemoval(tab.id);
       return open(session);
     } finally {
       pane.connecting = false;
@@ -605,9 +707,10 @@ export const useTerminalsStore = defineStore("terminals", () => {
       activeTabId.value = tab.id;
     } catch (e) {
       pane.error = String(e);
+      // 须在移除前挑选接替的活动页签（按同组相邻页签）。
+      fallbackActiveAfterRemoval(tab);
       const idx = tabs.value.indexOf(tab);
       if (idx >= 0) tabs.value.splice(idx, 1);
-      fallbackActiveAfterRemoval(tab.id);
       throw e;
     } finally {
       pane.connecting = false;
@@ -804,60 +907,90 @@ export const useTerminalsStore = defineStore("terminals", () => {
     }
   }
 
+  /** 把页签放进目标标签组并成为其显示页签（组内位置由全局 tabs 顺序决定）。 */
+  function moveTabIntoGroup(tab: TerminalTab, group: WorkspaceGroup) {
+    tab.groupId = group.id;
+    group.activeTabId = tab.id;
+  }
+
+  /** 页签被移走后，来源标签组若已空则从布局中移除（`keepId` 的组除外）。 */
+  function dropGroupIfEmpty(group: WorkspaceGroup | undefined, keepId?: string) {
+    if (!group || group.id === keepId) return;
+    syncGroupActive(group);
+    if (groupTabs(group.id).length === 0) removeGroup(group.id);
+  }
+
   /**
-   * 工作区拖拽分屏：把来源页签移到目标页签所在叶子的某一侧，让多个终端
-   * 页在同一工作区同时显示（页签本身保持独立，不复制连接）。
+   * 拖到终端区域分屏：在目标标签组的某一侧新建一个标签组，把来源页签移进去
+   * ——多个终端页由此同屏显示（页签本身不复制、连接不变）。来源标签组因此
+   * 变空时从布局中移除（塌缩），新组占据落点那一侧。
    *
-   * - source === target：不处理（拖自己不应凭空复制一份）。
-   * - source 已在分屏中：先摘除原叶子再插入落点（移动位置，不是复制）。
-   * - source 是隐藏页签：直接插入布局。
+   * 目标就是来源页签所在的组时同样成立：被拖的页签"跟着走"到落点侧，原组
+   * 改为显示组内下一个页签（没有其它页签则原组消失，视觉上等于没变化——
+   * 调用方可据此给出提示）。
    *
-   * @returns 是否完成移动。
+   * @returns 是否完成。
    */
   function splitWorkspaceTab(
-    sourceId: string,
-    targetId: string,
+    sourceTabId: string,
+    targetGroupId: string,
     dir: SplitDirection,
     before = false,
   ): boolean {
-    if (!sourceId || !targetId || sourceId === targetId) return false;
-    if (!tabs.value.some((t) => t.id === sourceId)) return false;
-    if (!tabs.value.some((t) => t.id === targetId)) return false;
-    const leaves = collectLeafIds(workspaceLayout.value);
-    // 目标必须是当前可见面板（拖拽落点来自可见窗格）。
-    if (!leaves.includes(targetId)) return false;
-    let layout = workspaceLayout.value;
-    if (leaves.includes(sourceId)) {
-      const withoutSource = removeLeafNode(layout, sourceId);
-      if (!withoutSource) return false;
-      layout = withoutSource;
-    }
+    const source = tabs.value.find((t) => t.id === sourceTabId);
+    const target = groupById(targetGroupId);
+    if (!source || !target || !visibleGroups.value.includes(target)) return false;
+    const sourceGroup = groupOfTab(source);
+    const group = makeGroup();
     workspaceLayout.value = insertSubtree(
-      layout,
-      targetId,
+      workspaceLayout.value,
+      targetGroupId,
       dir,
-      { type: "leaf", id: sourceId },
+      { type: "leaf", id: group.id },
       before,
     );
-    // 焦点跟随被移动的页签（此时它已在布局中，不会再触发替换逻辑）。
-    activeTabId.value = sourceId;
+    moveTabIntoGroup(source, group);
+    dropGroupIfEmpty(sourceGroup, group.id);
+    // 焦点跟随被移动的页签（值未变时 watcher 不触发，这里显式写全）。
+    activeGroupId.value = group.id;
+    activeTabId.value = source.id;
     return true;
   }
 
-  /** 把页签移出工作区分屏（不关闭终端；至少保留一个可见页签）。 */
-  function removeTabFromWorkspace(tabId: string) {
-    const leaves = collectLeafIds(workspaceLayout.value);
-    if (leaves.length <= 1 || !leaves.includes(tabId)) return;
-    const next = removeLeafNode(workspaceLayout.value, tabId);
-    if (!next) return;
-    const removedIdx = leaves.indexOf(tabId);
-    workspaceLayout.value = next;
-    if (activeTabId.value === tabId) {
-      const remaining = collectLeafIds(next);
-      // 焦点交给原位置附近的面板（夹在有效范围内）。
-      const pos = Math.min(Math.max(removedIdx, 0), remaining.length - 1);
-      activeTabId.value = remaining[pos] ?? remaining[0] ?? null;
-    }
+  /**
+   * 拖到另一个标签条：把来源页签并入目标标签组的第 `index` 个位置（超出则
+   * 放到组末尾）并成为其显示页签。来源标签组因此变空时从布局中移除。
+   *
+   * @returns 是否完成。
+   */
+  function moveTabToGroup(sourceTabId: string, targetGroupId: string, index: number): boolean {
+    const source = tabs.value.find((t) => t.id === sourceTabId);
+    const target = groupById(targetGroupId);
+    if (!source || !target || source.groupId === targetGroupId) return false;
+    const sourceGroup = groupOfTab(source);
+    const from = tabs.value.indexOf(source);
+    if (from < 0) return false;
+    // 目标组现有页签（来源不在其中）。先记下引用，再从全局数组摘出来重插。
+    const targetTabs = groupTabs(targetGroupId);
+    const i = Math.max(0, Math.min(index, targetTabs.length));
+    tabs.value.splice(from, 1);
+    let pos = tabs.value.length;
+    if (i < targetTabs.length) pos = tabs.value.indexOf(targetTabs[i]);
+    else if (targetTabs.length > 0) pos = tabs.value.indexOf(targetTabs[targetTabs.length - 1]) + 1;
+    tabs.value.splice(Math.max(0, pos), 0, source);
+    moveTabIntoGroup(source, target);
+    dropGroupIfEmpty(sourceGroup, target.id);
+    activeGroupId.value = target.id;
+    activeTabId.value = source.id;
+    return true;
+  }
+
+  /** 把焦点交给某个标签组（点击面板/使用面板工具时）：显示它当前的页签。 */
+  function focusGroup(groupId: string) {
+    const group = groupById(groupId);
+    if (!group) return;
+    activeGroupId.value = group.id;
+    if (group.activeTabId) activeTabId.value = group.activeTabId;
   }
 
   /** 从窗格列表与布局树中移除窗格（不断开后端实例，供内部复用）。 */
@@ -957,29 +1090,12 @@ export const useTerminalsStore = defineStore("terminals", () => {
         t.session.id === key
     );
     if (idx < 0) return false;
-    // 关闭前记录分屏位置：关掉活动页签时优先由同一位置的面板接替焦点。
-    const removedId = tabs.value[idx]?.id ?? "";
-    const orderBefore = collectLeafIds(workspaceLayout.value);
-    const removedLeafPos = orderBefore.indexOf(removedId);
-    const wasActive = activeTabId.value === removedId;
+    // 须在移除前挑选接替的活动页签（同组相邻优先，见 pickNextActive）。
+    fallbackActiveAfterRemoval(tabs.value[idx]);
     const [removed] = tabs.value.splice(idx, 1);
     // 弹窗引用的 tab 被关闭：一并关闭弹窗，避免指向已移除的 tab。
     if (manualAuth.value?.tab === removed) manualAuth.value = null;
-    // 先切换活动页签再断开后端：连接断开可能耗时，UI 不应停在"无活动页签"
-    // 的空窗期。
-    if (wasActive) {
-      const hadOtherVisible = orderBefore.some((id) => id && id !== removedId);
-      const visibleAfter = collectLeafIds(workspaceLayout.value);
-      if (hadOtherVisible && visibleAfter.length > 0) {
-        // 分屏中还有其它页签：焦点交给原位置附近的面板（保持分屏形态）。
-        const pos = Math.min(Math.max(removedLeafPos, 0), visibleAfter.length - 1);
-        activeTabId.value = visibleAfter[pos] ?? visibleAfter[0] ?? null;
-      } else {
-        // 关掉的是唯一可见页签：回到左邻/右邻；activeTabId watcher 会把它
-        // 设为唯一可见面板。激活**左邻**符合"关当前标签回到上一个"的预期。
-        activeTabId.value = tabs.value[idx - 1]?.id ?? tabs.value[idx]?.id ?? null;
-      }
-    }
+    // 空掉的标签组由 tabs watcher 清理（保留最后一个组作为空组）。
     await stopBackend(removed);
     return true;
   }
@@ -1166,8 +1282,9 @@ export const useTerminalsStore = defineStore("terminals", () => {
   }
 
   /**
-   * 移动 tab（拖拽排序）：把 fromKey 移到 toKey 之前/之后。
-   * 拖拽中会连续触发，若目标已被移动过则按当前索引重算，保持跟手。
+   * 移动 tab（标签条内拖拽排序）：把 fromKey 移到 toKey 之前/之后。
+   * 同一标签组内只调整顺序（活动页签不变）；跨标签组则并入目标所在组并
+   * 显示它（见 [`moveTabToGroup`]）。
    * key 匹配优先稳定 tab.id（同 close 的说明），兼容复合键/instanceId/
    * session.id 兜底。
    */
@@ -1183,7 +1300,15 @@ export const useTerminalsStore = defineStore("terminals", () => {
     const from = match(fromKey);
     const to = match(toKey);
     if (from < 0 || to < 0 || from === to) return;
-    const [tab] = tabs.value.splice(from, 1);
+    const tab = tabs.value[from];
+    const target = tabs.value[to];
+    if (tab.groupId !== target.groupId) {
+      const targetGroup = target.groupId ?? "";
+      const index = groupTabs(targetGroup).indexOf(target) + (before ? 0 : 1);
+      moveTabToGroup(tab.id, targetGroup, index);
+      return;
+    }
+    tabs.value.splice(from, 1);
     let idx = match(toKey);
     if (!before) idx += 1;
     tabs.value.splice(idx, 0, tab);
@@ -1195,8 +1320,12 @@ export const useTerminalsStore = defineStore("terminals", () => {
     activeId,
     manualAuth,
     broadcastInput,
+    groups,
+    visibleGroups,
+    activeGroupId,
     workspaceLayout,
     visibleTabIds,
+    groupTabs,
     open,
     cloneChannel,
     openLocal,
@@ -1210,12 +1339,13 @@ export const useTerminalsStore = defineStore("terminals", () => {
     disconnectTab,
     reconnect,
     moveTab,
+    moveTabToGroup,
+    focusGroup,
     openManualAuth,
     cancelManualAuth,
     retryWithManualAuth,
     splitPane,
     splitWorkspaceTab,
-    removeTabFromWorkspace,
     closePane,
     setActivePane,
     toggleZoomPane,

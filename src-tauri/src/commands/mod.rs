@@ -7,6 +7,7 @@
 
 pub mod ai;
 pub mod backup;
+pub mod config_sync;
 pub mod config;
 pub mod db;
 pub mod file_backend;
@@ -199,6 +200,11 @@ pub fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wr
         crate::commands::backup::backup_export,
         crate::commands::backup::backup_inspect,
         crate::commands::backup::backup_import,
+        // config sync（配置同步到 Git 仓库）
+        crate::commands::config_sync::config_sync_load,
+        crate::commands::config_sync::config_sync_save,
+        crate::commands::config_sync::config_sync_run,
+        crate::commands::config_sync::config_sync_disconnect,
         // system（系统集成：文件管理器中定位文件 / 用系统浏览器打开链接 / 托盘探测）
         crate::commands::system::reveal_in_folder,
         crate::commands::system::open_external_url,

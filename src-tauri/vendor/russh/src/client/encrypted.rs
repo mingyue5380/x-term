@@ -288,7 +288,17 @@ impl Session {
                             let n_prompts = r.read_u32().map_err(crate::Error::from)?;
 
                             // read prompts
-                            let mut prompts = Vec::with_capacity(n_prompts.try_into().unwrap_or(0));
+                            // 回移 RUSTSEC-2026-0494（上游 311f6cf）：每个提示至少占
+                            // 4 字节长度 + 1 字节回显标志，声明数量不可能超过「剩余
+                            // 字节数 / 5」。原实现先按服务端给的 n_prompts 分配、再
+                            // 逐个读取——回一个 u32::MAX 就能让客户端尝试分配上百 GiB
+                            // （分配失败即 abort，整个进程退出）。
+                            let max_prompts = r.remaining_len() / 5;
+                            let n_prompts = n_prompts as usize;
+                            if n_prompts > max_prompts {
+                                return Err(crate::Error::Inconsistent.into());
+                            }
+                            let mut prompts = Vec::with_capacity(n_prompts);
                             for _i in 0..n_prompts {
                                 let prompt = String::from_utf8_lossy(
                                     r.read_string().map_err(crate::Error::from)?,
@@ -442,6 +452,12 @@ impl Session {
                 debug!("channel_close");
                 let mut r = buf.reader(1);
                 let channel_num = ChannelId(r.read_u32().map_err(crate::Error::from)?);
+                // 回移 RUSTSEC-2026-0492（上游 3430fd2）：未确认的 channel 一律忽略，
+                // 下同。否则恶意服务端可以凭任意 channel 号触发回调、伪造退出状态
+                // 或提前关闭，把「下一个将被分配的 id」提前打上状态。
+                if !self.common.is_established_channel(channel_num) {
+                    return Ok(());
+                }
                 if let Some(ref mut enc) = self.common.encrypted {
                     // The CHANNEL_CLOSE message must be sent to the server at this point or the session
                     // will not be released.
@@ -454,6 +470,9 @@ impl Session {
                 debug!("channel_eof");
                 let mut r = buf.reader(1);
                 let channel_num = ChannelId(r.read_u32().map_err(crate::Error::from)?);
+                if !self.common.is_established_channel(channel_num) {
+                    return Ok(());
+                }
                 if let Some(chan) = self.channels.get(&channel_num) {
                     let _ = chan.send(ChannelMsg::Eof);
                 }
@@ -470,8 +489,15 @@ impl Session {
                     .map_err(crate::Error::from)?;
                 let language = std::str::from_utf8(r.read_string().map_err(crate::Error::from)?)
                     .map_err(crate::Error::from)?;
-                if let Some(ref mut enc) = self.common.encrypted {
-                    enc.channels.remove(&channel_num);
+                // 回移 RUSTSEC-2026-0492（上游 3430fd2）：这条消息针对的是「本地已
+                // 发起、尚未确认」的 channel，所以这里只要求它在加密态 channel
+                // 表里存在，而不是要求 is_established_channel（后者要求已确认）。
+                let known = match self.common.encrypted {
+                    Some(ref mut enc) => enc.channels.remove(&channel_num).is_some(),
+                    None => false,
+                };
+                if !known {
+                    return Ok(());
                 }
 
                 if let Some(sender) = self.channels.remove(&channel_num) {
@@ -489,6 +515,9 @@ impl Session {
                 let mut r = buf.reader(1);
                 let channel_num = ChannelId(r.read_u32().map_err(crate::Error::from)?);
                 let data = r.read_string().map_err(crate::Error::from)?;
+                if !self.common.is_established_channel(channel_num) {
+                    return Ok(());
+                }
                 let target = self.common.config.window_size;
                 if let Some(ref mut enc) = self.common.encrypted {
                     if enc.adjust_window_size(channel_num, data, target) {
@@ -514,6 +543,9 @@ impl Session {
                 let channel_num = ChannelId(r.read_u32().map_err(crate::Error::from)?);
                 let extended_code = r.read_u32().map_err(crate::Error::from)?;
                 let data = r.read_string().map_err(crate::Error::from)?;
+                if !self.common.is_established_channel(channel_num) {
+                    return Ok(());
+                }
                 let target = self.common.config.window_size;
                 if let Some(ref mut enc) = self.common.encrypted {
                     if enc.adjust_window_size(channel_num, data, target) {
@@ -545,6 +577,9 @@ impl Session {
                     channel_num,
                     std::str::from_utf8(req)
                 );
+                if !self.common.is_established_channel(channel_num) {
+                    return Ok(());
+                }
                 match req {
                     b"xon-xoff" => {
                         r.read_byte().map_err(crate::Error::from)?; // should be 0.
@@ -653,14 +688,21 @@ impl Session {
                 let mut r = buf.reader(1);
                 let channel_num = ChannelId(r.read_u32().map_err(crate::Error::from)?);
                 let amount = r.read_u32().map_err(crate::Error::from)?;
+                if !self.common.is_established_channel(channel_num) {
+                    // 回移 RUSTSEC-2026-0492：未知 channel 的窗口调整直接丢弃。
+                    // （原实现在这里返回 WrongChannel，恶意服务端可以用它断开
+                    // 整条连接。）
+                    return Ok(());
+                }
                 let mut new_size = 0;
                 debug!("amount: {:?}", amount);
                 if let Some(ref mut enc) = self.common.encrypted {
                     if let Some(ref mut channel) = enc.channels.get_mut(&channel_num) {
-                        channel.recipient_window_size += amount;
-                        new_size = channel.recipient_window_size;
-                    } else {
-                        return Err(crate::Error::WrongChannel.into());
+                        // 回移 GHSA-h5rc-j5f5-3gcm（上游 0eb5e406）：RFC 4254 §5.2
+                        // 规定窗口不得超过 2^32 - 1；对端给一个大值即可让 u32 回绕
+                        // （开溢出检查的构建直接 panic），改为饱和加法。
+                        new_size = channel.recipient_window_size.saturating_add(amount);
+                        channel.recipient_window_size = new_size;
                     }
                 }
 
@@ -731,6 +773,9 @@ impl Session {
             Some(&msg::CHANNEL_SUCCESS) => {
                 let mut r = buf.reader(1);
                 let channel_num = ChannelId(r.read_u32().map_err(crate::Error::from)?);
+                if !self.common.is_established_channel(channel_num) {
+                    return Ok(());
+                }
                 if let Some(chan) = self.channels.get(&channel_num) {
                     let _ = chan.send(ChannelMsg::Success);
                 }
@@ -739,6 +784,9 @@ impl Session {
             Some(&msg::CHANNEL_FAILURE) => {
                 let mut r = buf.reader(1);
                 let channel_num = ChannelId(r.read_u32().map_err(crate::Error::from)?);
+                if !self.common.is_established_channel(channel_num) {
+                    return Ok(());
+                }
                 if let Some(chan) = self.channels.get(&channel_num) {
                     let _ = chan.send(ChannelMsg::Failure);
                 }

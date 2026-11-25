@@ -5,6 +5,7 @@ import {
   defaultAppShortcuts,
   PROVIDER_DEFAULTS,
   type AppShortcutAction,
+  type ConfigSyncSettings,
   type AppShortcuts,
   type FileAccessSettings,
   type Settings,
@@ -32,6 +33,16 @@ const defaultSqlAgent: SqlAgentSettings = {
 const defaultFileAccess: FileAccessSettings = {
   enabled: false,
   workspaceDirs: {},
+};
+/** Git 配置同步：默认未配置（仓库地址为空）。 */
+const defaultConfigSync: ConfigSyncSettings = {
+  repoUrl: "",
+  branch: "",
+  authType: "token",
+  gitName: "",
+  gitEmail: "",
+  deviceName: "",
+  autoSyncMinutes: 0,
 };
 
 const defaultTerminal: TerminalSettings = {
@@ -76,6 +87,7 @@ export const useSettingsStore = defineStore("settings", () => {
   const sqlAgent = ref<SqlAgentSettings>({ ...defaultSqlAgent });
   /** 本地文件读写配置（read_file / write_file / list_files）。 */
   const fileAccess = ref<FileAccessSettings>({ ...defaultFileAccess, workspaceDirs: {} });
+  const configSync = ref<ConfigSyncSettings>({ ...defaultConfigSync });
   /** 可复用 skill 列表（注入对应 domain 的 system prompt）。 */
   const skills = ref<SkillConfig[]>([]);
   /** 快捷命令列表（终端底部按钮栏 + 快捷键绑定）。 */
@@ -204,6 +216,9 @@ export const useSettingsStore = defineStore("settings", () => {
     // 兼容旧配置文件无该字段（默认关闭到托盘）。
     const nextCloseToTray = s.closeToTray ?? true;
     if (nextCloseToTray !== closeToTray.value) closeToTray.value = nextCloseToTray;
+    // 旧配置文件没有 configSync 段：补默认值。
+    const nextConfigSync: ConfigSyncSettings = { ...defaultConfigSync, ...(s.configSync ?? {}) };
+    if (!sameJson(nextConfigSync, configSync.value)) configSync.value = nextConfigSync;
   }
 
   async function load() {
@@ -235,6 +250,7 @@ export const useSettingsStore = defineStore("settings", () => {
       recentSessionIds: recentSessionIds.value,
       vaultLockEnabled: vaultLockEnabled.value,
       closeToTray: closeToTray.value,
+      configSync: configSync.value,
     };
     // 后端返回**合并结果**（多开时可能含另一实例的修改）：回灌到 store，
     // 使前端与后端基线一致——否则"改回原值"会被误判成"没改过"而被磁盘上的
@@ -366,6 +382,7 @@ export const useSettingsStore = defineStore("settings", () => {
     recentSessionIds,
     vaultLockEnabled,
     closeToTray,
+    configSync,
     loaded,
     load,
     save,

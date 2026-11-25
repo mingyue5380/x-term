@@ -11,7 +11,6 @@ import SplitArea from "@/components/SplitArea.vue";
 import WorkspaceSplitLayout from "@/components/WorkspaceSplitLayout.vue";
 import MonitorPanel from "@/components/MonitorPanel.vue";
 import AiPanel from "@/components/AiPanel.vue";
-import TabBar, { type TabBarItem } from "@/components/TabBar.vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { eventToCombo, isModifierOnly, matchesCombo } from "@/utils/shortcut";
 import { useMenuKeyboard } from "@/composables/useMenuKeyboard";
@@ -81,55 +80,44 @@ watch(
   },
 );
 
-// --- Tab 栏（共享 TabBar 组件） ---------------------------------------------
+// --- 标签组 / 标签条事件（标签条与拖拽分屏在 WorkspaceSplitLayout 内） -------
 
 /**
- * TabBar 的激活键：当前活动 tab 的稳定 id。
+ * 点击标签：切换显示。
  *
- * TabBar 的键统一用 tab.id（创建时生成、永不变化、同一会话多开也唯一）——
+ * 标签的键统一用 tab.id（创建时生成、永不变化、同一会话多开也唯一）——
  * 原复合键 `instanceId || session.id` 在复制通道/同会话多开时有歧义：占位
  * tab 的键等于源 tab 的 session.id，点击/关闭占位会命中源 tab（关错对象）。
  */
-const activeTabKey = computed(() => terminals.activeTabId ?? "");
+function onSelectTab(key: string) {
+  terminals.setActive(key);
+  // 切 tab 后把焦点交给新活动终端：否则焦点留在隐藏的旧 pane 的
+  // textarea 上，新终端光标不显示（要再点一下才有）。
+  void nextTick(() => activePaneRef.value?.focus());
+  // 二次校验列宽：恢复可见瞬间的首次 fit 可能取到半布局的失效
+  // 测量（cols 偏小且停留），与 PTY 列宽不一致会让 shell 局部重绘
+  // 错位出残影。布局稳定后由 pane 重新对齐一次。
+  void nextTick(() => activePaneRef.value?.refit());
+}
 
-/** 映射为 TabBar 的数据抽象（键 = 稳定 tab.id，见 activeTabKey 说明）。 */
-const tabItems = computed<TabBarItem[]>(() =>
-  terminals.tabs.map((t) => ({
-    key: t.id,
-    // 重命名（右键菜单）只覆盖本页签的显示标题；displayTitle 已处理回退。
-    title: t.displayTitle,
-    // 监控页签无连接状态语义：用图标区分、不显示状态圆点（面板内容才是状态）。
-    icon: t.kind === "monitor" ? "DataLine" : undefined,
-    hideDot: t.kind === "monitor",
-    connecting: t.connecting,
-    disconnected: t.disconnected,
-    // 「复制」/「复制 SSH 通道」：仅终端页签（监控页签无连接可复制）。
-    // 按活动窗格的会话判断：页签合并后活动窗格可能来自其它会话。
-    duplicable: t.kind === "terminal" && t.activeSession.protocol === "ssh",
-    cloneable:
-      t.kind === "terminal" &&
-      t.activeSession.protocol === "ssh" &&
-      t.panes.some(
-        (p) =>
-          p.session.id === t.activeSession.id &&
-          !!p.instanceId &&
-          !p.disconnected
-      ),
-    // 「重命名」：终端与监控页签均可（只改显示标题，与会话配置无关）。
-    renamable: true,
-    // 「断开连接」：存在已连接窗格，且没有连接中/重连中的窗格（重连进行中
-    // 无法取消，此时不提供断开入口，避免误导）。
-    disconnectable:
-      t.kind === "terminal" &&
-      !t.panes.some((p) => p.connecting || p.reconnecting) &&
-      t.panes.some((p) => !!p.instanceId && !p.disconnected),
-    // 「连接」：任一窗格已断开（断开覆盖层可手动关闭，标签右键保留
-    // 统一重连入口；主动断开不弹覆盖层时尤其依赖这里）。
-    connectable: t.kind === "terminal" && t.panes.some((p) => p.disconnected),
-    // 当前是否在工作区分屏中同屏显示（非活动页签也可同时可见）。
-    inSplit: terminals.visibleTabIds.includes(t.id),
-  })),
-);
+/** 按下某个面板里的终端内容：该标签组成为焦点组（快捷键/工具作用于它）。 */
+function onTabMouseDown(tabId: string) {
+  terminals.setActive(tabId);
+}
+
+/** 面板工具（每个标签条右侧一份）作用于该组的当前页签：先把焦点交给它。 */
+function onGroupOpenLocal(groupId: string) {
+  terminals.focusGroup(groupId);
+  void openLocalTerminal();
+}
+function onGroupReconnect(groupId: string) {
+  terminals.focusGroup(groupId);
+  void reconnectActive();
+}
+function onGroupMore(cmd: string, groupId: string) {
+  terminals.focusGroup(groupId);
+  onMoreCommand(cmd);
+}
 
 // --- 页签关闭（连接中的页签先确认） ------------------------------------------
 
@@ -367,147 +355,6 @@ function onMoreCommand(cmd: string) {
       activePaneRef.value?.focus();
       break;
   }
-}
-
-// --- 拖拽标签分屏（工作区多页签同屏） ------------------------------------
-// TabBar 用 Pointer Events 驱动拖拽：
-// - dragStart/dragMove/contentDrop 由 TabBar 发出；
-// - 指针在本标签条上时 TabBar 自己排序（overOwnStrip=true）；
-// - 指针在标签条外时这里用 elementFromPoint 计算落点，松手把来源页签移到
-//   目标面板的某一侧，让多个终端页同屏显示。
-// 拖到自己所在面板不做任何事（不复制出第二份连接）。
-
-/** 正在拖拽的页签 id。 */
-const dragTabKey = ref<string | null>(null);
-
-/** 落点覆盖层几何（相对 .panes 容器的 px）与提示文案。 */
-const dropPreview = ref<{
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-} | null>(null);
-const dropHint = ref("");
-
-const panesRef = ref<HTMLElement | null>(null);
-
-function clearDropPreview() {
-  dropPreview.value = null;
-  dropHint.value = "";
-}
-
-function onTabDragStart(key: string) {
-  dragTabKey.value = key;
-  // 上一次拖拽若在异常路径下结束，可能残留落点预览；新拖拽从干净状态开始。
-  clearDropPreview();
-}
-
-function onTabDragEnd() {
-  dragTabKey.value = null;
-  clearDropPreview();
-}
-
-/** 从指针下元素解析工作区面板（页签 id）。 */
-function tabIdFromElement(el: HTMLElement | null): string | null {
-  const paneEl = el?.closest?.("[data-tab-id]") as HTMLElement | null;
-  if (paneEl?.dataset.tabId) return paneEl.dataset.tabId;
-  const leafEl = el?.closest?.("[data-split-leaf]") as HTMLElement | null;
-  return leafEl?.dataset.splitLeaf ?? null;
-}
-
-/**
- * 计算分屏落点（client 坐标）。指针不在终端内容区时返回 null。
- * 覆盖层高亮**来源页签将落入**的那一半，提示文案说明插入方向。
- */
-function computeDropInfo(clientX: number, clientY: number) {
-  const root = panesRef.value;
-  if (!root) return null;
-  const el = document.elementFromPoint(clientX, clientY) as HTMLElement | null;
-  if (!el || !root.contains(el)) return null;
-  const visible = terminals.visibleTabIds;
-  let targetTabId = tabIdFromElement(el);
-  if (!targetTabId || !visible.includes(targetTabId)) {
-    targetTabId =
-      terminals.activeTabId && visible.includes(terminals.activeTabId)
-        ? terminals.activeTabId
-        : visible[0] ?? "";
-  }
-  if (!targetTabId) return null;
-  const paneEl = root.querySelector<HTMLElement>(`[data-tab-id="${targetTabId}"]`);
-  // 覆盖层只盖内容区（不含分屏面板头），与参考实现的分栏预览一致。
-  const bodyEl = paneEl?.querySelector<HTMLElement>(".ws-pane-body");
-  const rect = (bodyEl ?? paneEl ?? root).getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return null;
-  const dx = (clientX - (rect.left + rect.width / 2)) / rect.width;
-  const dy = (clientY - (rect.top + rect.height / 2)) / rect.height;
-  const horizontal = Math.abs(dx) >= Math.abs(dy);
-  const dir: SplitDirection = horizontal ? "row" : "col";
-  const before = horizontal ? dx < 0 : dy < 0;
-  const base = root.getBoundingClientRect();
-  const left = rect.left - base.left;
-  const top = rect.top - base.top;
-  const preview = horizontal
-    ? {
-        left: before ? left : left + rect.width / 2,
-        top,
-        width: rect.width / 2,
-        height: rect.height,
-      }
-    : {
-        left,
-        top: before ? top : top + rect.height / 2,
-        width: rect.width,
-        height: rect.height / 2,
-      };
-  const hint = horizontal
-    ? before
-      ? "松开：移到左侧分屏"
-      : "松开：移到右侧分屏"
-    : before
-      ? "松开：移到上方分屏"
-      : "松开：移到下方分屏";
-  return { targetTabId, dir, before, preview, hint };
-}
-
-/** 拖拽中：更新落点预览（指针在本标签条上时由 TabBar 排序，清掉内容预览）。 */
-function onTabDragMove(key: string, x: number, y: number, overStrip: boolean) {
-  if (overStrip) {
-    clearDropPreview();
-    return;
-  }
-  const info = computeDropInfo(x, y);
-  // 拖到自己所在面板：不显示落点，也不会复制出第二份。
-  if (!info || info.targetTabId === key) {
-    clearDropPreview();
-    return;
-  }
-  dropPreview.value = info.preview;
-  dropHint.value = info.hint;
-}
-
-/** 拖拽在标签条外松手：按最终指针位置计算落点并移动页签。 */
-function onContentDrop(key: string, x: number, y: number) {
-  const info = computeDropInfo(x, y);
-  clearDropPreview();
-  if (!info) return;
-  if (info.targetTabId === key) {
-    // 拖的是当前正在显示的标签：无处可移动，也不会复制出第二份连接。
-    ElMessage.info("当前标签已在显示中；请把其它标签拖入终端区域分屏");
-    return;
-  }
-  // 把来源页签移动到落点侧；已在分屏中是重排，隐藏页签则加入分屏。
-  if (terminals.splitWorkspaceTab(key, info.targetTabId, info.dir, info.before)) {
-    // 拖拽起点在标签栏，焦点不在终端：落位后把焦点还给被移动的终端。
-    void nextTick(() => activePaneRef.value?.focus());
-  }
-}
-
-/** 点击工作区分屏面板：切换活动页签并把键盘焦点交还给该面板里的终端。 */
-function activateWorkspaceTab(tabId: string) {
-  terminals.setActive(tabId);
-  // 只有焦点，不做 refit：refit 会触发 resize IPC，点击终端任意位置都
-  // 重发 SIGWINCH 没有必要。
-  void nextTick(() => activePaneRef.value?.focus());
 }
 
 /**
@@ -827,9 +674,6 @@ onDeactivated(() => {
   window.removeEventListener("keydown", onScMenuWindowKeydown);
   // 切页时关闭菜单：KeepAlive 缓存的 DOM 会原样带回来，避免残留打开状态。
   closeScMenu();
-  // 拖拽状态兜底清理（正常拖拽会在指针松开时结束；切页时不留提示/落点）。
-  dragTabKey.value = null;
-  clearDropPreview();
 });
 // 兜底：组件真正销毁（如应用退出）时确保清理。
 onBeforeUnmount(() => {
@@ -839,89 +683,19 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="workspace">
-    <div class="tab-bar">
-      <TabBar
-        :tabs="tabItems"
-        :active-key="activeTabKey"
-        empty-hint="从左侧会话树双击连接"
-        @select="
-          (k) => {
-            terminals.setActive(k);
-            // 切 tab 后把焦点交给新活动终端：否则焦点留在隐藏的旧 pane 的
-            // textarea 上，新终端光标不显示（要再点一下才有）。
-            void nextTick(() => activePaneRef?.focus());
-            // 二次校验列宽：恢复可见瞬间的首次 fit 可能取到半布局的失效
-            // 测量（cols 偏小且停留），与 PTY 列宽不一致会让 shell 局部重绘
-            // 错位出残影。布局稳定后由 pane 重新对齐一次。
-            void nextTick(() => activePaneRef?.refit());
-          }
-        "
-        @close="(k) => void requestCloseTab(k)"
-        @move="(from, to, before) => terminals.moveTab(from, to, before)"
-        @command="onTabMenuCommand"
-        @drag-start="onTabDragStart"
-        @drag-move="onTabDragMove"
-        @content-drop="onContentDrop"
-        @drag-end="onTabDragEnd"
-      />
-      <!-- 本地终端：常驻图标按钮，无论有无会话都可用 -->
-      <button
-        class="local-term-btn"
-        title="打开本地终端（默认 Shell 可在设置中配置）"
-        aria-label="打开本地终端"
-        @click="openLocalTerminal"
-      >
-        <el-icon><Monitor /></el-icon>
-      </button>
-      <!-- 终端工具栏（仅终端页签；监控页签无清屏/字号/重连语义）。
-           分屏/广播/清屏/字号统一收进「更多」菜单，顶栏保持简洁；
-           分屏首选手势 = 把页签拖到终端内容区（左/右/上/下四向落点），
-           页签会移动到该侧、多个终端页同屏显示；面板头「−」可移出分屏。 -->
-      <div v-if="activeTerminal" class="term-toolbar">
-        <el-tooltip content="重连" placement="bottom" v-if="activeTerminal.disconnected">
-          <el-button class="tool-btn" link :loading="activeTerminal.reconnecting" @click="reconnectActive">
-            <el-icon><Refresh /></el-icon>
-          </el-button>
-        </el-tooltip>
-        <el-dropdown trigger="click" placement="bottom-end" @command="onMoreCommand">
-          <el-button class="tool-btn" link title="更多">
-            <el-icon><MoreFilled /></el-icon>
-          </el-button>
-          <template #dropdown>
-            <el-dropdown-menu>
-              <el-dropdown-item command="split-row" :icon="'Right'">
-                向右分屏 (Alt+Shift+=)
-              </el-dropdown-item>
-              <el-dropdown-item command="split-col" :icon="'Bottom'">
-                向下分屏 (Alt+Shift+-)
-              </el-dropdown-item>
-              <el-dropdown-item command="broadcast" :icon="'Bell'" divided>
-                {{ terminals.broadcastInput ? "关闭广播输入" : "广播输入" }} (Alt+Shift+B)
-              </el-dropdown-item>
-              <el-dropdown-item command="clear" :icon="'Delete'">
-                清屏
-              </el-dropdown-item>
-              <el-dropdown-item command="zoom-in" :icon="'ZoomIn'" divided>
-                字体增大 (Ctrl+=)
-              </el-dropdown-item>
-              <el-dropdown-item command="zoom-out" :icon="'ZoomOut'">
-                字体减小 (Ctrl+-)
-              </el-dropdown-item>
-            </el-dropdown-menu>
-          </template>
-        </el-dropdown>
-      </div>
-    </div>
     <div class="workspace-body">
-      <!-- 拖拽页签到此区域可分屏：把该页签移到落点侧，与目标页签同时显示 -->
-      <div ref="panesRef" class="panes">
+      <div class="panes">
+        <!-- 分屏标签组：每个面板有自己的标签条（本地终端 / 重连 / 更多）与内容区；
+             把标签拖到终端区域即在该侧新建面板，多个终端页同屏显示；拖到另一个
+             标签条则把标签并入该面板。拖拽与落点逻辑在组件内。 -->
         <WorkspaceSplitLayout
-          v-if="terminals.tabs.length > 0"
-          :layout="terminals.workspaceLayout"
-          :tabs="terminals.tabs"
-          :active-tab-id="terminals.activeTabId"
-          @activate="activateWorkspaceTab"
-          @remove="terminals.removeTabFromWorkspace"
+          @select="onSelectTab"
+          @close="(k: string) => void requestCloseTab(k)"
+          @command="onTabMenuCommand"
+          @tab-mouse-down="onTabMouseDown"
+          @open-local="onGroupOpenLocal"
+          @reconnect="onGroupReconnect"
+          @more="onGroupMore"
         >
           <template #tab="{ tab }">
             <!-- 服务器监控页签：自建 SSH 连接采集，与终端实例无关；隐藏时仍
@@ -937,20 +711,12 @@ onBeforeUnmount(() => {
               @pane-input="(pid: string, d: string) => onPaneInput(tab, pid, d)"
             />
           </template>
+          <template #empty>
+            <div class="workspace-empty">
+              还没有打开任何终端。请从左侧会话树连接一台服务器。
+            </div>
+          </template>
         </WorkspaceSplitLayout>
-        <div v-if="terminals.tabs.length === 0" class="workspace-empty">
-          还没有打开任何终端。请从左侧会话树连接一台服务器。
-        </div>
-        <!-- 拖拽落点：高亮来源页签将落入的一半（分屏预览） -->
-        <div v-if="dropPreview" class="split-drop-overlay" :style="dropPreview">
-          <div class="split-drop-tint" />
-          <span class="split-drop-pill">{{ dropHint }}</span>
-        </div>
-        <!-- 拖拽操作提示：跟随拖拽状态出现 -->
-        <div v-if="dragTabKey" class="tab-drag-hint" aria-hidden>
-          <el-icon><FullScreen /></el-icon>
-          拖入其它标签到终端区域可分屏显示 · 拖到标签栏可排序
-        </div>
       </div>
       <!-- 终端助手面板：仅在终端页显示，与 DB 助手完全隔离 -->
       <AiPanel domain="ssh" />
@@ -1134,57 +900,6 @@ onBeforeUnmount(() => {
   height: 100%;
   overflow: hidden;
 }
-.tab-bar {
-  display: flex;
-  align-items: center;
-  height: 38px;
-  background: var(--el-bg-color-overlay);
-  border-bottom: 1px solid var(--el-border-color-lighter);
-  padding: 0 8px;
-  flex-shrink: 0;
-}
-/* 本地终端按钮：tab 栏右侧常驻（方形描边图标按钮，悬停主色化）。 */
-.local-term-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 26px;
-  padding: 0;
-  margin-left: 6px;
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: var(--app-radius-sm);
-  background: var(--el-fill-color-blank);
-  color: var(--el-text-color-regular);
-  font-size: 14px;
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
-}
-.local-term-btn:hover {
-  border-color: var(--el-color-primary-light-5);
-  color: var(--el-color-primary);
-  background: var(--el-color-primary-light-9);
-}
-.term-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  padding: 0 6px 0 8px;
-  border-left: 1px solid var(--el-border-color-lighter);
-  margin-left: 4px;
-  flex-shrink: 0;
-}
-.tool-btn {
-  padding: 5px;
-  border-radius: var(--app-radius-sm);
-  color: var(--el-text-color-secondary);
-  transition: background-color 0.15s ease, color 0.15s ease;
-}
-.tool-btn:hover {
-  color: var(--el-color-primary);
-  background: var(--el-fill-color-light);
-}
 .workspace-body {
   flex: 1;
   min-height: 0;
@@ -1197,62 +912,6 @@ onBeforeUnmount(() => {
   min-width: 0;
   position: relative;
   background: var(--el-bg-color-page);
-}
-/* 拖拽落点覆盖层：半透明高亮来源页签将落入的一半 + 虚线边界 + 居中提示 */
-.split-drop-overlay {
-  position: absolute;
-  z-index: 40;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border: 1px dashed var(--el-color-primary-light-5);
-  border-radius: var(--app-radius-sm);
-  pointer-events: none;
-  box-sizing: border-box;
-}
-/* 真正的半透明主色填充（Element 的 light-9 是不透明浅色，无法透出终端内容） */
-.split-drop-tint {
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  background: var(--el-color-primary);
-  opacity: 0.12;
-}
-.split-drop-pill {
-  position: relative;
-  z-index: 1;
-  padding: 6px 12px;
-  border: 1px solid var(--el-color-primary-light-5);
-  border-radius: 999px;
-  background: var(--el-bg-color-overlay);
-  box-shadow: var(--app-shadow-2);
-  color: var(--el-text-color-primary);
-  font-size: 11.5px;
-  white-space: nowrap;
-}
-/* 拖拽过程提示：底部居中的操作说明 */
-.tab-drag-hint {
-  position: absolute;
-  left: 50%;
-  bottom: 14px;
-  transform: translateX(-50%);
-  z-index: 45;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 14px;
-  border: 1px solid var(--el-color-primary-light-5);
-  border-radius: 999px;
-  background: var(--el-bg-color-overlay);
-  box-shadow: var(--app-shadow-2);
-  color: var(--el-text-color-regular);
-  font-size: 11.5px;
-  white-space: nowrap;
-  pointer-events: none;
-}
-.tab-drag-hint .el-icon {
-  color: var(--el-color-primary);
-  font-size: 13px;
 }
 /* 监控页签容器：撑满面板并可滚动（面板本身是内容高度布局，
    矮窗口/多指标时需要滚动而不是被裁切） */

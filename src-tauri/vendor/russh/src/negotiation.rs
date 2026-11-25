@@ -173,6 +173,29 @@ pub(crate) trait Select {
 
     fn select<S: AsRef<str> + Clone>(a: &[S], b: &[u8]) -> Option<(bool, S)>;
 
+    /// 读取一个算法 name-list，先校验再交给 [`Select::select`] 解析。
+    ///
+    /// 回移 RUSTSEC-2026-0494（上游 72b250aa）：name-list 超过 16 KiB 或 1024 项
+    /// 即拒绝。0.45 的 `select` 是原地按逗号切分、不逐项分配，不存在上游修复的
+    /// 那种放大；这里沿用同一上限，使 vendored 副本的边界解码与上游一致。
+    fn read_name_list<'a>(r: &mut Position<'a>) -> Result<&'a [u8], Error> {
+        let list = r.read_string()?;
+        if list.len() > MAX_NAME_LIST_BYTES {
+            return Err(Error::Inconsistent);
+        }
+        if list.split(|&b| b == b',').nth(MAX_NAME_LIST_ENTRIES).is_some() {
+            return Err(Error::Inconsistent);
+        }
+        Ok(list)
+    }
+}
+
+/// name-list 的字节上限（RUSTSEC-2026-0494）。
+const MAX_NAME_LIST_BYTES: usize = 16 * 1024;
+/// name-list 的条目上限（RUSTSEC-2026-0494）。
+const MAX_NAME_LIST_ENTRIES: usize = 1024;
+
+impl Select {
     /// `available_host_keys`, if present, is used to limit the host key algorithms to the ones we have keys for.
     fn read_kex(
         buffer: &[u8],
@@ -183,7 +206,7 @@ pub(crate) trait Select {
 
         // Key exchange
 
-        let kex_string = r.read_string()?;
+        let kex_string = Self::read_name_list(&mut r)?;
         let (kex_both_first, kex_algorithm) = Self::select(&pref.kex, kex_string).ok_or_else(||
         {
             debug!(

@@ -57,6 +57,8 @@ rand = "0.8"
 zeroize = { version = "1", features = ["derive"] }
 # 更新包完整性校验
 sha2 = "0.10"
+# 更新清单签名校验（Ed25519；已是 russh-keys 的传递依赖，不引入新 crate）
+ed25519-dalek = "2"
 # TOTP（MFA 验证码生成）
 # 注：totp-rs 实际发布到 5.x（5.7.2 为当前最新）。原 `^1.5` 在 registry 中无可匹配版本，
 # 故改为 `^5.7`。使用 default-features = false 以避免引入 url/qr 等额外依赖；

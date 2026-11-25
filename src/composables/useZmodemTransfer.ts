@@ -3,13 +3,16 @@
 // 基于 zmodem.js（FGasper fork）实现 rz 上传 / sz 下载：
 // - 所有远端输出字节先喂给 Sentry 检测 ZMODEM 起始序列（ZRQINIT/ZRINIT），
 //   非 ZMODEM 数据原样转发到终端（to_terminal），协议期间自动屏蔽回显。
+// - 写终端前剥离协议残留（初始 ZRINIT/ZRQINIT 头与触发提示行）：zmodem.js
+//   会把触发会话的初始头转发给终端，rz 结束后会留下 "e.**B0100..." 尾巴。
 // - 检测到会话后：远端 sz（receive 会话）→ 每个文件解析保存路径后落盘
-//   （设置了默认下载目录时直接落盘并自动重命名，否则逐文件弹保存对话框），
+//   （设置了默认下载目录时直接落盘并自动重命名；多文件会话只选一次目录，
+//   后续自动避让重名；单文件弹另存为对话框），
 //   并在全局下载列表（transfer store，框架顶部可呼出）记录进度；
 //   远端 rz（send 会话）→ 弹文件选择框逐文件流式发送。
 //   对话框走无父窗口的自定义命令（api/terminal.ts zmodemPickFiles/
-//   zmodemSaveFile）：带 owner 的原生模态框会禁用主窗口，期间 WebView2
-//   会把光标置为隐藏（弹窗内鼠标不可见），无 owner 则不触发。
+//   zmodemSaveFile/zmodemPickFolder）：带 owner 的原生模态框会禁用主窗口，
+//   期间 WebView2 会把光标置为隐藏（弹窗内鼠标不可见），无 owner 则不触发。
 // - sender 回调把协议字节写回 SSH channel，并串成 promise 链：
 //   上传时等链上的写确认（terminal_write 的 ack 背压）再读下一块，
 //   避免无界输入队列把整个文件堆进内存。
@@ -19,7 +22,7 @@ import { ref } from "vue";
 import type { Terminal } from "@xterm/xterm";
 import { create, open as openFile, stat } from "@tauri-apps/plugin-fs";
 import { ElMessage } from "element-plus";
-import { zmodemPickFiles, zmodemSaveFile } from "@/api/terminal";
+import { zmodemPickFiles, zmodemPickFolder, zmodemSaveFile } from "@/api/terminal";
 import { configuredDownloadDir, uniquePathIn, usableDownloadDir } from "@/utils/downloadPath";
 import { useTransferStore } from "@/stores/transfer";
 import Zmodem from "zmodem.js";
@@ -47,6 +50,56 @@ const READ_CHUNK = 1024 * 1024;
 /** 末尾 "*" 暂扣的最长保留时间（见 feed 的旁路分支）。起始序列是连续突发，
  *  静默超过该值即判定为普通输出并补写终端。 */
 const CARRY_FLUSH_MS = 50;
+
+// --- 写终端前的 ZMODEM 协议残留过滤 -----------------------------------------
+// zmodem.js 的 Sentry 会把触发会话的初始 ZRINIT/ZRQINIT 头「原样送给终端」
+//（其源码注释明确如此），而远端 rz 会先在同一行打印 "rz waiting to receive."。
+// 上传结束后 shell 提示符用回车覆盖行首，行尾便残留 "e.**B0100000023be50"
+// 这类半截文本。协议头对用户无意义，这里在写终端前整段剥掉。
+
+/** HEX 头完整长度：4 字节前缀（** / ZDLE / 'B'）+ 14 字节十六进制。 */
+const ZMODEM_HEX_HEADER_LEN = 18;
+
+function isHexDigitByte(b: number): boolean {
+  return (
+    (b >= 0x30 && b <= 0x39) || // 0-9
+    (b >= 0x41 && b <= 0x46) || // A-F
+    (b >= 0x61 && b <= 0x66) // a-f
+  );
+}
+
+/** 从 i 起是否为完整的 ZMODEM HEX 头。 */
+function isHexHeaderAt(bytes: number[], i: number): boolean {
+  if (
+    i + ZMODEM_HEX_HEADER_LEN > bytes.length ||
+    bytes[i] !== 0x2a ||
+    bytes[i + 1] !== 0x2a ||
+    bytes[i + 2] !== 0x18 ||
+    bytes[i + 3] !== 0x42
+  ) {
+    return false;
+  }
+  for (let j = i + 4; j < i + ZMODEM_HEX_HEADER_LEN; j++) {
+    if (!isHexDigitByte(bytes[j])) return false;
+  }
+  return true;
+}
+
+/** 从 i 起到结尾是否只是「可能成长为 HEX 头」的前缀（数据块在头部中途
+ *  结束）。调用方暂扣到下一块再判定，避免半截协议头写进终端。
+ *  仅 ZDLE 已出现时才暂扣：单独的 "*"/"**" 不足以判定，直接透传，
+ *  否则会话结束后的普通输出会一直卡在暂扣里（不再经过本回调）。 */
+function isHexHeaderPrefixAt(bytes: number[], i: number): boolean {
+  const remain = bytes.length - i;
+  if (remain < 3) return false;
+  if (bytes[i] !== 0x2a || bytes[i + 1] !== 0x2a || bytes[i + 2] !== 0x18) return false;
+  if (remain === 3) return true;
+  if (bytes[i + 3] !== 0x42) return false;
+  for (let j = i + 4; j < bytes.length; j++) {
+    if (!isHexDigitByte(bytes[j])) return false;
+  }
+  return true;
+}
 
 export function useZmodemTransfer(
   getTerm: () => Terminal | null,
@@ -154,11 +207,18 @@ export function useZmodemTransfer(
     ]);
   }
 
-  /** 会话结束（正常结束 / 取消 / 对方中止）统一回收状态。 */
-  function onSessionEnd() {
+  /**
+   * 会话结束（正常结束 / 取消 / 对方中止）统一回收状态。
+   * `aborted`：会话是被中止的（区别于协议正常收尾），决定批量下载的收尾提示。
+   */
+  function onSessionEnd(aborted = false) {
     active.value = false;
     progress.value = null;
     session = null;
+    // 批量下载的汇总提示兜底：files_remaining 缺失/不准时按预期数触发不了，
+    // 中途失败/取消的批次也需要一条收尾提示（reset 已先复位批量状态，不会
+    // 在连接重绑时误报）。
+    showBatchSummary(aborted ? "aborted" : "ended");
     lastActivityAt = Date.now();
     if (closeWatchdog) {
       clearTimeout(closeWatchdog);
@@ -216,19 +276,139 @@ export function useZmodemTransfer(
   // store 在传输回调运行时获取（pinia 此时已激活；避免模块顶层依赖）。
   const transfer = useTransferStore();
 
+  // --- 多文件下载：会话级保存目录 --------------------------------------------
+  // 远端 `sz a b c` 会逐个文件报价（ZFILE 里的 files_remaining 含当前文件数）。
+  // 没有默认下载目录时，旧实现每个文件弹一次另存为对话框（点多次）；多文件
+  // 会话改为只在第一帧问一次目录，后续文件自动避让重名落盘，单文件仍走
+  // 原生的另存为对话框（文件名可改）。
   /**
-   * 解析保存路径：设置了默认下载目录且目录仍存在 → 直接在目录内自动命名
-   * （同名文件加 " (n)" 后缀，不弹框）；否则回退保存对话框（用户取消返回
-   * null）。默认目录失效（被删除/移动）时提示一次并回退对话框，不静默失败。
+   * 批量下载的收尾方式：
+   * - `counted`：已达到首帧声明的文件数；
+   * - `ended`：会话协议正常收尾（ZFIN/OO）；
+   * - `aborted`：会话被中止（取消 / 失败 / 对端中止 / 连接断开）。
    */
-  async function resolveSavePath(name: string): Promise<string | null> {
+  type BatchOutcome = "counted" | "ended" | "aborted";
+
+  /** 本次会话是否多文件（首帧 files_remaining > 1，或同一会话出现第二个报价）。 */
+  let multiFile = false;
+  /** 本次会话已收到的文件报价数（files_remaining 缺失时的多文件判定兜底）。 */
+  let sessionOfferCount = 0;
+  /** 本次批量下载的文件总数（首帧 files_remaining，含当前文件）；0 = 未知。 */
+  let batchExpected = 0;
+  /** 已成功落盘的文件数。 */
+  let batchDoneCount = 0;
+  /** 批量完成提示是否已展示（避免多文件收尾重复弹）。 */
+  let batchSummaryShown = false;
+  /**
+   * session_end 到来时仍有文件在收尾（刷盘 / 关句柄未完成）：汇总提示先挂起，
+   * 等最后一个 offer 处理完再出——最后一个文件的成功数是在刷盘之后才累加的，
+   * 立刻汇总会把它漏掉（声明了总数时还会误报「成功 N-1 / 共 N」）。
+   */
+  let batchSummaryPending: BatchOutcome | null = null;
+  /** 本次批量下载选择的目录；null 表示尚未选择或用户取消。 */
+  let batchSaveDir: string | null = null;
+  /** 是否已尝试过目录选择（取消后不再逐文件重弹）。 */
+  let batchDirPrompted = false;
+  /** 用户在目录选择里取消：整个会话应终止，而不是逐文件 skip。 */
+  let batchCancelled = false;
+  /** 默认下载目录失效的提示是否已展示（批量时只提示一次）。 */
+  let missingDirWarned = false;
+
+  function resetBatchState() {
+    multiFile = false;
+    sessionOfferCount = 0;
+    batchExpected = 0;
+    batchDoneCount = 0;
+    batchSummaryShown = false;
+    batchSummaryPending = null;
+    batchSaveDir = null;
+    batchDirPrompted = false;
+    batchCancelled = false;
+    missingDirWarned = false;
+  }
+
+  /**
+   * 解析保存路径：
+   * - 设置了默认下载目录且目录仍存在 → 直接自动命名落盘（零点击）；
+   * - 多文件会话（ZFILE 的 files_remaining > 1）→ 只选一次目录，后续自动命名；
+   * - 单文件 → 另存为对话框（可改名）。
+   * 用户取消返回 null；目录选择取消时置 batchCancelled，由调用方终止会话。
+   */
+  async function resolveSavePath(
+    name: string,
+    filesRemaining?: number | null,
+  ): Promise<string | null> {
+    // lrzsz 的 files_remaining 含当前文件：>1 说明后面还有文件，标记多文件
+    // 会话（与保存方式无关：默认目录/批量目录下逐文件 success 也改为汇总）。
+    if (!multiFile && typeof filesRemaining === "number" && filesRemaining > 1) {
+      multiFile = true;
+      batchExpected = filesRemaining;
+    }
     const dir = await usableDownloadDir();
     if (dir) return uniquePathIn(dir, name);
     const configured = configuredDownloadDir();
-    if (configured) {
-      ElMessage.warning(`默认下载目录不存在，已改用另存为对话框：${configured}`);
+    if (configured && !missingDirWarned) {
+      missingDirWarned = true;
+      ElMessage.warning(
+        `默认下载目录不存在，已改用${multiFile ? "目录选择" : "另存为对话框"}：${configured}`,
+      );
+    }
+    if (multiFile) {
+      if (!batchDirPrompted) {
+        batchDirPrompted = true;
+        batchSaveDir = await zmodemPickFolder(
+          batchExpected > 0
+            ? `选择保存目录（本次共 ${batchExpected} 个文件）`
+            : "选择保存目录（其余文件保存到此处）",
+        ).catch(() => null);
+        if (!batchSaveDir) {
+          batchCancelled = true;
+          return null;
+        }
+      }
+      return batchSaveDir ? uniquePathIn(batchSaveDir, name) : null;
     }
     return zmodemSaveFile("保存文件（ZMODEM 下载）", name).catch(() => null);
+  }
+
+  /**
+   * 批量下载的汇总提示（替代逐文件 success 弹窗）。
+   *
+   * 已达到首帧声明的文件数，或会话正常收尾 → "完成"；会话被中止且未达到声明数
+   * → "已结束" / "已中止"。声明数未知（发送端不带 files_remaining）时无法靠
+   * 计数判定完成，只能看会话是否正常收尾——中止的批次不能再报"完成"。
+   * 一个都没成功时不提示（逐文件的失败 / 取消提示已经给过）。
+   */
+  function showBatchSummary(outcome: BatchOutcome) {
+    if (!multiFile || batchSummaryShown || batchDoneCount === 0) return;
+    // 还有文件在收尾：等它处理完（成功数已累加）再出，见 flushPendingBatchSummary。
+    if (offersInFlight > 0) {
+      batchSummaryPending = outcome;
+      return;
+    }
+    batchSummaryShown = true;
+    const complete =
+      outcome !== "aborted" || (batchExpected > 0 && batchDoneCount >= batchExpected);
+    if (complete) {
+      ElMessage.success(`批量下载完成：共 ${batchDoneCount} 个文件`);
+    } else if (batchExpected > 0) {
+      ElMessage.warning(`批量下载已结束：成功 ${batchDoneCount} / 共 ${batchExpected} 个文件`);
+    } else {
+      ElMessage.warning(`批量下载已中止：已成功 ${batchDoneCount} 个文件`);
+    }
+  }
+
+  /** 每个文件成功后调用：达到首帧声明的文件数时立即汇总，不等会话收尾。 */
+  function maybeShowBatchSummary() {
+    if (batchExpected > 0 && batchDoneCount >= batchExpected) showBatchSummary("counted");
+  }
+
+  /** 最后一个在途 offer 处理完时调用：会话已结束则补出挂起的汇总提示。 */
+  function flushPendingBatchSummary() {
+    if (offersInFlight > 0 || !batchSummaryPending) return;
+    const outcome = batchSummaryPending;
+    batchSummaryPending = null;
+    showBatchSummary(outcome);
   }
 
   async function runReceive(sess: ZmodemSession) {
@@ -254,6 +434,8 @@ export function useZmodemTransfer(
     } finally {
       offersInFlight--;
       if (!sess.aborted()) armCloseWatchdog(sess);
+      // 会话已结束（最后一个文件刷盘期间收到 ZFIN/OO）：现在成功数已定，补出汇总。
+      flushPendingBatchSummary();
     }
   }
 
@@ -261,9 +443,27 @@ export function useZmodemTransfer(
     const details = offer.get_details();
     const name = (details.name || "unnamed").split(/[\\/]/).pop() || "unnamed";
 
+    // 兜底：发送端不带 files_remaining（或口径为"本文件之后还剩几个"）时，
+    // 同一会话出现第二个报价即判定为多文件，此后不再逐文件弹另存为。
+    sessionOfferCount++;
+    if (sessionOfferCount > 1) multiFile = true;
+
     // 对话框命令异常（后端错误）按取消处理，避免走"传输异常"误报路径。
-    const path = await resolveSavePath(name).catch(() => null);
+    const path = await resolveSavePath(name, details.files_remaining).catch(() => null);
+    // 对话框打开期间会话已被重置/中止（连接断开、页签关闭）：不再响应该报价，
+    // 否则用户选完路径后仍会落盘，并对已中止的会话调 accept/skip。
+    if (session !== sess) return;
     if (!path) {
+      if (batchCancelled) {
+        // 多文件时在目录选择里取消：终止整个会话（别让远端继续逐个报价、
+        // 也别逐文件 skip 拖 5 秒）。发生在首个 ZFILE 报价、尚未发 ZRPOS，
+        // 远端没有文件数据在发，不需要静默排空（避免把随后出现的 shell
+        // 提示符一并吞掉）；协议头由 writeTerminalBytes 剥离。
+        ElMessage.warning("已取消批量下载");
+        sendHardAbort();
+        sess.abort();
+        return;
+      }
       // 用户取消：跳过该文件（ZSKIP），远端继续下一个或结束会话。
       //
       // 注意：Receive 会话没有 close() 方法（只有 Send 有），不能像上传那样
@@ -388,7 +588,11 @@ export function useZmodemTransfer(
         ElMessage.warning(`下载已中止：${name}`);
       } else {
         transfer.update(taskId, { status: "done", endedAt: Date.now() });
-        ElMessage.success(`已下载：${name}`);
+        // 成功数对整个会话累计（含多文件判定成立之前完成的文件）。
+        batchDoneCount++;
+        // 批量下载：逐文件 success 弹窗会刷屏，改为全部完成后汇总一条。
+        if (multiFile) maybeShowBatchSummary();
+        else ElMessage.success(`已下载：${name}`);
       }
       // ZFIN 收尾是协议**自动完成**的：远端 sz 发完文件后发 ZFIN，
       // zmodem.js 的 Receive 会话会自动回 ZFIN、收到 OO 后触发 session_end
@@ -522,6 +726,53 @@ export function useZmodemTransfer(
   // Sentry / 生命周期
   // ---------------------------------------------------------------------------
 
+  /** 暂扣的终端输出尾部：可能是被数据块边界截断的 ZMODEM HEX 头。 */
+  let terminalCarry: number[] = [];
+
+  /**
+   * 把 Sentry 放行的非协议字节写终端（剥掉 ZMODEM HEX 头残留）。
+   *
+   * zmodem.js 会把触发会话的初始头原样转发给终端；上传/下载结束后提示符
+   * 回车覆盖行首时，行尾就留下协议头碎片。这里整段剥离（含跨块拆分的头），
+   * 并对尾部可能是半截头的数据暂扣到下一块，避免残片提前写进终端。
+   */
+  function writeTerminalBytes(octets: number[]) {
+    // 快速路径：无暂扣且不含 ZDLE。ZMODEM 头必然含 0x18，可直接透传。
+    if (!terminalCarry.length && octets.indexOf(0x18) === -1) {
+      writeOutput(new Uint8Array(octets));
+      return;
+    }
+    const data = terminalCarry.length ? terminalCarry.concat(octets) : octets;
+    terminalCarry = [];
+    const out: number[] = [];
+    let i = 0;
+    while (i < data.length) {
+      if (data[i] === 0x2a) {
+        if (isHexHeaderAt(data, i)) {
+          i += ZMODEM_HEX_HEADER_LEN;
+          // HEX 头固定以 CR/LF 收尾（lrzsz 用 0x8a）：属于协议框架，
+          // 一并剥掉，避免终端多出一个空行。
+          if (i < data.length && data[i] === 0x0d) i++;
+          if (i < data.length && (data[i] === 0x0a || data[i] === 0x8a)) i++;
+          continue;
+        }
+        if (isHexHeaderPrefixAt(data, i)) {
+          terminalCarry = data.slice(i);
+          break;
+        }
+      }
+      out.push(data[i++]);
+    }
+    if (out.length) writeOutput(new Uint8Array(out));
+  }
+
+  /** 擦除 ZMODEM 触发行（如 "rz waiting to receive.**B..."）。
+   *
+   * 直接写控制序列，绕过输出编码解码器，避免打断 GBK 等流式解码状态。 */
+  function clearTriggerLine() {
+    getTerm()?.write("\r\x1b[2K");
+  }
+
   function handleDetect(detection: ZmodemDetection) {
     // 防御：会话进行中，或刚取消过传输（远端残留起始帧重试）时拒绝新检测。
     if (active.value || Date.now() < suppressUntil) {
@@ -529,9 +780,18 @@ export function useZmodemTransfer(
       return;
     }
     const sess = detection.confirm();
+    // 新会话：重置多文件下载的目录选择/计数状态。
+    resetBatchState();
+    // 擦掉触发行：同步清一次清掉此前分块透传的触发文本（远端 rz 的
+    // "rz waiting to receive."）；微任务再清一次——Sentry 在 on_detect
+    // 返回后才把本数据块写终端，残尾此时才落到行上。
+    clearTriggerLine();
+    queueMicrotask(clearTriggerLine);
     session = sess;
     active.value = true;
-    sess.on("session_end", onSessionEnd);
+    // session_end 在 abort() 里同样会触发，且此时 sess.aborted() 已置位——据此
+    // 区分「被中止」与「协议正常收尾」（批量下载的收尾提示需要）。
+    sess.on("session_end", () => onSessionEnd(sess.aborted()));
     void (async () => {
       try {
         if (sess.type === "receive") {
@@ -553,7 +813,7 @@ export function useZmodemTransfer(
   function init() {
     sentry = new Zmodem.Sentry({
       to_terminal: (octets) => {
-        writeOutput(new Uint8Array(octets));
+        writeTerminalBytes(octets);
       },
       sender,
       on_detect: handleDetect,
@@ -588,7 +848,9 @@ export function useZmodemTransfer(
         clearTimeout(carryFlushTimer);
         carryFlushTimer = null;
       }
-      if (merged.indexOf(0x18) === -1) {
+      // 上一块尾部暂扣着半截协议头时不能走旁路：续块不含 ZDLE，但只有喂给
+      // Sentry 才能拼出完整起始序列完成检测（暂扣也会一并判定/剥除）。
+      if (merged.indexOf(0x18) === -1 && !terminalCarry.length) {
         // 不可能含 ZMODEM 起始序列：直写终端，扣住尾部 "*" 前缀。
         const hold = trailingStartPrefixLen(merged);
         if (hold > 0) {
@@ -604,9 +866,37 @@ export function useZmodemTransfer(
       }
       consumeChunked(merged);
     } catch (err) {
-      // 协议异常（如对方中止）会抛错；session_end 事件负责复位状态。
+      // 协议异常（对方中止 / 收尾帧不符预期 / 偏移不匹配）会从 consume 抛出。
+      // 会话还活着时抛错，说明 zmodem.js 状态机已不可恢复：只记日志的话
+      // active 会一直为 true（键盘被门控），Sentry 还会把后续输出继续喂给
+      // 坏掉的会话——终端冻结到 30s 收尾看门狗 / 60s 无数据超时才恢复。
       console.warn("[zmodem] consume 异常", err);
+      // 例外：「未处理的头」不改会话状态，可恢复（见 isUnhandledHeaderError）。
+      if (isUnhandledHeaderError(err)) return;
+      abortBrokenSession();
     }
+  }
+
+  /** consume 抛出协议异常且会话尚未结束时调用：立即中止，恢复输出透传。 */
+  function abortBrokenSession() {
+    if (!active.value || !session || session.aborted()) return;
+    startDiscard();
+    sendHardAbort();
+    session.abort();
+    ElMessage.error("ZMODEM 会话异常，已中止传输");
+  }
+
+  /**
+   * zmodem.js 收到「当前状态没有处理器」的头时抛的错误（"Unhandled header: X"）。
+   *
+   * 这类错误是**可恢复**的：抛出前不改任何会话状态（在等的应答照常处理）。
+   * 典型来源是 lrzsz 的 rz：收到报价前它按超时周期重发 ZRINIT（zmodem.js 源码
+   * 注释：初次之后还会再发 4 次），文件选择框多开一会儿就会遇到——若据此中止
+   * 会话，选文件稍慢的上传会被无声掐断。不能按「状态机已坏」处理。
+   */
+  function isUnhandledHeaderError(err: unknown): boolean {
+    const msg = err instanceof Error ? err.message : String(err);
+    return msg.includes("Unhandled header:");
   }
 
   /** 分块喂 Sentry 的块大小：zsentry 内部 `cache.push.apply(cache, array_like)`
@@ -669,6 +959,9 @@ export function useZmodemTransfer(
    *  再清引用。同时终止静默排空窗口——否则窗口内新会话的 attach 快照与
    *  首批 live 事件会被 shouldDiscard 整段吞掉，新会话首屏空白。 */
   function reset() {
+    // 批量下载状态属于旧会话（可能停在目录对话框上）：须先于 abort 复位——
+    // abort 会同步触发 session_end（汇总提示），先复位才不会弹旧批次的收尾提示。
+    resetBatchState();
     if (session && !session.aborted()) session.abort();
     if (discardGapTimer) clearTimeout(discardGapTimer);
     discardGapTimer = null;
@@ -677,6 +970,8 @@ export function useZmodemTransfer(
     if (carryFlushTimer) clearTimeout(carryFlushTimer);
     carryFlushTimer = null;
     bypassCarry = new Uint8Array(0);
+    // 终端输出的半截协议头同样属于旧会话，丢弃（不能写进新连接画面）。
+    terminalCarry = [];
     onSessionEnd();
   }
 

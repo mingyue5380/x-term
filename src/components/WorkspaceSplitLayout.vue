@@ -1,14 +1,18 @@
 <script setup lang="ts">
 /**
- * 工作区分屏骨架 + 多页签同屏层。
+ * 工作区分屏：每个标签组一个面板（自己的标签条 + 工具 + 内容区）。
  *
- * 与 SplitArea（页签内窗格）同一套思路：
- * - SplitLayout 只渲染布局几何（叶子 = 空盒子，data-split-leaf = 页签 id）；
- * - 所有页签内容按 tab.id **平铺常驻挂载**，绝对定位到骨架叶子几何上；
- *   不在布局中的页签 display:none 隐藏但保持挂载（终端/监控继续运行）。
- *
- * 分屏（可见叶子 > 1）时每个面板顶部显示一条页签头：标题 + 移出分屏按钮。
- * 移出只改变工作区布局，不关闭终端；关闭终端仍走标签栏的关闭流程。
+ * 结构与交互对齐桌面终端/阅读器的分栏习惯：
+ * - 骨架：SplitLayout 只渲染布局几何，叶子 = 标签组（store 的 groups）；
+ *   每个叶子里的 `.ws-group` 由 flex 直接布局（标签条 38px + 内容区），
+ *   分隔条拖拽时面板随骨架即时变化。
+ * - 内容：**所有页签平铺常驻挂载**在骨架之上的同一层（key = tab.id），按
+ *   "所属标签组的内容区"几何绝对定位。页签在标签组之间移动只改几何，
+ *   不会卸载重建终端（xterm 实例与回滚缓冲保留）。
+ * - 拖拽：TabBar 用 Pointer Events 驱动，这里统一计算落点——
+ *     指针在标签条上 → 插入线（本条自己发起的拖拽由 TabBar 画，跨条由
+ *     这里通过 dropIndex 下发）；指针在终端内容区 → 半透明高亮那一侧，
+ *     松手在该侧新建标签组（多个终端页同屏显示）。
  */
 import {
   computed,
@@ -20,48 +24,109 @@ import {
   ref,
   watch,
 } from "vue";
-import type { SplitBranchNode, SplitNode } from "@/utils/splitLayout";
-import { collectLeafIds } from "@/utils/splitLayout";
+import type { SplitBranchNode, SplitDirection } from "@/utils/splitLayout";
 import SplitLayout from "@/components/SplitLayout.vue";
-import type { TerminalTab } from "@/stores/terminals";
+import TabBar, { type TabBarItem } from "@/components/TabBar.vue";
+import { useTerminalsStore, type TerminalTab, type WorkspaceGroup } from "@/stores/terminals";
 
-const props = defineProps<{
-  layout: SplitNode;
-  tabs: TerminalTab[];
-  activeTabId: string | null;
-}>();
+/** 拖拽落点：某个标签条的第 N 个位置，或某个标签组内容区的某一侧。 */
+export type WorkspaceDropTarget =
+  | { kind: "strip"; groupId: string; index: number }
+  | { kind: "body"; groupId: string; dir: SplitDirection; before: boolean };
+
+const terminals = useTerminalsStore();
+const rootRef = ref<HTMLElement | null>(null);
+
+/** 按布局顺序显示的标签组。 */
+const groups = computed(() => terminals.visibleGroups);
+const isSplit = computed(() => groups.value.length > 1);
+
+// --- 页签 → TabBar 数据 -----------------------------------------------------
+
+function toItem(t: TerminalTab): TabBarItem {
+  return {
+    key: t.id,
+    // 重命名（右键菜单）只覆盖本页签的显示标题；displayTitle 已处理回退。
+    title: t.displayTitle,
+    // 监控页签无连接状态语义：用图标区分、不显示状态圆点。
+    icon: t.kind === "monitor" ? "DataLine" : undefined,
+    hideDot: t.kind === "monitor",
+    connecting: t.connecting,
+    disconnected: t.disconnected,
+    // 「复制」/「复制 SSH 通道」：仅终端页签；按活动窗格的会话判断（页签
+    // 内合并了其它会话的窗格时，tab.session 可能已不是活动窗格的会话）。
+    duplicable: t.kind === "terminal" && t.activeSession.protocol === "ssh",
+    cloneable:
+      t.kind === "terminal" &&
+      t.activeSession.protocol === "ssh" &&
+      t.panes.some(
+        (p) =>
+          p.session.id === t.activeSession.id &&
+          !!p.instanceId &&
+          !p.disconnected
+      ),
+    renamable: true,
+    // 「断开连接」：存在已连接窗格，且没有连接中/重连中的窗格。
+    disconnectable:
+      t.kind === "terminal" &&
+      !t.panes.some((p) => p.connecting || p.reconnecting) &&
+      t.panes.some((p) => !!p.instanceId && !p.disconnected),
+    // 「连接」：任一窗格已断开。
+    connectable: t.kind === "terminal" && t.panes.some((p) => p.disconnected),
+  };
+}
+function groupById(groupId: string): WorkspaceGroup | undefined {
+  return terminals.groups.find((g) => g.id === groupId);
+}
+
+/** 各标签组的 TabBar 数据与当前页签（computed：页签/连接状态变化时才重算）。 */
+const groupViews = computed(() => {
+  const items: Record<string, TabBarItem[]> = {};
+  const active: Record<string, TerminalTab | undefined> = {};
+  for (const g of terminals.visibleGroups) {
+    const tabs = terminals.groupTabs(g.id);
+    items[g.id] = tabs.map(toItem);
+    active[g.id] = tabs.find((t) => t.id === g.activeTabId);
+  }
+  return { items, active };
+});
 
 const emit = defineEmits<{
-  /** 点击面板头/激活面板。 */
-  (e: "activate", tabId: string): void;
-  /** 从分屏移出（不关闭终端）。 */
-  (e: "remove", tabId: string): void;
+  (e: "select", tabId: string): void;
+  (e: "close", tabId: string): void;
+  (e: "command", cmd: string, tabId: string): void;
+  /** 按下标签组内的终端内容：把焦点交给该组（快捷键/工具作用于它）。 */
+  (e: "tabMouseDown", tabId: string): void;
+  /** 面板工具：本地终端 / 重连 / 更多（作用于该标签组当前页签）。 */
+  (e: "openLocal", groupId: string): void;
+  (e: "reconnect", groupId: string): void;
+  (e: "more", cmd: string, groupId: string): void;
 }>();
 
 defineSlots<{
   tab(props: { tab: TerminalTab }): unknown;
+  empty(): unknown;
 }>();
 
-const rootRef = ref<HTMLElement | null>(null);
-/** 可见页签 id（布局顺序）。 */
-const visibleIds = computed(() => collectLeafIds(props.layout));
-const isSplit = computed(() => visibleIds.value.length > 1);
+// --- 内容层几何 -------------------------------------------------------------
+// 页签内容层按"所属标签组内容区"的矩形绝对定位。几何用 **带 px 的字符串**：
+// Vue 的 :style 不会给数字补单位，不带单位的 left/width 会被浏览器丢弃。
 
-/** 每个面板相对根容器的几何（px 字符串）。 */
-const geom = reactive<Record<string, { left: string; top: string; width: string; height: string }>>({});
+// Record 类型带索引签名，可直接作为 :style 绑定（普通 interface 不行）。
+const bodyGeom = reactive<Record<string, Record<string, string>>>({});
 let ro: ResizeObserver | null = null;
 
-/** 读取骨架盒子 rect，同步到可见页签面板。 */
 function recalc() {
   const root = rootRef.value;
   if (!root) return;
   const base = root.getBoundingClientRect();
-  for (const id of visibleIds.value) {
-    if (!id) continue;
-    const box = root.querySelector(`.split-leaf[data-split-leaf="${id}"]`);
-    if (!box) continue;
-    const r = box.getBoundingClientRect();
-    geom[id] = {
+  // 隐藏（切走页面/布局未完成）时不测量：0 尺寸会把内容层钉死在错误位置。
+  if (base.width === 0 || base.height === 0) return;
+  for (const g of terminals.visibleGroups) {
+    const body = root.querySelector<HTMLElement>(`.ws-body[data-group-body="${g.id}"]`);
+    if (!body) continue;
+    const r = body.getBoundingClientRect();
+    bodyGeom[g.id] = {
       left: `${r.left - base.left}px`,
       top: `${r.top - base.top}px`,
       width: `${r.width}px`,
@@ -70,16 +135,26 @@ function recalc() {
   }
 }
 
-// 布局树结构/比例、页签增删 → DOM 更新后重算几何（flush:post 确保骨架先渲染）。
+// 布局树（含分隔条比例）、标签组、页签归属/显示状态变化 → DOM 更新后重测。
 watch(
-  () => [props.layout, props.tabs.length],
+  () => [
+    terminals.workspaceLayout,
+    terminals.groups.map((g) => `${g.id}:${g.activeTabId}`).join("|"),
+    terminals.tabs.map((t) => `${t.id}:${t.groupId ?? ""}`).join("|"),
+  ],
   () => recalc(),
   { deep: true, flush: "post" },
 );
 
-/** 分隔条拖拽：直接写回分支 ratio（store 响应式对象，deep watch 触发重算）。 */
+/** 分隔条拖拽：写回分支 ratio（store 响应式对象，deep watch 触发重测）。 */
 function onRatio(node: SplitBranchNode, ratio: number) {
   node.ratio = ratio;
+}
+
+/** 页签当前是否显示：是所在标签组的当前页签。 */
+function isShown(tab: TerminalTab): boolean {
+  const g = tab.groupId ? groupById(tab.groupId) : undefined;
+  return !!g && g.activeTabId === tab.id;
 }
 
 onMounted(() => {
@@ -87,48 +162,286 @@ onMounted(() => {
   if (rootRef.value) ro.observe(rootRef.value);
   void nextTick(recalc);
 });
-// 终端页被 KeepAlive 缓存：切走再切回时 DOM 尺寸恢复，重新对齐一次面板几何
-// （隐藏期间 ResizeObserver 可能把几何算成 0）。
+// 终端页被 KeepAlive 缓存：切回时 DOM 尺寸恢复，重新对齐一次内容层几何
+// （隐藏期间 ResizeObserver 不触发，旧几何可能已失效）。
 onActivated(() => {
   void nextTick(recalc);
 });
 onBeforeUnmount(() => {
   ro?.disconnect();
   ro = null;
+  if (noticeTimer) clearTimeout(noticeTimer);
 });
+
+// --- 拖拽落点 ---------------------------------------------------------------
+
+/** 正在拖拽的页签 id（显示操作提示）。 */
+const dragTabKey = ref<string | null>(null);
+/** 当前落点（拖动中实时更新）。 */
+const dropTarget = ref<WorkspaceDropTarget | null>(null);
+
+const dropHint = computed(() => {
+  const t = dropTarget.value;
+  if (!t || t.kind !== "body") return "";
+  if (t.dir === "row") return t.before ? "松开：在左侧分屏显示" : "松开：在右侧分屏显示";
+  return t.before ? "松开：在上方分屏显示" : "松开：在下方分屏显示";
+});
+
+function stripDropOf(groupId: string): number | null {
+  const t = dropTarget.value;
+  return t && t.kind === "strip" && t.groupId === groupId ? t.index : null;
+}
+function bodyDropOf(groupId: string): "left" | "right" | "top" | "bottom" | null {
+  const t = dropTarget.value;
+  if (!t || t.kind !== "body" || t.groupId !== groupId) return null;
+  if (t.dir === "row") return t.before ? "left" : "right";
+  return t.before ? "top" : "bottom";
+}
+
+/**
+ * 按指针位置解析落点（client 坐标）。
+ *
+ * - 指针在某个标签条上 → 该条的第 N 个插入位置（按各标签中线判定，排除
+ *   被拖的页签自己）；
+ * - 指针在终端内容上 → 以该标签组内容区中心划分四象限，左右 = 并排分屏，
+ *   上下 = 上下分屏。
+ *
+ * 命中的元素可能是内容层（.ws-tab，不在 .ws-group 里），所以内容区要经由
+ * 页签所属标签组再查一次。
+ */
+function resolveDropTarget(x: number, y: number, sourceTabId: string): WorkspaceDropTarget | null {
+  const el = document.elementFromPoint(x, y) as HTMLElement | null;
+  if (!el) return null;
+  const strip = el.closest<HTMLElement>("[data-group-strip]");
+  if (strip?.dataset.groupStrip) {
+    const els = Array.from(strip.querySelectorAll<HTMLElement>(".tab")).filter(
+      (t) => t.dataset.tabKey !== sourceTabId,
+    );
+    let index = 0;
+    for (const t of els) {
+      const r = t.getBoundingClientRect();
+      if (x > r.left + r.width / 2) index += 1;
+      else break;
+    }
+    return { kind: "strip", groupId: strip.dataset.groupStrip, index };
+  }
+  const tabEl = el.closest<HTMLElement>(".ws-tab[data-tab-id]");
+  const groupId = tabEl?.dataset.tabId
+    ? (terminals.tabs.find((t) => t.id === tabEl.dataset.tabId)?.groupId ?? "")
+    : (el.closest<HTMLElement>("[data-group-body]")?.dataset.groupBody ?? "");
+  const body = groupId
+    ? rootRef.value?.querySelector<HTMLElement>(`.ws-body[data-group-body="${groupId}"]`)
+    : null;
+  if (!body) return null;
+  const r = body.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return null;
+  const dx = (x - (r.left + r.width / 2)) / r.width;
+  const dy = (y - (r.top + r.height / 2)) / r.height;
+  const horizontal = Math.abs(dx) >= Math.abs(dy);
+  return {
+    kind: "body",
+    groupId,
+    dir: horizontal ? "row" : "col",
+    before: horizontal ? dx < 0 : dy < 0,
+  };
+}
+
+function onDragStart(key: string) {
+  dragTabKey.value = key;
+  dropTarget.value = null;
+  notice.value = "";
+}
+
+function onDragEnd() {
+  dragTabKey.value = null;
+  dropTarget.value = null;
+}
+
+/** 指针落在来源页签自己所在的标签条上：只是组内排序，不画跨组插入线。 */
+function isOwnStrip(target: WorkspaceDropTarget | null, sourceTabId: string): boolean {
+  if (!target || target.kind !== "strip") return false;
+  const source = terminals.tabs.find((t) => t.id === sourceTabId);
+  return !!source && source.groupId === target.groupId;
+}
+
+/** 拖动中：指针在来源自己的标签条上时由 TabBar 画插入线，这里不重复。 */
+function onDragMove(key: string, x: number, y: number, overOwnStrip: boolean) {
+  if (overOwnStrip) {
+    dropTarget.value = null;
+    return;
+  }
+  const target = resolveDropTarget(x, y, key);
+  dropTarget.value = isOwnStrip(target, key) ? null : target;
+}
+
+/**
+ * 在标签条之外松手：按最终指针位置决定"并入某个标签条"还是"分屏显示"。
+ * 指针不在任何面板上（落在工具栏/侧栏等）则取消，不做任何改动。
+ */
+function onContentDrop(key: string, x: number, y: number) {
+  const target = resolveDropTarget(x, y, key);
+  dropTarget.value = null;
+  if (!target || isOwnStrip(target, key)) return;
+  const source = terminals.tabs.find((t) => t.id === key);
+  if (!source) return;
+  if (target.kind === "strip") {
+    if (terminals.moveTabToGroup(key, target.groupId, target.index)) emit("select", key);
+    return;
+  }
+  // 把正在显示的页签往自己所在面板上拖：原组没有别的页签可接替，分屏后
+  // 视觉上没有任何变化——直接提示，不做一次"看不见"的布局改写。
+  if (target.groupId === source.groupId && terminals.groupTabs(target.groupId).length <= 1) {
+    showNotice("把其它标签拖到这个终端区域，即可分屏同时显示");
+    return;
+  }
+  // 落位后经 select 把焦点还给被移动的终端：拖拽起点在标签条（焦点停在标签
+  // 元素上），而松手后浏览器补发的 click 已被 TabBar 吞掉，不会自己走到聚焦。
+  if (terminals.splitWorkspaceTab(key, target.groupId, target.dir, target.before)) {
+    emit("select", key);
+  }
+}
+
+/**
+ * 非阻塞提示（底部居中，pointer-events:none）。
+ *
+ * 不用 ElMessage：它固定在顶部中间，正好盖住标签条，3 秒内会挡住用户
+ * 紧接着的点击/拖拽。
+ */
+const notice = ref("");
+let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+function showNotice(text: string) {
+  notice.value = text;
+  if (noticeTimer) clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => {
+    notice.value = "";
+    noticeTimer = null;
+  }, 2600);
+}
 </script>
 
 <template>
   <div ref="rootRef" class="ws-split">
-    <SplitLayout :node="layout" @ratio-change="onRatio" />
+    <!-- 骨架 + 各标签组面板（标签条 + 内容区背景），面板随骨架直接布局 -->
+    <SplitLayout :node="terminals.workspaceLayout" @ratio-change="onRatio">
+      <template #leaf="{ leafId }">
+        <div
+          v-if="groupById(leafId)"
+          class="ws-group"
+          :class="{ 'is-split': isSplit, 'is-focused': leafId === terminals.activeGroupId }"
+        >
+          <div class="ws-strip" :data-group-strip="leafId">
+            <TabBar
+              :tabs="groupViews.items[leafId] ?? []"
+              :active-key="groupViews.active[leafId]?.id ?? ''"
+              :drop-index="stripDropOf(leafId)"
+              :strip-active="stripDropOf(leafId) !== null"
+              empty-hint="从左侧会话树双击连接，或拖入标签"
+              @select="(k: string) => emit('select', k)"
+              @close="(k: string) => emit('close', k)"
+              @move="(from: string, to: string, before: boolean) => terminals.moveTab(from, to, before)"
+              @command="(cmd: string, k: string) => emit('command', cmd, k)"
+              @drag-start="onDragStart"
+              @drag-move="onDragMove"
+              @content-drop="onContentDrop"
+              @drag-end="onDragEnd"
+            />
+            <div class="ws-tools">
+              <button
+                class="local-term-btn"
+                title="打开本地终端（默认 Shell 可在设置中配置）"
+                aria-label="打开本地终端"
+                @click="emit('openLocal', leafId)"
+              >
+                <el-icon><Monitor /></el-icon>
+              </button>
+              <el-tooltip
+                v-if="groupViews.active[leafId]?.disconnected"
+                content="重连"
+                placement="bottom"
+              >
+                <el-button
+                  class="tool-btn"
+                  link
+                  :loading="groupViews.active[leafId]?.reconnecting"
+                  @click="emit('reconnect', leafId)"
+                >
+                  <el-icon><Refresh /></el-icon>
+                </el-button>
+              </el-tooltip>
+              <!-- 「更多」仅终端页签：分屏/清屏/字号对监控页签与空组没有对应动作 -->
+              <el-dropdown
+                v-if="groupViews.active[leafId]?.kind === 'terminal'"
+                trigger="click"
+                placement="bottom-end"
+                @command="(cmd: string) => emit('more', cmd, leafId)"
+              >
+                <el-button class="tool-btn" link title="更多">
+                  <el-icon><MoreFilled /></el-icon>
+                </el-button>
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item command="split-row" :icon="'Right'">
+                      向右分屏 (Alt+Shift+=)
+                    </el-dropdown-item>
+                    <el-dropdown-item command="split-col" :icon="'Bottom'">
+                      向下分屏 (Alt+Shift+-)
+                    </el-dropdown-item>
+                    <el-dropdown-item command="broadcast" :icon="'Bell'" divided>
+                      {{ terminals.broadcastInput ? "关闭广播输入" : "广播输入" }} (Alt+Shift+B)
+                    </el-dropdown-item>
+                    <el-dropdown-item command="clear" :icon="'Delete'">清屏</el-dropdown-item>
+                    <el-dropdown-item command="zoom-in" :icon="'ZoomIn'" divided>
+                      字体增大 (Ctrl+=)
+                    </el-dropdown-item>
+                    <el-dropdown-item command="zoom-out" :icon="'ZoomOut'">
+                      字体减小 (Ctrl+-)
+                    </el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
+            </div>
+          </div>
+          <div class="ws-body" :data-group-body="leafId">
+            <div v-if="terminals.groupTabs(leafId).length === 0" class="ws-empty">
+              <slot name="empty" />
+            </div>
+            <!-- 落点预览：半透明高亮将新建标签组的那一半 -->
+            <div
+              v-if="bodyDropOf(leafId)"
+              class="ws-drop"
+              :class="bodyDropOf(leafId)"
+              aria-hidden="true"
+            >
+              <span class="ws-drop-pill">{{ dropHint }}</span>
+            </div>
+          </div>
+        </div>
+      </template>
+    </SplitLayout>
+
+    <!-- 内容承载层：所有页签平铺常驻，按所属标签组内容区的几何定位 -->
     <div class="ws-host">
       <div
-        v-for="tab in tabs"
-        v-show="visibleIds.includes(tab.id)"
+        v-for="tab in terminals.tabs"
+        v-show="isShown(tab)"
         :key="tab.id"
-        class="ws-pane"
-        :class="{ active: tab.id === activeTabId, 'with-head': isSplit, measuring: !geom[tab.id] }"
+        class="ws-tab"
+        :class="{ measuring: !(tab.groupId && bodyGeom[tab.groupId]) }"
         :data-tab-id="tab.id"
-        :style="geom[tab.id]"
-        @mousedown="emit('activate', tab.id)"
+        :style="(tab.groupId && bodyGeom[tab.groupId]) || undefined"
+        @mousedown="emit('tabMouseDown', tab.id)"
       >
-        <div v-if="isSplit" class="ws-pane-head">
-          <span class="ws-pane-title" :title="tab.displayTitle">{{ tab.displayTitle }}</span>
-          <span class="ws-pane-spacer" />
-          <button
-            class="ws-pane-remove"
-            title="从分屏移出（不关闭终端）"
-            aria-label="从分屏移出"
-            @mousedown.stop
-            @click.stop="emit('remove', tab.id)"
-          >
-            <el-icon><Minus /></el-icon>
-          </button>
-        </div>
-        <div class="ws-pane-body">
-          <slot name="tab" :tab="tab" />
-        </div>
+        <slot name="tab" :tab="tab" />
       </div>
+    </div>
+
+    <!-- 拖拽操作提示 / 非阻塞提示（不拦截鼠标） -->
+    <div v-if="dragTabKey || notice" class="ws-hint" aria-live="polite">
+      <template v-if="dragTabKey">
+        <el-icon><FullScreen /></el-icon>
+        拖到终端区域：分屏显示 · 拖到标签条：移动标签
+      </template>
+      <template v-else>{{ notice }}</template>
     </div>
   </div>
 </template>
@@ -141,88 +454,168 @@ onBeforeUnmount(() => {
   min-width: 0;
   min-height: 0;
 }
-/* 面板承载层：覆盖骨架但放行鼠标事件（分隔条拖拽在骨架上） */
+.ws-group {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: var(--el-bg-color);
+}
+/* 标签条：高度与原顶栏一致（38px），分屏后每个面板各一条 */
+.ws-strip {
+  display: flex;
+  align-items: center;
+  height: 38px;
+  flex-shrink: 0;
+  padding: 0 8px;
+  background: var(--el-bg-color-overlay);
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+/* 多面板时：拥有焦点的面板标签条底部一条细线，提示快捷键/工具作用对象 */
+.ws-group.is-split.is-focused .ws-strip {
+  box-shadow: inset 0 -1px 0 var(--el-color-primary-light-5);
+}
+.ws-tools {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  margin-left: 4px;
+}
+.ws-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+.ws-empty {
+  height: 100%;
+}
+
+/* 内容承载层：覆盖骨架但放行鼠标事件（面板自己的标签条/分隔条可点） */
 .ws-host {
   position: absolute;
   inset: 0;
   pointer-events: none;
 }
-.ws-pane {
+.ws-tab {
   position: absolute;
-  display: flex;
-  flex-direction: column;
   min-width: 0;
   min-height: 0;
-  overflow: hidden;
   pointer-events: auto;
-  background: var(--el-bg-color);
 }
-/* 首帧几何未测量：先铺满，避免闪现在左上角 */
-.ws-pane.measuring {
+/* 首帧几何未测量：先不占位（隐藏一帧），避免内容闪现在左上角 */
+.ws-tab.measuring {
+  visibility: hidden;
+}
+
+/* --- 落点预览 --- */
+/* 内容区落点：虚线边界 + 半透明主色填充那一半，居中提示 */
+.ws-drop {
+  position: absolute;
+  z-index: 40;
   inset: 0;
-}
-/* 分屏时活动面板高亮（outline 不占布局空间） */
-.ws-pane.with-head.active {
-  outline: 1px solid var(--el-color-primary);
-  outline-offset: -1px;
-  z-index: 1;
-}
-/* 面板头：分屏时才显示，用于识别与移出分屏 */
-.ws-pane-head {
   display: flex;
   align-items: center;
-  gap: 4px;
-  height: 26px;
-  padding: 0 6px;
-  flex-shrink: 0;
-  background: var(--el-fill-color-light);
-  border-bottom: 1px solid var(--el-border-color-lighter);
-  user-select: none;
+  justify-content: center;
+  pointer-events: none;
 }
-.ws-pane-title {
-  min-width: 0;
+.ws-drop::before {
+  content: "";
+  position: absolute;
+  width: 50%;
+  height: 100%;
+  border: 1px dashed var(--el-color-primary);
+  border-radius: var(--app-radius-sm);
+  background: var(--el-color-primary);
+  opacity: 0.14;
+}
+.ws-drop.left::before {
+  left: 4px;
+}
+.ws-drop.right::before {
+  right: 4px;
+}
+.ws-drop.top::before,
+.ws-drop.bottom::before {
+  width: 100%;
+  height: 50%;
+}
+.ws-drop.top::before {
+  top: 4px;
+}
+.ws-drop.bottom::before {
+  bottom: 4px;
+}
+.ws-drop-pill {
+  position: relative;
+  padding: 6px 12px;
+  border: 1px solid var(--el-color-primary-light-5);
+  border-radius: 999px;
+  background: var(--el-bg-color-overlay);
+  box-shadow: var(--app-shadow-2);
+  color: var(--el-text-color-primary);
   font-size: 12px;
-  color: var(--el-text-color-regular);
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
-.ws-pane.active .ws-pane-title {
+/* 拖拽操作提示：底部居中 */
+.ws-hint {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  z-index: 45;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border: 1px solid var(--el-color-primary-light-5);
+  border-radius: 999px;
+  background: var(--el-bg-color-overlay);
+  box-shadow: var(--app-shadow-2);
+  color: var(--el-text-color-regular);
+  font-size: 12px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.ws-hint .el-icon {
   color: var(--el-color-primary);
-  font-weight: 500;
+  font-size: 13px;
 }
-.ws-pane-spacer {
-  flex: 1;
-}
-.ws-pane-remove {
+
+/* --- 面板工具（自 Workspace 顶栏迁入，每个面板一份） --- */
+.local-term-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  width: 26px;
+  height: 26px;
   padding: 0;
-  border: none;
-  border-radius: var(--app-radius-xs);
-  background: transparent;
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: var(--app-radius-sm);
+  background: var(--el-fill-color-blank);
+  color: var(--el-text-color-regular);
+  font-size: 14px;
   cursor: pointer;
   flex-shrink: 0;
-  transition: color 0.15s ease, background-color 0.15s ease;
+  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
 }
-.ws-pane-remove:hover {
+.local-term-btn:hover {
+  border-color: var(--el-color-primary-light-5);
   color: var(--el-color-primary);
-  background: var(--el-fill-color);
+  background: var(--el-color-primary-light-9);
 }
-.ws-pane-body {
-  flex: 1;
-  min-height: 0;
-  min-width: 0;
-  display: flex;
+.tool-btn {
+  padding: 5px;
+  border-radius: var(--app-radius-sm);
+  color: var(--el-text-color-secondary);
+  transition: background-color 0.15s ease, color 0.15s ease;
 }
-.ws-pane-body > * {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
+.tool-btn:hover {
+  color: var(--el-color-primary);
+  background: var(--el-fill-color-light);
 }
 </style>

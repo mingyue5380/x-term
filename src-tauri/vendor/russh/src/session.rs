@@ -168,6 +168,18 @@ impl<C> CommonSession<C> {
             self.write_buffer.seqn = Wrapping(0);
         }
     }
+
+    /// 回移 RUSTSEC-2026-0492（上游 3430fd2）：按 channel 限定大小的消息
+    /// （`CHANNEL_DATA`、`CHANNEL_EOF`、`CHANNEL_CLOSE`、`CHANNEL_REQUEST` …）
+    /// 只对「已打开」的 channel 有意义。对端不得对「从未打开」或「本地已发起、
+    /// 仍在等对端确认」的 recipient id 驱动 channel 回调；加密态的 channel 表
+    /// 才是 SSH 协议状态的权威来源。
+    pub(crate) fn is_established_channel(&self, channel: ChannelId) -> bool {
+        self.encrypted
+            .as_ref()
+            .and_then(|enc| enc.channels.get(&channel))
+            .is_some_and(|channel| channel.confirmed)
+    }
 }
 
 impl Encrypted {

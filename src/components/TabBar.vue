@@ -18,7 +18,7 @@
             @select="..." @close="..." @move="..." @command="..." />
 -->
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useMenuKeyboard } from "@/composables/useMenuKeyboard";
 import StatusDot from "@/components/StatusDot.vue";
 
@@ -60,6 +60,13 @@ const props = defineProps<{
   activeKey?: string | null;
   /** 无 tab 时的提示文案。 */
   emptyHint?: string;
+  /**
+   * 父级下发的插入位置（跨面板拖拽落到本标签条时）：插到第 N 个标签之前，
+   * 等于 tabs.length 表示整条末尾；null = 无。本条自己发起的拖拽优先用内部状态。
+   */
+  dropIndex?: number | null;
+  /** 父级标记本标签条为拖拽落点（高亮）。 */
+  stripActive?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -128,6 +135,30 @@ const dropBeforeKey = ref<string | null>(null);
 const dropAtEnd = ref(false);
 const overStrip = ref(false);
 const stripRef = ref<HTMLElement | null>(null);
+
+/** 父级下发的外部插入线（仅非本条发起的拖拽生效；本条拖拽用内部状态）。 */
+const externalBeforeKey = computed(() => {
+  if (overStrip.value || props.dropIndex == null || props.dropIndex < 0) return null;
+  if (props.dropIndex >= props.tabs.length) return null;
+  return props.tabs[props.dropIndex]?.key ?? null;
+});
+const externalAtEnd = computed(
+  () => !overStrip.value && props.dropIndex != null && props.dropIndex >= props.tabs.length,
+);
+
+/**
+ * 拖拽松手后浏览器仍会补发一次 click：指针捕获让按下/抬起落在同一个元素，
+ * click 的目标就是被拖的标签——不拦掉的话每次拖完都会把它误切换为活动标签
+ * （Esc 取消拖拽后也一样）。用一次性标记在捕获阶段吞掉；用户下一次真实按下
+ * 会复位标记，不会吞掉正常点击。
+ */
+let swallowNextClick = false;
+function onStripClickCapture(e: MouseEvent) {
+  if (!swallowNextClick) return;
+  swallowNextClick = false;
+  e.stopPropagation();
+  e.preventDefault();
+}
 
 interface PointerDragState {
   key: string;
@@ -217,7 +248,10 @@ function cleanupDrag() {
   dragKey.value = null;
   clearStripDrop();
   // 只在真正进入过拖拽时通知（普通点击不发 dragStart/dragEnd）。
-  if (notified) emit("dragEnd");
+  if (notified) {
+    swallowNextClick = true;
+    emit("dragEnd");
+  }
 }
 
 function abortDrag() {
@@ -227,6 +261,9 @@ function abortDrag() {
 
 function onTabPointerDown(e: PointerEvent, tab: TabBarItem) {
   if (e.button !== 0) return;
+  // 新的一次真实按下：之前若没有补发 click（例如排序后浏览器不再派发），
+  // 标记要在这里复位，避免吞掉用户的下一次正常点击。
+  swallowNextClick = false;
   // 关闭按钮按下不启动拖拽（点击关闭照常）。
   if ((e.target as HTMLElement).closest(".close")) return;
   // 打开中的右键菜单先收起，避免拖拽落点被菜单遮挡/误判。
@@ -403,8 +440,9 @@ defineExpose({ closeMenu });
     ref="stripRef"
     class="tabs-scroll"
     role="tablist"
-    :class="{ 'drop-active': overStrip }"
+    :class="{ 'drop-active': overStrip || props.stripActive }"
     @wheel="onWheel"
+    @click.capture="onStripClickCapture"
   >
     <div
       v-for="(tab, i) in props.tabs"
@@ -414,8 +452,11 @@ defineExpose({ closeMenu });
         active: tab.key === props.activeKey,
         dragging: dragKey === tab.key,
         'in-split': tab.inSplit && tab.key !== props.activeKey,
-        'drop-before': dropBeforeKey === tab.key,
-        'drop-after': dropAtEnd && i === props.tabs.length - 1,
+        'drop-before':
+          overStrip ? dropBeforeKey === tab.key : externalBeforeKey === tab.key,
+        'drop-after':
+          (overStrip && dropAtEnd && i === props.tabs.length - 1) ||
+          (externalAtEnd && i === props.tabs.length - 1),
       }"
       :data-tab-key="tab.key"
       role="tab"

@@ -7,8 +7,11 @@ import { useSettingsStore } from "@/stores/settings";
 import { useUpdateStore } from "@/stores/update";
 import { useTerminalsStore } from "@/stores/terminals";
 import { useDbStore } from "@/stores/db";
+import { useMcpStore } from "@/stores/mcp";
+import { useVaultStore } from "@/stores/vault";
 import { flushAllAiPersist } from "@/stores/ai";
 import { trayIsActive } from "@/api/system";
+import * as syncApi from "@/api/configSync";
 import TitleBar from "@/components/TitleBar.vue";
 import AboutDialog from "@/components/AboutDialog.vue";
 import SshAuthPrompt from "@/components/SshAuthPrompt.vue";
@@ -17,6 +20,7 @@ import SshManualAuthDialog from "@/components/SshManualAuthDialog.vue";
 
 const settings = useSettingsStore();
 const updater = useUpdateStore();
+const vaultStore = useVaultStore();
 
 /** 关于对话框（标题栏关于按钮 / 更新通知"查看详情"打开）。 */
 const aboutVisible = ref(false);
@@ -154,6 +158,9 @@ onMounted(async () => {
     }
   }
   applyTheme(settings.terminal.theme);
+  // 配置自动同步：启动时补跑一次，之后按设置里的间隔执行（未配置 / 保险库未解锁时自动跳过）。
+  scheduleAutoSync();
+  void runAutoSync();
   // vault 解锁门卫由 router 全局守卫负责（先于组件挂载执行），这里不再重复刷新。
 
   // --- 每天 12:00 定时检查更新 ---
@@ -217,6 +224,54 @@ function notifyUpdateAvailable(version: string) {
   });
 }
 
+// --- 配置自动同步（间隔见 设置 → 配置同步） ---
+let autoSyncTimer: number | null = null;
+/** 进行中标志：上一次还没跑完（网络慢）时跳过本次，避免堆积。 */
+let autoSyncRunning = false;
+
+/** 自动同步一次：只在配置了仓库、开启了自动同步且保险库已解锁时执行，失败静默。 */
+async function runAutoSync() {
+  const sync = settings.configSync;
+  if (autoSyncRunning || !sync.autoSyncMinutes || !sync.repoUrl || !vaultStore.unlocked) return;
+  autoSyncRunning = true;
+  try {
+    const r = await syncApi.configSyncRun(false);
+    if (r.pulled) {
+      // 远端设置已落盘：刷新前端副本，否则之后一次保存设置会把旧值写回。
+      await settings.load();
+      await useMcpStore().loadAll();
+    }
+    if (r.pulled || r.pushed) {
+      console.info(`[config-sync] 自动同步完成：拉取=${r.pulled} 推送=${r.pushed}`);
+    }
+  } catch (e) {
+    console.warn("自动配置同步失败:", e);
+  } finally {
+    autoSyncRunning = false;
+  }
+}
+
+/** 按当前设置重新调度定时器（间隔为 0 时清除）。 */
+function scheduleAutoSync() {
+  if (autoSyncTimer !== null) window.clearInterval(autoSyncTimer);
+  autoSyncTimer = null;
+  const minutes = settings.configSync.autoSyncMinutes;
+  if (!minutes) return;
+  autoSyncTimer = window.setInterval(() => void runAutoSync(), minutes * 60_000);
+}
+
+watch(
+  () => settings.configSync.autoSyncMinutes,
+  () => scheduleAutoSync(),
+);
+// 保险库在启动后才解锁：补跑一次，拿到最新配置。
+watch(
+  () => vaultStore.unlocked,
+  (unlocked) => {
+    if (unlocked) void runAutoSync();
+  },
+);
+
 /** 执行一次自动检查：尊重"跳过此版本"（被跳过的版本不再提示），失败静默。 */
 async function autoCheckUpdate() {
   localStorage.setItem(LAST_CHECK_KEY, todayKey());
@@ -267,6 +322,7 @@ window.addEventListener("pagehide", onPageHide);
 
 onBeforeUnmount(() => {
   if (noonCheckTimer !== null) window.clearTimeout(noonCheckTimer);
+  if (autoSyncTimer !== null) window.clearInterval(autoSyncTimer);
   window.removeEventListener("pagehide", onPageHide);
   unlistenClose?.();
   unlistenTrayQuit?.();

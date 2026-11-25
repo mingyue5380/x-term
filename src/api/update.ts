@@ -21,12 +21,16 @@ export function updateCheck(): Promise<UpdateManifest | null> {
   return invoke<UpdateManifest | null>("update_check");
 }
 
-/** 下载安装包，返回落地路径。进度经 update:progress 事件推送。 */
+/** 下载安装包，返回落地路径（仅供展示）。进度经 update:progress 事件推送。 */
 export function updateDownload(manifest: UpdateManifest): Promise<string> {
   return invoke<string>("update_download", { manifest });
 }
 
-/** 拉起安装器并退出应用（不可逆）。 */
-export function updateInstallAndExit(path: string): Promise<void> {
-  return invoke<void>("update_install_and_exit", { path });
+/**
+ * 拉起安装器并退出应用（不可逆）。
+ *
+ * 不传路径：后端只安装本次会话中下载并校验通过时登记的安装包，并会在安装前复验 sha256。
+ */
+export function updateInstallAndExit(): Promise<void> {
+  return invoke<void>("update_install_and_exit");
 }

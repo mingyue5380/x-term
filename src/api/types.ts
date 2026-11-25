@@ -374,6 +374,26 @@ export interface Settings {
    * 「退出 X-Term」；关闭时恢复原有行为（有活动会话时确认后退出）。
    */
   closeToTray: boolean;
+  /** Git 配置同步（仓库地址等非机密项；访问令牌与同步口令由保险库加密另存）。 */
+  configSync: ConfigSyncSettings;
+}
+
+/** Git 配置同步设置，与后端 config.rs::ConfigSyncSettings 对应。 */
+export interface ConfigSyncSettings {
+  /** Git 仓库地址（https:// 、ssh:// 、git@ 或本地绝对路径）。空 = 未配置。 */
+  repoUrl: string;
+  /** 分支名，空 = main。 */
+  branch: string;
+  /** HTTPS 鉴权：token（访问令牌）/ none（公开仓库或由系统 git 提供凭据）。SSH 地址忽略。 */
+  authType: "token" | "none";
+  /** 提交作者名，空 = X-Term。 */
+  gitName: string;
+  /** 提交作者邮箱，空 = x-term@localhost。 */
+  gitEmail: string;
+  /** 本机名称（出现在提交信息里）。空 = 主机名。 */
+  deviceName: string;
+  /** 自动同步间隔（分钟），0 = 关闭。 */
+  autoSyncMinutes: number;
 }
 
 export type ChatRole = "system" | "user" | "assistant" | "tool";
@@ -494,10 +514,12 @@ export interface UpdateManifest {
   version: string;
   /** 更新日志 / 发布说明。 */
   notes: string;
-  /** 安装包下载地址。 */
+  /** 安装包下载地址（必须是 https）。 */
   url: string;
-  /** 安装包 sha256（可选）。 */
-  sha256: string | null;
+  /** 安装包 sha256（64 位十六进制，必填）。 */
+  sha256: string;
+  /** 清单签名（Ed25519，base64）：覆盖 version 与 sha256，由后端用内置公钥校验。 */
+  signature: string;
 }
 
 /** 更新下载进度事件。对应后端 update:progress。 */

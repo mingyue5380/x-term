@@ -291,5 +291,8 @@ pub(crate) const PACKET_LENGTH_LEN: usize = 4;
 
 const MINIMUM_PACKET_LEN: usize = 16;
 const MAXIMUM_PACKET_LEN: usize = 256 * 1024;
+// 回移 RUSTSEC-2026-0493（上游 2692a6f）：解压后的报文长度上限，与传输层
+// 接受的未压缩报文同一模型——线上很小的一个包，解压后不得超出这个量级。
+pub(crate) const MAXIMUM_DECOMPRESSED_PACKET_LEN: usize = MAXIMUM_PACKET_LEN;
 
 const PADDING_LENGTH_LEN: usize = 1;
