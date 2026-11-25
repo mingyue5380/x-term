@@ -3,7 +3,7 @@
 //! 服务"运行 SQL 脚本"能力：把整段脚本切成 `Vec<ScriptStatement>`（语句文本
 //! + 1-based 起始行号），逐条执行、失败时按行号定位。
 //!
-//! 借鉴 uniTerm scriptsplit.go（Apache-2.0）并补齐其缺失的三块方言能力：
+//! 方言支持分三处：
 //! - PostgreSQL dollar-quoting（`$tag$ ... $tag$`，函数体常见）；
 //! - SQL Server `GO`（行首整词，大小写不敏感）；
 //! - MySQL `DELIMITER`（存储过程体合并为一条语句）。

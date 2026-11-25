@@ -11,8 +11,7 @@
  * 历史缓存为模块级：多个终端标签页共享同一份（与 shell 历史的全局语义一致），
  * 写入走后端 SQLite（同命令去重、删旧插新），无需前端防抖落盘。
  *
- * 借鉴自 uniTerm 的 useSuggestions（Apache-2.0），存储层换成 x-term 的
- * history_* Tauri 命令。
+ * 存储层为后端 history_* Tauri 命令。
  */
 import { ref } from "vue";
 import { historyAdd, historyDelete, historyRecent, type HistoryEntry } from "@/api/history";

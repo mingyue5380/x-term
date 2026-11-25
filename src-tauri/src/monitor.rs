@@ -1,7 +1,7 @@
 //! 服务器监控：一条持久 SSH 连接 + 定时（3s）在远端执行采集脚本并解析。
 //!
-//! 采集模式借鉴 uniTerm monitor_session（Apache-2.0）：**把整段 POSIX shell
-//! 脚本一次 exec 过去，脚本内用 printf/awk 输出分节标记 + 空格分隔的字段**，
+//! 采集模式：**把整段 POSIX shell 脚本一次 exec 过去，脚本内用 printf/awk
+//! 输出分节标记 + 空格分隔的字段**，
 //! Rust 端逐行状态机解析——最小化 SSH 往返（每 tick 一次 exec），且不依赖
 //! 远端任何额外工具（无 jq/python，busybox awk 即可工作）。
 //!

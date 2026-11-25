@@ -25,6 +25,11 @@ const emit = defineEmits<{
   (e: "ratio-change", node: SplitBranchNode, ratio: number): void;
 }>();
 
+// 叶子窗格以具名插槽下发 paneId（递归组件自引用时插槽类型可自解析）。
+defineSlots<{
+  leaf(props: { paneId: string }): unknown;
+}>();
+
 const branchEl = ref<HTMLElement | null>(null);
 const DIVIDER = 6;
 
@@ -89,13 +94,13 @@ onBeforeUnmount(() => {
   <div v-else ref="branchEl" class="split-branch" :class="node.dir">
     <div class="split-child" :style="childStyle(0)">
       <SplitLayout :node="node.children[0]" :zoom-id="zoomId" @ratio-change="(n, r) => emit('ratio-change', n, r)">
-        <template #leaf="scope: { paneId: string }"><slot name="leaf" v-bind="scope" /></template>
+        <template #leaf="scope"><slot name="leaf" v-bind="scope" /></template>
       </SplitLayout>
     </div>
     <div v-show="!zoomId" class="split-divider" :class="node.dir" @mousedown="startDrag" />
     <div class="split-child" :style="childStyle(1)">
       <SplitLayout :node="node.children[1]" :zoom-id="zoomId" @ratio-change="(n, r) => emit('ratio-change', n, r)">
-        <template #leaf="scope: { paneId: string }"><slot name="leaf" v-bind="scope" /></template>
+        <template #leaf="scope"><slot name="leaf" v-bind="scope" /></template>
       </SplitLayout>
     </div>
   </div>

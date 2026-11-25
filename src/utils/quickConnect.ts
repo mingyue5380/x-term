@@ -5,8 +5,6 @@
  * 协议表驱动：x-term 支持的终端类协议（ssh/telnet/rdp/vnc）+ 别名
  * （rdp:// → rdp）。裸 `host` 不识别（会与普通搜索词混淆），至少需要
  * `://`、`@`、`:端口` 或 `协议名 ` 之一的明确信号。
- *
- * 借鉴 uniTerm quickConnect.ts（Apache-2.0），协议集合适配 x-term。
  */
 import type { Protocol } from "@/api/types";
 

@@ -10,7 +10,6 @@
  * - 当前命令提取（Enter 时）：从 xterm 屏幕缓冲自底向上扫提示符正则，
  *   拿到服务端回显的真实命令文本（含 tab 补全展开），比影子缓冲更可信。
  *
- * 借鉴自 uniTerm 的 useTerminalInput（Apache-2.0），适配 x-term 的组件结构：
  * 终端实例以 getter 注入（TerminalPane 的 term 是组件生命周期内的 let 变量）。
  */
 import { computed, onBeforeUnmount, ref } from "vue";

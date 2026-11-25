@@ -11,16 +11,16 @@ name = "x_term_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2.7", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
-tauri-plugin-shell = "2"
-tauri-plugin-dialog = "2"
-tauri-plugin-fs = "2"
-tauri-plugin-os = "2"
+tauri = { version = "2.12", features = [] }
+tauri-plugin-shell = "2.6"
+tauri-plugin-dialog = "2.8"
+tauri-plugin-fs = "2.7"
+tauri-plugin-os = "2.4"
 # 日志：attachConsole 把 webview console 转发到后端日志，排查前端问题必备。
-tauri-plugin-log = "2"
+tauri-plugin-log = "2.10"
 
 # 序列化
 serde = { version = "1", features = ["derive"] }

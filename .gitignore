@@ -106,6 +106,7 @@ review-*.md
 yh.md
 out.md
 notes.md
+new-*.md
 
 # ---- 调试会话产物（本地复现 UI 卡顿等问题的临时文件）----
 .dbg/

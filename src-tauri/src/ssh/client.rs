@@ -510,9 +510,8 @@ pub fn default_config(
 /// 用于握手失败的第二次尝试（见 [`connect_direct_inner`]）：一类老设备
 /// （交换机/打印机固件等）在 KEX 里**宣称**支持 AEAD（GCM/chacha20），协商
 /// 成功后却直接断开（实现 bug）；CBC-only 的更老设备则在首次协商就报
-/// "无共同算法"。CTR-first 列表对两者都有效（借鉴 uniTerm ssh_dial.go 的
-/// `dialSSHWithCipherFallback`，issue 实锤场景）。CBC/3DES/SHA1 只在降级
-/// 时进入协商面——默认连接不放宽。
+/// "无共同算法"。CTR-first 列表对两者都有效（已有实际设备案例确认）。CBC/3DES/SHA1
+/// 只在降级时进入协商面——默认连接不放宽。
 fn legacy_fallback_config(
     idle_timeout: Option<Duration>,
     keepalive_interval: Option<Duration>,

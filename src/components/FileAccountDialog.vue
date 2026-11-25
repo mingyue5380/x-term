@@ -7,7 +7,7 @@
   编辑时凭据留空表示不修改原凭据。
 -->
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
 import type { FormInstance, FormRules } from "element-plus";
 import { credentialDelete, credentialSave } from "@/api/vault";
@@ -56,7 +56,7 @@ function emptyForm(): FormState {
   };
 }
 
-const form = reactive<FormState>(emptyForm());
+const form = ref<FormState>(emptyForm());
 
 const isEdit = computed(() => !!props.account);
 const dialogTitle = computed(() => (isEdit.value ? "编辑文件存储账号" : "新建文件存储账号"));
@@ -67,7 +67,7 @@ const dialogTitle = computed(() => (isEdit.value ? "编辑文件存储账号" : 
  * 的 AWS SigV4 不兼容，必须改用 S3 兼容域名 tos-s3-<region>.volces.com。
  */
 const tosEndpointHint = computed(() => {
-  const ep = form.endpoint.trim().toLowerCase();
+  const ep = form.value.endpoint.trim().toLowerCase();
   if (!ep.includes(".volces.com") || ep.includes("tos-s3")) return "";
   return "检测到 TOS 原生域名（tos-xxx.volces.com）：原生接口使用 TOS4 签名，S3 客户端连不上（会报权限不足）。请改用 S3 兼容域名 tos-s3-<region>.volces.com（如 tos-s3-cn-beijing.volces.com），Region 填对应代码（如 cn-beijing），并保持 Path-style。";
 });
@@ -85,7 +85,7 @@ watch(
     if (!v) return;
     if (props.account) {
       // 编辑模式：凭据留空（保持不变）。
-      Object.assign(form, {
+      Object.assign(form.value, {
         name: props.account.name,
         endpoint: props.account.endpoint,
         region: props.account.region,
@@ -95,7 +95,7 @@ watch(
         secretKey: "",
       });
     } else {
-      Object.assign(form, emptyForm());
+      Object.assign(form.value, emptyForm());
     }
     formRef.value?.clearValidate();
   },
@@ -128,8 +128,8 @@ async function submit() {
 
     // 凭据非空 → 保存（更新）为 credential。
     // value 存 JSON 字符串 {access_key, secret_key}，后端 fetch_s3_credential 据此解析。
-    const ak = form.accessKey.trim();
-    const sk = form.secretKey.trim();
+    const ak = form.value.accessKey.trim();
+    const sk = form.value.secretKey.trim();
     if (!!ak !== !!sk) {
       // 只填了其中一个：无论新建还是编辑，单边更新都会被静默忽略
       // （后端按 credentialId 整块替换凭据），必须成对填写或都留空。
@@ -140,7 +140,7 @@ async function submit() {
       // 编辑时传原 id 原地更新，不再每次新建 credential（避免旧凭据累积成孤儿）。
       credentialId = await credentialSave({
         id: base?.credentialId ?? undefined,
-        name: `s3:${form.name.trim()}`,
+        name: `s3:${form.value.name.trim()}`,
         kind: KIND_S3_CREDENTIAL,
         value: JSON.stringify({ access_key: ak, secret_key: sk }),
       });
@@ -154,13 +154,13 @@ async function submit() {
     const now = new Date().toISOString();
     const account: FileAccount = {
       id: base?.id ?? genId(),
-      name: form.name.trim(),
+      name: form.value.name.trim(),
       kind: base?.kind ?? "s3",
-      endpoint: form.endpoint.trim(),
-      region: form.region.trim() || "us-east-1",
-      bucket: form.bucket.trim(),
+      endpoint: form.value.endpoint.trim(),
+      region: form.value.region.trim() || "us-east-1",
+      bucket: form.value.bucket.trim(),
       credentialId,
-      pathStyle: form.pathStyle,
+      pathStyle: form.value.pathStyle,
       sortOrder: base?.sortOrder ?? 0,
       createdAt: base?.createdAt ?? now,
       updatedAt: now,

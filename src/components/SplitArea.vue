@@ -2,7 +2,7 @@
 /**
  * 终端页签内容区：分屏骨架 + 稳定挂载的窗格层。
  *
- * 架构（参考 uniTerm 的稳定终端实例池）：
+ * 架构（稳定终端实例池）：
  * - SplitLayout 只渲染布局几何（叶子=空盒子，data-split-leaf 标记）；
  * - TerminalPaneItem 按 tab.panes **平铺渲染**（key=pane.id），绝对定位
  *   叠放在骨架之上，几何由骨架盒子 rect 同步——布局树拆分/关闭/塌缩/

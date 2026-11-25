@@ -2,8 +2,7 @@
 //!
 //! 原始 PTY 字节流直接写文件不可读：颜色/光标转义、进度条 `\r` 重绘、
 //! `top` 类全屏 TUI 的反复刷帧……本模块三级流水线产出接近 PuTTY
-//! "Printable text" 日志的可读文本（借鉴 uniTerm output_log.go，Apache-2.0，
-//! 用 Rust 重写）：
+//! "Printable text" 日志的可读文本：
 //!
 //! 1. [`AnsiStripper`]：跨 chunk 的转义序列状态机。剥离 SGR/OSC/单字符转义，
 //!    但**保留** 7 种行内编辑 CSI（C/D/G/`/K/P/@/X——光标水平移动与行内

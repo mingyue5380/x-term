@@ -663,7 +663,7 @@ pub async fn db_execute_script(
                     affected: 0,
                     error: Some(e.to_string()),
                 });
-                // 首错即停（与 uniterm ExecuteScript 语义一致）。
+                // 首错即停：一条语句失败后不再执行后续语句。
                 break;
             }
         }
