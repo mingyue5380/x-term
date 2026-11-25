@@ -6,7 +6,7 @@
 # `unresolved external symbol __chkstk_ms`。
 #
 # 解决方案：
-# - 使用 scripts\build.bat 构建（自动加载 VS 环境 + 清除旧缓存）
+# - 使用 python scripts/build.py 构建（自动加载 VS 环境 + 清除旧缓存）
 # - 或手动在 VS Developer Prompt / 执行 vcvars64.bat 后构建
 # - 不要在系统环境变量中设置 CC=gcc（或在构建前 unset CC CXX）
 

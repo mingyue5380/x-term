@@ -30,7 +30,7 @@ import {
 } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { SplitBranchNode, SplitDirection } from "@/utils/splitLayout";
-import SplitLayout from "@/components/SplitLayout.vue";
+import SplitLayout from "@/views/workspace/SplitLayout.vue";
 import TabBar, { type TabBarItem } from "@/components/TabBar.vue";
 import * as windowsApi from "@/api/windows";
 import type {

@@ -28,16 +28,16 @@ import {
 } from "@/api/db";
 import type { DbGroup, DbKind, DbProfile, QueryResult, AiSqlResultEvent } from "@/api/types";
 import { listen } from "@tauri-apps/api/event";
-import DbProfileDialog from "@/components/DbProfileDialog.vue";
-import AiPanel from "@/components/AiPanel.vue";
+import DbProfileDialog from "@/views/sql/DbProfileDialog.vue";
+import AiPanel from "@/components/ai/AiPanel.vue";
 import { useAiDbStore } from "@/stores/ai";
 import { useDbStore, type DbTab } from "@/stores/db";
 import { useSettingsStore } from "@/stores/settings";
-import { useCodeMirror } from "@/composables/useCodeMirror";
+import { useCodeMirror } from "@/views/sql/useCodeMirror";
 import { useMenuKeyboard } from "@/composables/useMenuKeyboard";
-import ResultTableV2 from "@/components/ResultTableV2.vue";
+import ResultTableV2 from "@/views/sql/ResultTableV2.vue";
 import StatusDot from "@/components/StatusDot.vue";
-import { useSqlConsole } from "@/composables/useSqlConsole";
+import { useSqlConsole } from "@/views/sql/useSqlConsole";
 
 // KeepAlive 按 name 匹配缓存本组件（保留 DB 助手面板状态）。
 defineOptions({ name: "SqlConsoleView" });

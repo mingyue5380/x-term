@@ -16,8 +16,8 @@
  */
 import { nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import type { SplitBranchNode } from "@/utils/splitLayout";
-import SplitLayout from "@/components/SplitLayout.vue";
-import TerminalPaneItem from "@/components/TerminalPaneItem.vue";
+import SplitLayout from "@/views/workspace/SplitLayout.vue";
+import TerminalPaneItem from "@/views/workspace/TerminalPaneItem.vue";
 import type { TerminalTab } from "@/stores/terminals";
 
 const props = defineProps<{ tab: TerminalTab }>();

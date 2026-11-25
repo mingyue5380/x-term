@@ -8,9 +8,9 @@
  */
 import { ref, watch } from "vue";
 import { useRoute } from "vue-router";
-import CredentialTabs from "@/components/CredentialTabs.vue";
-import KeyManagerView from "@/views/KeyManagerView.vue";
-import MfaView from "@/views/MfaView.vue";
+import CredentialTabs from "@/views/credentials/CredentialTabs.vue";
+import KeyManagerView from "@/views/credentials/KeyManagerView.vue";
+import MfaView from "@/views/credentials/MfaView.vue";
 
 defineOptions({ name: "CredentialsView" });
 

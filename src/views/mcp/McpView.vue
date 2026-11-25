@@ -12,8 +12,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import { useMcpStore } from "@/stores/mcp";
-import McpInstancePanel from "@/components/McpInstancePanel.vue";
-import McpLogPanel from "@/components/McpLogPanel.vue";
+import McpInstancePanel from "@/views/mcp/McpInstancePanel.vue";
+import McpLogPanel from "@/views/mcp/McpLogPanel.vue";
 import PageHeader from "@/components/PageHeader.vue";
 import StatusDot from "@/components/StatusDot.vue";
 

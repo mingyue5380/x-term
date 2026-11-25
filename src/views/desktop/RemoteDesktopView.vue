@@ -21,11 +21,11 @@ import { useDesktopTabsStore, type DesktopTab } from "@/stores/desktopTabs";
 import { useSettingsStore } from "@/stores/settings";
 import { remoteDesktopLaunch, desktopSaveSize, type Desktop } from "@/api/remote_desktop";
 import { credentialDelete, credentialSave, credentialGet } from "@/api/vault";
-import DesktopSidebar from "@/components/DesktopSidebar.vue";
+import DesktopSidebar from "@/views/desktop/DesktopSidebar.vue";
 import TabBar, { type TabBarItem } from "@/components/TabBar.vue";
-import VncPane from "@/components/VncPane.vue";
-import RdpPane from "@/components/RdpPane.vue";
-import AiPanel from "@/components/AiPanel.vue";
+import VncPane from "@/views/desktop/VncPane.vue";
+import RdpPane from "@/views/desktop/RdpPane.vue";
+import AiPanel from "@/components/ai/AiPanel.vue";
 import EmptyState from "@/components/EmptyState.vue";
 import { matchesCombo } from "@/utils/shortcut";
 

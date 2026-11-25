@@ -73,7 +73,7 @@
  * 历史项悬停显示删除按钮；AI 项固定列表底部。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import type { SuggestionItem } from "@/composables/useSuggestions";
+import type { SuggestionItem } from "@/views/workspace/useSuggestions";
 
 const props = defineProps<{
   visible: boolean;

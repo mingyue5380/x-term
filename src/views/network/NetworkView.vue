@@ -9,9 +9,9 @@
 <script setup lang="ts">
 import { ref, watch } from "vue";
 import PageHeader from "@/components/PageHeader.vue";
-import ForwardRulesPanel from "@/components/ForwardRulesPanel.vue";
-import PortScanPanel from "@/components/PortScanPanel.vue";
-import PacketCapturePanel from "@/components/PacketCapturePanel.vue";
+import ForwardRulesPanel from "@/views/network/ForwardRulesPanel.vue";
+import PortScanPanel from "@/views/network/PortScanPanel.vue";
+import PacketCapturePanel from "@/views/network/PacketCapturePanel.vue";
 
 defineOptions({ name: "NetworkView" });
 

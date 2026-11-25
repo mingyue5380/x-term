@@ -7,9 +7,9 @@
 -->
 <script setup lang="ts">
 import { computed, ref } from "vue";
-import SkillDialog from "@/components/SkillDialog.vue";
-import SkillList from "@/components/SkillList.vue";
-import { useSkillEditor } from "@/composables/useSkillEditor";
+import SkillDialog from "@/components/ai/SkillDialog.vue";
+import SkillList from "@/components/ai/SkillList.vue";
+import { useSkillEditor } from "@/components/ai/useSkillEditor";
 import { useSettingsStore } from "@/stores/settings";
 import { SKILL_DOMAINS } from "@/api/types";
 import type { SkillDomain } from "@/api/types";
@@ -64,7 +64,7 @@ function createSkill() {
 </template>
 
 <style scoped lang="scss">
-@use "../../styles/settings-form";
+@use "./settings-form";
 
 /* 卡片头部：域筛选 + 新建按钮 */
 .table-head {

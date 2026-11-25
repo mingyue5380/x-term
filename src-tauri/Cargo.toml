@@ -137,8 +137,8 @@ tokio-tungstenite = "0.24"
 flate2 = "1"
 
 # 本地修补的 russh 0.45.0（vendored）。相对 upstream 的每一处改动都归档为一个
-# .patch（src-tauri/patches/russh/），缘由、对应的上游提交和验证方法见仓库根
-# PATCHES.md；改 vendor 目录前先读它。目前共 8 个补丁：4 处本地功能修补
+# .patch（src-tauri/patches/russh/），缘由、对应的上游提交和验证方法见
+# src-tauri/patches/README.md；改 vendor 目录前先读它。目前共 8 个补丁：4 处本地功能修补
 # （keepalive 定时器、CHANNEL_SUCCESS/FAILURE 回包地址、ML-KEM 回移、去掉
 # Unix-only 开发依赖）+ 4 条安全公告的上游修复回移（RUSTSEC-2026-0492/0493/0494、
 # GHSA-h5rc-j5f5-3gcm）。

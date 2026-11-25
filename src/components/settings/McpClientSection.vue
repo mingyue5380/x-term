@@ -28,5 +28,5 @@ const router = useRouter();
 </template>
 
 <style scoped lang="scss">
-@use "../../styles/settings-form";
+@use "./settings-form";
 </style>

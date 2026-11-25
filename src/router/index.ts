@@ -8,26 +8,26 @@ const routes: RouteRecordRaw[] = [
     component: () => import("@/views/MainLayout.vue"),
     children: [
       { path: "", redirect: "/terminals" },
-      { path: "terminals", name: "terminals", component: () => import("@/views/Workspace.vue") },
+      { path: "terminals", name: "terminals", component: () => import("@/views/workspace/Workspace.vue") },
       // SFTP 已并入文件页（SSH 会话 + 对象存储统一入口），旧地址重定向保留。
       { path: "sftp", redirect: { name: "files" } },
-      { path: "files", name: "files", component: () => import("@/views/FileExplorerView.vue") },
-      { path: "sql", name: "sql", component: () => import("@/views/SqlConsoleView.vue") },
-      { path: "network", name: "network", component: () => import("@/views/NetworkView.vue") },
+      { path: "files", name: "files", component: () => import("@/views/file/FileExplorerView.vue") },
+      { path: "sql", name: "sql", component: () => import("@/views/sql/SqlConsoleView.vue") },
+      { path: "network", name: "network", component: () => import("@/views/network/NetworkView.vue") },
       // 「转发」已升级为「网络」页（端口转发 / 扫描 / 抓包），旧地址重定向保留。
       { path: "forward", redirect: { name: "network" } },
-      { path: "remote", name: "remote", component: () => import("@/views/RemoteDesktopView.vue") },
+      { path: "remote", name: "remote", component: () => import("@/views/desktop/RemoteDesktopView.vue") },
       // 密钥管理与 MFA 合并为「凭据」页；旧地址重定向保留（/mfa 直接落到 MFA 标签）。
       {
         path: "credentials",
         name: "credentials",
-        component: () => import("@/views/CredentialsView.vue"),
+        component: () => import("@/views/credentials/CredentialsView.vue"),
       },
       { path: "keys", redirect: { name: "credentials" } },
       { path: "mfa", redirect: { name: "credentials", query: { tab: "mfa" } } },
-      { path: "mcp", name: "mcp", component: () => import("@/views/McpView.vue") },
+      { path: "mcp", name: "mcp", component: () => import("@/views/mcp/McpView.vue") },
       // 日志审计（操作记录 + 会话日志）。
-      { path: "audit", name: "audit", component: () => import("@/views/AuditView.vue") },
+      { path: "audit", name: "audit", component: () => import("@/views/audit/AuditView.vue") },
       { path: "settings", name: "settings", component: () => import("@/views/Settings.vue") },
     ],
   },

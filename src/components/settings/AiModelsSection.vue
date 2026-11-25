@@ -450,7 +450,7 @@ async function setActive(p: ProviderConfig) {
 </template>
 
 <style scoped lang="scss">
-@use "../../styles/settings-form";
+@use "./settings-form";
 
 /* 表格卡片头部（标题 + 操作按钮） */
 .table-head {

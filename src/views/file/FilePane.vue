@@ -10,7 +10,7 @@
 -->
 <script setup lang="ts">
 import { humanSize } from "@/utils/format";
-import type { UnifiedEntry, FilePaneState } from "@/composables/useFilePane";
+import type { UnifiedEntry, FilePaneState } from "@/views/file/useFilePane";
 
 withDefaults(
   defineProps<{

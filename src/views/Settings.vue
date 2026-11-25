@@ -1634,7 +1634,7 @@ async function doSyncDisconnect() {
 
 <style scoped lang="scss">
 /* 卡片 / 开关行 / 按钮行等分节共用样式（各分节组件同样引入这一份） */
-@use "../styles/settings-form";
+@use "../components/settings/settings-form";
 
 /* ============ 页面骨架：浅底衬托卡片，页头 +（左侧分组导航 | 右侧滚动内容） ============ */
 .settings-view {

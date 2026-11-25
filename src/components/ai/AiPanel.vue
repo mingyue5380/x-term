@@ -20,8 +20,8 @@ import type { ToolCallItem } from "@/stores/ai";
 import { bytesToBase64 } from "@/utils/binary";
 import type { ImagePart, ToolRunMode } from "@/api/types";
 import { RUN_MODE_OPTIONS } from "@/api/types";
-import SkillDialog from "@/components/SkillDialog.vue";
-import SkillManagerDialog from "@/components/SkillManagerDialog.vue";
+import SkillDialog from "@/components/ai/SkillDialog.vue";
+import SkillManagerDialog from "@/components/ai/SkillManagerDialog.vue";
 import type { SkillConfig } from "@/api/types";
 
 /** 助手域：ssh=终端助手（终端页）；db=数据库助手（SQL 页）；desktop=桌面助手（桌面页）。

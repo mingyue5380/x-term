@@ -96,15 +96,17 @@ x-term/
 │
 ├── src/                        # Vue 前端
 │   ├── main.ts  App.vue  env.d.ts
-│   ├── router/  styles/  utils/
+│   ├── router/  composables/  styles/  utils/
 │   ├── api/                    # invoke 调用封装 + 类型
 │   ├── stores/                 # Pinia: settings/vault/sessions/terminals/transfer/ai
-│   ├── views/                  # 路由级页面
-│   │   ├── MainLayout.vue  Workspace.vue  SftpView.vue
-│   │   ├── ForwardView.vue  Settings.vue  UnlockView.vue
-│   └── components/             # 可复用组件
-│       ├── SessionSidebar.vue  SessionDialog.vue
-│       ├── TerminalPane.vue  AiPanel.vue  TransferQueue.vue
+│   ├── views/                  # 按业务模块分目录：路由入口与页面专属组件放在一起
+│   │   ├── MainLayout.vue  Settings.vue  UnlockView.vue
+│   │   ├── workspace/  sql/  file/  network/  desktop/
+│   │   └── credentials/  mcp/  audit/
+│   └── components/             # 跨页面共用组件
+│       ├── ai/                 # AiPanel 与技能相关组件
+│       ├── settings/           # 设置页的各分区
+│       └── TitleBar.vue  TabBar.vue  SessionSidebar.vue  …
 │
 ├── package.json  vite.config.ts  tsconfig.json
 └── README.md

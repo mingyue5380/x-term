@@ -22,10 +22,10 @@ import {
   pasteConfirmMessage,
   wrapBracketedPaste,
 } from "@/utils/terminalPaste";
-import { useZmodemTransfer } from "@/composables/useZmodemTransfer";
-import { useTerminalInput } from "@/composables/useTerminalInput";
-import { useSuggestions, type SuggestionItem } from "@/composables/useSuggestions";
-import TerminalSuggestion from "@/components/TerminalSuggestion.vue";
+import { useZmodemTransfer } from "@/views/workspace/useZmodemTransfer";
+import { useTerminalInput } from "@/views/workspace/useTerminalInput";
+import { useSuggestions, type SuggestionItem } from "@/views/workspace/useSuggestions";
+import TerminalSuggestion from "@/views/workspace/TerminalSuggestion.vue";
 import "@xterm/xterm/css/xterm.css";
 
 const props = defineProps<{

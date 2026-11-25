@@ -6,12 +6,12 @@ import {
   type TerminalTab,
 } from "@/stores/terminals";
 import { useSettingsStore } from "@/stores/settings";
-import TerminalPane from "@/components/TerminalPane.vue";
-import SplitArea from "@/components/SplitArea.vue";
-import WorkspaceSplitLayout from "@/components/WorkspaceSplitLayout.vue";
-import MonitorPanel from "@/components/MonitorPanel.vue";
-import FileTreePanel from "@/components/FileTreePanel.vue";
-import AiPanel from "@/components/AiPanel.vue";
+import TerminalPane from "@/views/workspace/TerminalPane.vue";
+import SplitArea from "@/views/workspace/SplitArea.vue";
+import WorkspaceSplitLayout from "@/views/workspace/WorkspaceSplitLayout.vue";
+import MonitorPanel from "@/views/workspace/MonitorPanel.vue";
+import FileTreePanel from "@/views/workspace/FileTreePanel.vue";
+import AiPanel from "@/components/ai/AiPanel.vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { eventToCombo, isModifierOnly, matchesCombo } from "@/utils/shortcut";
 import { useMenuKeyboard } from "@/composables/useMenuKeyboard";

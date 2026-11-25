@@ -10,7 +10,7 @@
  * 实例引用经 inject 注册回 Workspace（工具栏/广播按 tabId::paneId 索引）。
  */
 import { computed, inject } from "vue";
-import TerminalPane from "@/components/TerminalPane.vue";
+import TerminalPane from "@/views/workspace/TerminalPane.vue";
 import { useTerminalsStore, type TerminalPaneState, type TerminalTab } from "@/stores/terminals";
 import { isAuthError } from "@/utils/error";
 

@@ -12,8 +12,8 @@
 <script setup lang="ts">
 import { ref, watch } from "vue";
 import PageHeader from "@/components/PageHeader.vue";
-import AuditEventsPanel from "@/components/audit/AuditEventsPanel.vue";
-import SessionLogsPanel from "@/components/audit/SessionLogsPanel.vue";
+import AuditEventsPanel from "@/views/audit/AuditEventsPanel.vue";
+import SessionLogsPanel from "@/views/audit/SessionLogsPanel.vue";
 
 defineOptions({ name: "AuditView" });
 

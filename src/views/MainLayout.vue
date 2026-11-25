@@ -15,7 +15,7 @@ import { bindAiEventBridge } from "@/composables/useAiEventBridge";
 import { useSettingsStore } from "@/stores/settings";
 import * as windowsApi from "@/api/windows";
 import SessionSidebar from "@/components/SessionSidebar.vue";
-import McpApprovalToast from "@/components/McpApprovalToast.vue";
+import McpApprovalToast from "@/views/mcp/McpApprovalToast.vue";
 import type { McpApprovalRequest } from "@/api/mcp";
 
 const route = useRoute();

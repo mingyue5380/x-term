@@ -57,11 +57,11 @@ import {
   type FileAccount,
   type FileBackendKind,
 } from "@/api/fileBackend";
-import FileAccountDialog from "@/components/FileAccountDialog.vue";
-import TransferQueue from "@/components/TransferQueue.vue";
+import FileAccountDialog from "@/views/file/FileAccountDialog.vue";
+import TransferQueue from "@/views/file/TransferQueue.vue";
 import EmptyState from "@/components/EmptyState.vue";
-import FilePane from "@/components/FilePane.vue";
-import { useFilePane, type UnifiedEntry } from "@/composables/useFilePane";
+import FilePane from "@/views/file/FilePane.vue";
+import { useFilePane, type UnifiedEntry } from "@/views/file/useFilePane";
 
 const sessionsStore = useSessionsStore();
 const transfer = useTransferStore();

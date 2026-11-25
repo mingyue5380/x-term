@@ -289,7 +289,7 @@ function sendCtrlAltDel() {
 </template>
 
 <style scoped lang="scss">
-@use "../styles/desktop-overlay" as overlay;
+@use "./desktop-overlay" as overlay;
 
 .vnc-pane {
   position: absolute;

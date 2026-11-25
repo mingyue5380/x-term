@@ -319,7 +319,7 @@ async function clearWorkspaceDir(domain: "ssh" | "db") {
 </template>
 
 <style scoped lang="scss">
-@use "../../styles/settings-form";
+@use "./settings-form";
 
 /* 本地文件读写：工作目录选择行 */
 .workspace-row {

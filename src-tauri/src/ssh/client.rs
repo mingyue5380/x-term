@@ -479,7 +479,7 @@ const DEFAULT_HOST_KEYS: &[russh::keys::key::Name] = &[
 /// 不提供 `none` 就能启用压缩。X-Term 没有压缩开关、终端会话也用不上它，所以
 /// 两份配置都只协商 `none`：只提供 zlib 的服务端会协商失败
 /// （`NoCommonCompression`），这是有意为之。vendor 里另回移了上游的解压封顶
-/// 作为纵深防御（见仓库根 `PATCHES.md`）。
+/// 作为纵深防御（见 `src-tauri/patches/README.md`）。
 const NO_COMPRESSION: &[russh::compression::Name] = &[russh::compression::NONE];
 
 /// 构造默认的 SSH 客户端配置。

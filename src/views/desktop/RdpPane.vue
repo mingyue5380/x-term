@@ -864,7 +864,7 @@ const desktopControl = {
 </template>
 
 <style scoped lang="scss">
-@use "../styles/desktop-overlay" as overlay;
+@use "./desktop-overlay" as overlay;
 
 .rdp-pane {
   position: absolute;
