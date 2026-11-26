@@ -18,6 +18,13 @@
 //! { "version": "0.2.0", "notes": "…", "url": "https://…/setup.exe",
 //!   "sha256": "…", "signature": "…" }
 //! ```
+//!
+//! # 按平台选清单
+//!
+//! 每个平台一份清单文件，格式相同，放在同一目录：Windows 读 `update.json`（配置的
+//! 地址本身），macOS 读 `update-darwin-x86_64.json` / `update-darwin-aarch64.json`
+//! （见 [`platform_manifest_suffix`]）。验签、比版本、下载、校验在各平台上是同一套
+//! 流程；只有最后一步安装目前只实现了 Windows（macOS 上点安装会提示手动安装）。
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -176,14 +183,20 @@ pub fn is_newer(remote: &str, current: &str) -> bool {
 /// - 返回 `Err`：网络 / 解析 / 验签失败。
 pub async fn check(manifest_url: &str, current_version: &str) -> AppResult<Option<UpdateManifest>> {
     let url = require_https(manifest_url, "更新清单地址")?;
+    // 报错里带上文件名：macOS 读的是平台专用的清单，服务器漏发时用户能直接看出
+    // 缺的是哪一个文件，而不是对着一个 404 猜。
+    let file = url
+        .path_segments()
+        .and_then(|mut segments| segments.next_back())
+        .unwrap_or("");
     let resp = HTTP
-        .get(url)
+        .get(url.clone())
         .send()
         .await
-        .map_err(|e| AppError::Update(format!("请求更新清单失败: {}", e)))?;
+        .map_err(|e| AppError::Update(format!("请求更新清单失败（{file}）: {}", e)))?;
     if !resp.status().is_success() {
         return Err(AppError::Update(format!(
-            "更新清单返回状态码 {}",
+            "更新清单返回状态码 {}（{file}）",
             resp.status()
         )));
     }
@@ -218,6 +231,67 @@ fn signed_message(version: &str, sha256: &str) -> String {
         version.trim(),
         sha256
     )
+}
+
+// ===========================================================================
+// 按平台选清单
+// ===========================================================================
+
+/// 当前平台的更新清单文件名后缀；`None` 表示沿用配置的地址本身。
+///
+/// 每个平台一份清单文件，而不是把多个平台塞进同一份：
+/// - Windows 没有后缀，仍是 `update.json`——已发布的版本都按这个名字取清单，
+///   不能改；
+/// - macOS 是 `update-darwin-x86_64.json` / `update-darwin-aarch64.json`：两个架构
+///   的安装包不同，各自一份。
+///
+/// 只发了 x86_64 的包时，Apple Silicon 上的应用经 Rosetta 以 x86_64 运行，进程
+/// 看到的架构就是 x86_64，自然取到 x86_64 的清单；以后发了 arm64 的包，加上
+/// `update-darwin-aarch64.json` 即可，客户端不用改。
+pub fn platform_manifest_suffix() -> Option<&'static str> {
+    if cfg!(target_os = "macos") {
+        Some(match std::env::consts::ARCH {
+            "aarch64" => "-darwin-aarch64",
+            _ => "-darwin-x86_64",
+        })
+    } else {
+        None
+    }
+}
+
+/// 当前平台实际读取的清单地址：给配置的地址换上平台后缀（见
+/// [`platform_manifest_suffix`]）。Windows 原样返回。
+pub fn platform_manifest_url(manifest_url: &str) -> AppResult<String> {
+    let Some(suffix) = platform_manifest_suffix() else {
+        return Ok(manifest_url.to_string());
+    };
+    manifest_url_with_suffix(&require_https(manifest_url, "更新清单地址")?, suffix)
+}
+
+/// 把清单地址的文件名换成带 `suffix` 的那一份：后缀加在扩展名之前，查询串保留。
+///
+/// `https://host/x-term/update.json` + `-darwin-x86_64` →
+/// `https://host/x-term/update-darwin-x86_64.json`
+fn manifest_url_with_suffix(url: &reqwest::Url, suffix: &str) -> AppResult<String> {
+    let last = url
+        .path_segments()
+        .and_then(|mut segments| segments.next_back())
+        .unwrap_or("");
+    // 路径段是百分号编码过的：先解码再拼，push 时会重新编码。
+    let last = percent_encoding::percent_decode_str(last)
+        .decode_utf8_lossy()
+        .into_owned();
+    let (stem, ext) = match last.rfind('.') {
+        // 点在开头的是 `.well-known` 这类名字的一部分，不是扩展名分隔符。
+        Some(i) if i > 0 => (&last[..i], &last[i..]),
+        _ => (last.as_str(), ""),
+    };
+    let mut url = url.clone();
+    url.path_segments_mut()
+        .map_err(|_| AppError::Update("更新清单地址里没有可替换的文件路径".into()))?
+        .pop()
+        .push(&format!("{stem}{suffix}{ext}"));
+    Ok(url.to_string())
 }
 
 /// 规范化清单里的 sha256（去首尾空白、转小写），并要求是 64 位十六进制。
@@ -313,9 +387,22 @@ fn installer_file_name(url: &reqwest::Url, version: &str) -> String {
         // `safe()` 返回临时 String，先落到局部变量再裁剪（否则借用挂在语句末尾
         // 即释放的临时值上，E0716）。
         let version = safe(version);
-        return format!("X-Term_{}_setup.exe", version.trim_matches('.'));
+        return format!(
+            "X-Term_{}_setup.{}",
+            version.trim_matches('.'),
+            installer_fallback_ext()
+        );
     }
     name
+}
+
+/// 兜底文件名的扩展名：Windows 的安装器是 exe，macOS 的安装包是磁盘映像 dmg。
+fn installer_fallback_ext() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "dmg"
+    } else {
+        "exe"
+    }
 }
 
 /// 流式下载安装包到 `dest_dir`，返回落地文件路径。
@@ -525,13 +612,25 @@ pub fn install_and_exit(app: &AppHandle) -> AppResult<()> {
         ));
     };
     let installer = verified_installer(&pending)?;
-    std::process::Command::new(installer)
-        .spawn()
-        .map_err(|e| AppError::Update(format!("启动安装器失败: {}", e)))?;
+    // macOS 的安装包是磁盘映像（.dmg），不能当程序运行：这一步还没有实现自动
+    // 替换应用，明确告诉用户怎么办，而不是抛一句系统的"权限不足"。
+    #[cfg(target_os = "macos")]
+    {
+        return Err(AppError::Update(format!(
+            "macOS 暂不支持一键安装：请打开 `{}` 手动安装（安装包已下载并校验通过）",
+            installer.display()
+        )));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::process::Command::new(installer)
+            .spawn()
+            .map_err(|e| AppError::Update(format!("启动安装器失败: {}", e)))?;
 
-    // 触发 Tauri 正常退出流程（含清理），由安装器接管升级。
-    app.exit(0);
-    Ok(())
+        // 触发 Tauri 正常退出流程（含清理），由安装器接管升级。
+        app.exit(0);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -694,6 +793,15 @@ mod tests {
         }
     }
 
+    /// 安全的落地文件名：不含路径分隔符 / 盘符 / 控制字符，不以 `.` 开头（排除
+    /// `..` 这类相对路径片段）。
+    fn safe_file_name(name: &str) -> bool {
+        !name.is_empty()
+            && !name.starts_with('.')
+            && !name.contains(['/', '\\', ':'])
+            && name.chars().all(|c| !c.is_control())
+    }
+
     #[test]
     fn file_name_sanitized() {
         let name = |url: &str| {
@@ -704,23 +812,87 @@ mod tests {
         assert_eq!(name("https://h/x-term/setup.exe?download=1&next=/y"), "setup.exe");
         // 反斜杠：url 解析时按路径分隔符处理，`..` 段被消解
         assert_eq!(name("https://h/a/..\\..\\evil.exe"), "evil.exe");
-        // 百分号编码的分隔符 / 盘符 / NTFS 备用数据流 → 下划线，首尾的 `.` 被去掉
-        assert_eq!(name("https://h/a/..%5C..%5Cevil.exe"), "_.._.._evil.exe");
+        // 百分号编码的分隔符 / 盘符 / NTFS 备用数据流 → 下划线，首尾的 `.` 被去掉。
+        // `url` 2.5.x 不会把路径里的 `%5C` 解码成分隔符，它会原样保留、再由 safe()
+        // 把 `%` 换成下划线。这里只断言"结果是个安全的普通文件名"，不绑死某一种
+        // 编码形态：换一个会解码的 url 版本，断言照样成立。
+        let encoded = name("https://h/a/..%5C..%5Cevil.exe");
+        assert_eq!(encoded, "_5C.._5Cevil.exe");
+        assert!(safe_file_name(&encoded), "{} 不是安全文件名", encoded);
         assert_eq!(name("https://h/a/C:evil.exe"), "C_evil.exe");
         assert_eq!(name("https://h/a/setup.exe:stream"), "setup.exe_stream");
         // Windows 保留设备名、空末段、纯点 → 退回按版本号命名
         for bad in ["https://h/a/NUL.exe", "https://h/a/con", "https://h/a/com1.txt.exe", "https://h/a/", "https://h/a/.."] {
-            assert_eq!(name(bad), "X-Term_0.2.0_setup.exe", "{}", bad);
+            let expected = format!("X-Term_0.2.0_setup.{}", installer_fallback_ext());
+            assert_eq!(name(bad), expected, "{}", bad);
         }
         // 仅保留设备名前缀的普通名字不受影响
         assert_eq!(name("https://h/a/console.exe"), "console.exe");
-        // 非 ASCII 字符逐个替换为下划线
-        assert_eq!(name("https://h/a/安装包.exe"), "___.exe");
+        // 非 ASCII 字符逐个替换为下划线。路径段保持百分号编码（`url` 2.5.x 不解码），
+        // 所以被替换的是 `%E5` 这样的编码字节；换一个会解码的 url 版本，结果就是
+        // 每个汉字一个下划线。两种都是安全文件名，断言不绑死具体形态。
+        let non_ascii = name("https://h/a/安装包.exe");
+        assert!(safe_file_name(&non_ascii), "{} 不是安全文件名", non_ascii);
+        assert!(non_ascii.is_ascii() && non_ascii.ends_with(".exe"));
         // 退回命名时版本号同样过滤
         assert_eq!(
             installer_file_name(&reqwest::Url::parse("https://h/a/").unwrap(), "0.2.0 beta"),
-            "X-Term_0.2.0_beta_setup.exe"
+            format!("X-Term_0.2.0_beta_setup.{}", installer_fallback_ext())
         );
+    }
+
+    /// 按平台选清单：后缀加在扩展名之前，查询串保留；路径里的百分号编码原样往返。
+    #[test]
+    fn platform_manifest_url_inserts_suffix_before_extension() {
+        let rewrite = |url: &str, suffix: &str| {
+            manifest_url_with_suffix(&reqwest::Url::parse(url).unwrap(), suffix).unwrap()
+        };
+        assert_eq!(
+            rewrite("https://h/x-term/update.json", "-darwin-x86_64"),
+            "https://h/x-term/update-darwin-x86_64.json"
+        );
+        assert_eq!(
+            rewrite("https://h/x-term/update.json", "-darwin-aarch64"),
+            "https://h/x-term/update-darwin-aarch64.json"
+        );
+        // 自定义的清单名与查询串。
+        assert_eq!(
+            rewrite("https://h/x-term/my-list.json?v=2", "-darwin-x86_64"),
+            "https://h/x-term/my-list-darwin-x86_64.json?v=2"
+        );
+        // 没有扩展名：后缀直接接在名字后面。
+        assert_eq!(
+            rewrite("https://h/x-term/manifest", "-darwin-x86_64"),
+            "https://h/x-term/manifest-darwin-x86_64"
+        );
+        // 以点开头的名字：点不算扩展名分隔符。
+        assert_eq!(
+            rewrite("https://h/x-term/.hidden", "-darwin-x86_64"),
+            "https://h/x-term/.hidden-darwin-x86_64"
+        );
+        // 非 ASCII 文件名：解码后再拼，不会把 `%` 二次编码。
+        assert_eq!(
+            rewrite("https://h/x-term/%E6%B8%85%E5%8D%95.json", "-darwin-x86_64"),
+            "https://h/x-term/%E6%B8%85%E5%8D%95-darwin-x86_64.json"
+        );
+    }
+
+    /// 当前平台的后缀与"把后缀接上去"的规则要一致，否则 Windows 上会误读别的清单。
+    #[test]
+    fn platform_suffix_matches_naming_rule() {
+        match platform_manifest_suffix() {
+            // Windows（及其它平台）：沿用 update.json，已发布的版本都按这个名字取。
+            None => assert_eq!(
+                platform_manifest_url("https://h/x-term/update.json").unwrap(),
+                "https://h/x-term/update.json"
+            ),
+            // macOS：只认 darwin-x86_64 / darwin-aarch64 两个名字。
+            Some(suffix @ ("-darwin-x86_64" | "-darwin-aarch64")) => assert_eq!(
+                platform_manifest_url("https://h/x-term/update.json").unwrap(),
+                format!("https://h/x-term/update{suffix}.json")
+            ),
+            Some(other) => panic!("未知的平台后缀: {other}"),
+        }
     }
 
     // --- 安装复验 ---

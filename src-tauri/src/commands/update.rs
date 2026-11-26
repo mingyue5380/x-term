@@ -106,6 +106,9 @@ pub async fn update_check(
             "尚未配置更新源地址，请先在下方填写".into(),
         ));
     }
+    // 按平台取清单：Windows 就是配置的地址（update.json），macOS 换成同目录下的
+    // update-darwin-<架构>.json。设置页里显示和编辑的始终是配置的那个地址。
+    let url = crate::updater::platform_manifest_url(&url)?;
     crate::updater::check(&url, &current_version(&app)).await
 }
 

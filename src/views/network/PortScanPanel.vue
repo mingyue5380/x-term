@@ -303,12 +303,12 @@ onBeforeUnmount(() => {
 
         <div class="field wide">
           <label>端口</label>
-          <el-input
-            v-model="ports"
-            :disabled="running"
-            placeholder="22,80,443,8000-8100"
-          />
           <div class="preset-row">
+            <el-input
+              v-model="ports"
+              :disabled="running"
+              placeholder="22,80,443,8000-8100"
+            />
             <el-button link size="small" :disabled="running" @click="ports = COMMON_PORTS">
               常用端口
             </el-button>
@@ -482,10 +482,17 @@ onBeforeUnmount(() => {
   width: 100%;
 }
 
+/* 端口输入框与快捷按钮同一行：按钮在输入框右侧，垂直居中，行高与其它输入项一致。 */
 .preset-row {
   display: flex;
+  align-items: center;
   gap: 4px;
-  margin-top: -2px;
+  min-width: 0;
+}
+
+.preset-row :deep(.el-input) {
+  flex: 1;
+  min-width: 0;
 }
 
 .hint {
