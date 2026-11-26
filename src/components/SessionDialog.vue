@@ -263,6 +263,20 @@ async function deleteCredentialQuiet(id: string | null) {
   }
 }
 
+/**
+ * 凭据是否还被别的会话引用（「复制会话」产生的副本与原会话共用 credentialId）。
+ *
+ * 历史缺陷（2026-11-26 审查 P1）：被共用时编辑副本的密码会原地更新共享的那份
+ * 凭据，原会话的密码跟着被改掉；切换认证方式则会把它删掉，别的会话随之失效。
+ * 被共用时改为给当前会话新建一份凭据，共享的那份原样保留。
+ */
+function isCredentialShared(credId: string | null): boolean {
+  if (!credId) return false;
+  return sessionsStore.sessions.some(
+    (s) => s.id !== props.session?.id && s.credentialId === credId,
+  );
+}
+
 function close() {
   emit("update:visible", false);
 }
@@ -280,6 +294,14 @@ async function handleSave() {
 
     let credentialId = existed?.credentialId ?? null;
     let keyPath: string | null = null;
+    // 下面有 await：先快照表单里的凭据明文。等待期间对话框若被关闭并重新打开，
+    // resetFromProps 会清空表单，延迟执行的凭据写入就不能再读实时的 form。
+    const credName = form.name.trim();
+    const newPassword = form.password;
+    const newKeyText = form.keyText;
+    const newPassphrase = form.passphrase;
+    const passwordShared = isCredentialShared(origPasswordId.value);
+    const keyShared = isCredentialShared(origKeyId.value);
     // 凭据的创建/清理统一延后到"会话保存成功"之后执行：
     // 若先删旧凭据/建新凭据再保存会话，后者失败会造成旧凭据已删而会话
     // 仍指向旧 id（或新凭据成孤儿）。新建凭据的 id 由前端生成并预填，
@@ -287,47 +309,53 @@ async function handleSave() {
     let applyCredentialOps: (() => Promise<void>) | null = null;
 
     if (form.auth === "password") {
-      if (form.password) {
-        // 填了新密码 → 原地更新原密码凭据（传 id 不产生孤儿）；若原先是密钥
-        // 认证（切换到密码），新建后清掉遗留的密钥凭据。
-        credentialId = origPasswordId.value ?? crypto.randomUUID();
+      if (newPassword) {
+        // 填了新密码 → 原地更新原密码凭据（传 id 不产生孤儿；凭据被别的会话
+        // 共用时改为新建，不改共享的那份）；若原先是密钥认证（切换到密码），
+        // 新建后清掉遗留的密钥凭据（同样只在没人共用时才删）。
+        credentialId =
+          origPasswordId.value && !passwordShared ? origPasswordId.value : crypto.randomUUID();
         const newId = credentialId;
         applyCredentialOps = async () => {
           await credentialSave({
             id: newId,
-            name: `${form.name} · password`,
+            name: `${credName} · password`,
             kind: KIND_PASSWORD,
-            value: form.password,
+            value: newPassword,
           });
-          await deleteCredentialQuiet(origKeyId.value);
+          if (!keyShared) await deleteCredentialQuiet(origKeyId.value);
         };
       } else {
         // 编辑留空表示不修改（切换认证方式后留空已被表单校验拦截）。
         credentialId = origPasswordId.value;
       }
     } else if (form.auth === "keyText") {
-      if (form.keyText.trim()) {
-        // 同上：原地更新原密钥凭据；从密码切换到文本密钥时清掉密码凭据。
-        credentialId = origKeyId.value ?? crypto.randomUUID();
+      if (newKeyText.trim()) {
+        // 同上：原地更新原密钥凭据（被共用时新建）；从密码切换到文本密钥时
+        // 清掉密码凭据（被共用时保留）。
+        credentialId = origKeyId.value && !keyShared ? origKeyId.value : crypto.randomUUID();
         const newId = credentialId;
         applyCredentialOps = async () => {
           await credentialSave({
             id: newId,
-            name: `${form.name} · private_key`,
+            name: `${credName} · private_key`,
             kind: KIND_PRIVATE_KEY_TEXT,
-            value: form.keyText,
-            passphrase: form.passphrase || undefined,
+            value: newKeyText,
+            passphrase: newPassphrase || undefined,
           });
-          await deleteCredentialQuiet(origPasswordId.value);
+          if (!passwordShared) await deleteCredentialQuiet(origPasswordId.value);
         };
       } else {
         credentialId = origKeyId.value;
       }
     } else if (form.auth === "keyFile") {
       keyPath = form.keyPath || null;
-      // 文件密钥不关联 vault 凭据：清掉原密码/文本密钥凭据，避免遗留。
+      // 文件密钥不关联 vault 凭据：清掉原密码/文本密钥凭据，避免遗留
+      // （被别的会话共用时保留）。
       applyCredentialOps = async () => {
-        await deleteCredentialQuiet(origPasswordId.value ?? origKeyId.value);
+        if (!passwordShared && !keyShared) {
+          await deleteCredentialQuiet(origPasswordId.value ?? origKeyId.value);
+        }
       };
       credentialId = null;
     }

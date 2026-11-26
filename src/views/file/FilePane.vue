@@ -103,7 +103,7 @@ function formatTime(s: string | null): string {
 
     <div class="path-bar">
       <el-input
-        v-model="pane.path"
+        v-model="pane.pathInput"
         size="small"
         :placeholder="pathPlaceholder"
         @keyup.enter="pane.goToInput()"

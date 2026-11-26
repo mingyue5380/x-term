@@ -24,7 +24,7 @@ use tokio::sync::Mutex;
 
 use super::{
     format_modified, is_root_path, join_absolute, Downloaded, FileBackend, FileEntry, FileMeta,
-    ProgressCb, ReadChunker, download_to_temp, ensure_local_writable, never_cancel,
+    PART_SUFFIX, ProgressCb, ReadChunker, download_to_temp, ensure_local_writable, never_cancel,
 };
 use crate::error::{AppError, AppResult};
 
@@ -248,12 +248,18 @@ impl FileBackend for FtpBackend {
     }
 
     async fn upload(&self, local_path: &Path, remote: &str, progress: ProgressCb) -> AppResult<()> {
+        // 先传到临时文件，全部写完再改名到位：传输期间目标原封不动，出错只清理
+        // 临时文件。此前直接 STOR 到目标路径、失败后再 DELE 同一路径——覆盖上传
+        // 中途断线或磁盘满，远端原来那份就没了（#23 只修了下载这一侧）。
+        let part = format!("{remote}{}", PART_SUFFIX);
         let total = tokio::fs::metadata(local_path).await?.len();
+        let mut file = tokio::fs::File::open(local_path).await?;
         let mut stream = self.stream.lock().await;
+        // 目标原本是否存在：决定改名被服务端以「目标已存在」拒绝时，能否走备份顺序。
+        let target_existed = stream.size(remote).await.is_ok();
 
-        let result: AppResult<()> = async {
-            let mut file = tokio::fs::File::open(local_path).await?;
-            let mut data = stream.put_with_stream(remote).await.map_err(ftp_err)?;
+        let sent: AppResult<()> = async {
+            let mut data = stream.put_with_stream(&part).await.map_err(ftp_err)?;
             let mut buf = vec![0u8; 64 * 1024];
             let mut transferred = 0u64;
             loop {
@@ -267,14 +273,18 @@ impl FileBackend for FtpBackend {
                 transferred += n as u64;
                 progress(transferred, total);
             }
-            data.finish().await.map_err(ftp_err)?;
-            Ok(())
+            // 收尾应答（226）读成功才算服务端认可这次传输（磁盘满等在这里报 451/552）。
+            data.finish().await.map_err(ftp_err)
         }
         .await;
 
+        let result = match sent {
+            Ok(()) => rename_upload_into_place(&mut stream, &part, remote, target_existed).await,
+            Err(e) => Err(e),
+        };
         if result.is_err() {
-            // 尽力删除远端半成品；控制连接若已不可用则忽略。
-            let _ = stream.rm(remote).await;
+            // 尽力删除远端临时文件；控制连接若已不可用则忽略。
+            let _ = stream.rm(&part).await;
         }
         result
     }
@@ -318,6 +328,55 @@ impl FileBackend for FtpBackend {
         let _ = stream.quit().await;
         Ok(())
     }
+}
+
+/// 把上传完的临时文件改名到目标路径。
+///
+/// 多数 FTP 服务端的 RNFR/RNTO 与 POSIX 语义一致，直接替换已存在的目标。少数实现
+/// （如 IIS）在目标已存在时拒绝改名；目标原本就存在时走下面的**非破坏性**顺序：
+/// 旧目标先挪到备份名 → 新文件改名到位 → 删备份。任何一步失败都把备份挪回原名，
+/// 用户原来的文件不会丢。其它错误原样返回，不动旧目标（与 SFTP 上传的同一流程一致）。
+async fn rename_upload_into_place(
+    stream: &mut AsyncRustlsFtpStream,
+    from: &str,
+    to: &str,
+    target_existed: bool,
+) -> AppResult<()> {
+    // 统一成 String：rename 的两个路径参数是同一个泛型，混用不同生命周期的 &str
+    // 无法推断。
+    let (from, to) = (from.to_string(), to.to_string());
+    let err = match stream.rename(from.clone(), to.clone()).await {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    // FTP 没有专门的状态码表示「目标已存在」：5xx 是服务端对这次改名的永久拒绝，
+    // 目标本就不存在时拒绝只可能别有原因（权限等），不必试备份顺序。
+    let refused_permanently = matches!(
+        &err,
+        FtpError::UnexpectedResponse(resp) if (500..600).contains(&resp.status.code())
+    );
+    if !(target_existed && refused_permanently) {
+        return Err(ftp_err(err));
+    }
+    let backup = format!("{to}{}.old", PART_SUFFIX);
+    stream
+        .rename(to.clone(), backup.clone())
+        .await
+        .map_err(ftp_err)?;
+    if let Err(e) = stream.rename(from.clone(), to.clone()).await {
+        // 新文件没能就位：把旧目标挪回原名，不让用户原来的文件丢掉。
+        let restored = stream.rename(backup.clone(), to.clone()).await;
+        return match restored {
+            // 备份没挪回去：旧内容仍在备份名下，把路径告诉用户。
+            Err(restore_err) => Err(AppError::Storage(format!(
+                "FTP 上传 `{to}` 失败: {e}；且原文件未能恢复（旧内容仍在 `{backup}`）: {restore_err}"
+            ))),
+            Ok(()) => Err(ftp_err(e)),
+        };
+    }
+    // 备份删不掉只留一个残件，不影响结果。
+    let _ = stream.rm(&backup).await;
+    Ok(())
 }
 
 /// 递归删除目录（FTP 的 RMD 只能删空目录）。

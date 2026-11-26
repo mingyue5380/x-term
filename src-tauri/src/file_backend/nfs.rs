@@ -19,8 +19,8 @@ use tokio::io::AsyncReadExt;
 
 use super::{
     format_modified, join_relative, normalize_input_relative, normalize_relative, ChunkSource,
-    FileBackend, FileEntry, FileMeta, ProgressCb, download_to_local, ensure_local_writable,
-    never_cancel,
+    FileBackend, FileEntry, FileMeta, PART_SUFFIX, ProgressCb, download_to_local,
+    ensure_local_writable, never_cancel,
 };
 use crate::error::{AppError, AppResult};
 
@@ -210,12 +210,18 @@ impl FileBackend for NfsBackend {
     }
 
     async fn upload(&self, local_path: &Path, remote: &str, progress: ProgressCb) -> AppResult<()> {
+        // 先传到临时文件，写完后改名到位（NFS 的 RENAME 原子地替换已存在的目标）：
+        // 传输期间目标原封不动，出错只删临时文件。此前以 truncate 打开目标直接写、
+        // 失败后再删同一路径——覆盖上传中途出错，远端原来那份一打开就被清空了
+        // （#23 只修了下载这一侧）。
         let p = normalize_relative(remote);
+        let part = format!("{p}{}", PART_SUFFIX);
         let total = tokio::fs::metadata(local_path).await?.len();
+        let mut file = tokio::fs::File::open(local_path).await?;
         let opened = self
             .mount
             .open_path_with_options(
-                &p,
+                &part,
                 OpenOptions {
                     access: OPEN_WRITE,
                     create_mode: Some(0o644),
@@ -231,7 +237,6 @@ impl FileBackend for NfsBackend {
             .clamp(64 * 1024, 4 * 1024 * 1024) as usize;
 
         let result: AppResult<()> = async {
-            let mut file = tokio::fs::File::open(local_path).await?;
             let mut offset = 0u64;
             loop {
                 let mut buf = vec![0u8; chunk];
@@ -260,9 +265,13 @@ impl FileBackend for NfsBackend {
         .await;
 
         let _ = self.mount.close_stateful(opened).await;
+        let result = match result {
+            Ok(()) => self.mount.rename_path(&part, &p).await.map_err(nfs_err),
+            Err(e) => Err(e),
+        };
         if result.is_err() {
-            // 尽力删除远端半成品。
-            let _ = self.mount.remove_path(&p).await;
+            // 尽力删除远端临时文件。
+            let _ = self.mount.remove_path(&part).await;
         }
         result
     }

@@ -2987,12 +2987,16 @@ static SENSITIVE_PATH_RE: Lazy<Regex> = Lazy::new(|| {
 ///    （防 `ls;rm -rf /` 绕过；这类命令必须走人工确认）。
 /// 2. 命令涉及敏感路径（私钥、云凭据、`/etc/shadow` 等，见 [`SENSITIVE_PATH_RE`]）
 ///    → `false`：命令本身只读，但读到的内容是高价值机密。
-/// 3. 否则取命令的前缀 token 序列（最多前 3 个 token，覆盖 `systemctl status nginx`、
+/// 3. `ip` 不走前缀匹配：它的子命令位置随全局选项漂移（`ip link show` /
+///    `ip -br link`），按前缀放行会漏到 `ip -br link set eth0 down`。规则见
+///    [`ip_entry_matches`]。
+/// 4. 否则取命令的前缀 token 序列（最多前 3 个 token，覆盖 `systemctl status nginx`、
 ///    `docker ps -a` 这类）逐一与白名单做**前缀匹配**：命令的 trim 后前缀以白名单项开头
 ///    （大小写不敏感，以空格对齐 token 边界）即视为命中。
 ///
-/// 注意：本函数只决定"是否显示为白名单内（免确认 UX）"，**不**改变执行闭环——
-/// 执行仍需用户点确认按钮（见 [`crate::commands::ai::run_agent_loop`]）。
+/// 注意：`whitelist` 运行模式下，命中白名单且非危险的命令**自动执行**（见
+/// [`crate::commands::ai`]）；`manual` 模式下只决定是否显示为白名单内（免确认
+/// UX），执行仍需用户点确认按钮（见 [`crate::commands::ai::run_agent_loop`]）。
 pub fn is_whitelisted(command: &str, whitelist: &[String]) -> bool {
     let cmd = command.trim();
     if cmd.is_empty() {
@@ -3010,6 +3014,11 @@ pub fn is_whitelisted(command: &str, whitelist: &[String]) -> bool {
     //    例：cmd = "systemctl status nginx" → 候选 ["systemctl", "systemctl status", "systemctl status nginx"]
     let lower = cmd.to_ascii_lowercase();
     let tokens: Vec<&str> = lower.split_whitespace().collect();
+    if tokens[0] == "ip" {
+        return whitelist
+            .iter()
+            .any(|w| ip_entry_matches(w.trim().to_ascii_lowercase().as_str(), &tokens));
+    }
     let mut prefix = String::new();
     for (i, tok) in tokens.iter().enumerate().take(3) {
         if i > 0 {
@@ -3036,6 +3045,31 @@ pub fn is_whitelisted(command: &str, whitelist: &[String]) -> bool {
         }
     }
     false
+}
+
+/// `ip` 命令（已小写、按空白切好的 token）与一条白名单 `ip` 条目的匹配规则。
+///
+/// 历史缺陷（2026-11-26 审查 P1）：`ip` 的子命令位置随全局选项漂移，而前缀匹配
+/// 只比较前 3 个 token——白名单里的 `ip -br link` 恰好 3 个，`ip -br link set eth0
+/// down` 的前缀与之相同，白名单模式下断网命令免确认执行。
+///
+/// `ip` 条目只在两种形态下命中：
+/// - 条目与命令的 token 序列**完全相同**（`ip -br link` 只放行它自己）；
+/// - 条目以只读的 `show` / `list` 子命令结尾，后面可以跟过滤参数
+///   （`ip addr show` 放行 `ip addr show dev eth0`）。
+///
+/// 条目不以 show / list 结尾时，命令一旦多出 token 就不再命中；第 4 步的"条目是
+/// 命令前缀"也不适用于 `ip`。
+fn ip_entry_matches(entry_lower: &str, tokens: &[&str]) -> bool {
+    let entry_tokens: Vec<&str> = entry_lower.split_whitespace().collect();
+    if entry_tokens.first() != Some(&"ip") || entry_tokens.len() > tokens.len() {
+        return false;
+    }
+    if tokens[..entry_tokens.len()] != entry_tokens[..] {
+        return false;
+    }
+    entry_tokens.len() == tokens.len()
+        || matches!(entry_tokens.last().copied(), Some("show" | "list"))
 }
 
 /// 计算「加白名单」应写入的条目（收窄后的命令前缀）。
@@ -3083,7 +3117,13 @@ pub fn whitelist_prefix_for(command: &str) -> Result<String, String> {
              `{program} …` 都会免确认）。请带着子命令或目标路径再加白名单"
         ));
     }
-    let take = tokens.len().min(3);
+    // `ip` 条目是整条匹配（见 [`ip_entry_matches`]）：只写前 3 个 token 的话，
+    // 4 个 token 以上的原命令并不会命中，"已加入"就成了假承诺。
+    let take = if program == "ip" {
+        tokens.len()
+    } else {
+        tokens.len().min(3)
+    };
     Ok(tokens[..take].join(" "))
 }
 
@@ -3710,6 +3750,8 @@ mod tests {
             "sort -o /etc/passwd /dev/null",
             "ip link set eth0 down",
             "ip addr add 10.0.0.1/24 dev eth0",
+            "ip -br link set eth0 down",
+            "ip -br addr add 10.0.0.1/24 dev eth0",
             "ifconfig eth0 down",
             "mount -o remount,rw /",
             "date -s 2020-01-01",
@@ -3745,6 +3787,40 @@ mod tests {
         }
         // `journalctl`（--vacuum-* 会删日志）已移出默认表：只读用法也需确认一次。
         assert!(!is_whitelisted("journalctl -u nginx --no-pager", &wl));
+    }
+
+    /// `ip` 的子命令位置随全局选项漂移，按前缀放行会漏到写操作。
+    ///
+    /// 历史缺陷（2026-11-26 审查 P1）：`ip -br link` 只有 3 个 token，
+    /// `ip -br link set eth0 down` 的前 3 个 token 与之相同，白名单模式下免确认执行。
+    #[test]
+    fn whitelist_ip_entries_do_not_extend_past_show() {
+        let wl: Vec<String> = vec!["ip -br link".into(), "ip addr show".into(), "ip link".into()];
+        // 完全相同：放行。
+        assert!(is_whitelisted("ip -br link", &wl));
+        assert!(is_whitelisted("ip link", &wl));
+        // 以 show 结尾的条目可以带过滤参数。
+        assert!(is_whitelisted("ip addr show dev eth0", &wl));
+        // 其余条目一旦多出 token 就不再命中：`set` / `add` / `delete` 都是写操作。
+        for cmd in [
+            "ip -br link set eth0 down",
+            "ip -br link delete eth0",
+            "ip link set eth0 up",
+            "ip link add veth0 type veth",
+        ] {
+            assert!(!is_whitelisted(cmd, &wl), "`ip` 条目不应放行: {cmd}");
+        }
+        // 第 4 步的"条目是命令前缀"同样不适用于 `ip`。
+        let wl_short: Vec<String> = vec!["ip -br".into()];
+        assert!(!is_whitelisted("ip -br link set eth0 down", &wl_short));
+        // 「加白名单」对 `ip` 写入整条命令，写进去的条目必须真的命中原命令。
+        let p = whitelist_prefix_for("ip -br link set eth0 down").unwrap();
+        assert_eq!(p, "ip -br link set eth0 down");
+        assert!(is_whitelisted(
+            "ip -br link set eth0 down",
+            std::slice::from_ref(&p)
+        ));
+        assert!(!is_whitelisted("ip -br link set eth1 down", &[p]));
     }
 
     /// 敏感路径：只读命令也不能借白名单把凭据读进上下文。

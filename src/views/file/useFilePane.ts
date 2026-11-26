@@ -45,7 +45,17 @@ export function useFilePane(
   loader: (path: string) => Promise<UnifiedEntry[]>,
   opts: UseFilePaneOptions,
 ) {
+  /**
+   * 当前目录：与 entries 对应，行操作（删除 / 改名 / 传输）的目标路径以它为准。
+   */
   const path = ref("");
+  /**
+   * 路径输入框的内容。与 path 分开：回车导航成功后才同步到 path。
+   *
+   * 历史缺陷（2026-11-26 审查 P1）：输入框直接绑定 path，输入新路径但还没回车时
+   * 列表仍是旧目录，行操作却已经指向新目录下的同名文件（点「删除」删错目录）。
+   */
+  const pathInput = ref("");
   const entries = ref<UnifiedEntry[]>([]);
   const loading = ref(false);
   const selected = ref<UnifiedEntry | null>(null);
@@ -67,6 +77,7 @@ export function useFilePane(
       if (seq !== loadSeq) return false; // 过期响应丢弃（快速双击/刷新并发时）。
       entries.value = items;
       path.value = p;
+      pathInput.value = p;
       navigated = true;
       // 目录切换/刷新后清空选中：残留高亮可能指向已不存在的同名文件。
       selected.value = null;
@@ -99,10 +110,11 @@ export function useFilePane(
     if (parent && parent !== path.value) await navigate(parent);
   }
 
+  /** 路径框回车：导航到输入的路径。失败时保留输入内容便于修改，path 不变。 */
   async function goToInput() {
     const p = opts.normalizeInput
-      ? opts.normalizeInput(path.value.trim())
-      : path.value.trim();
+      ? opts.normalizeInput(pathInput.value.trim())
+      : pathInput.value.trim();
     if (p) await navigate(p);
   }
 
@@ -117,6 +129,7 @@ export function useFilePane(
   /** 断开连接时清空列表与选中（path 由下次连接的 navigate 重置）。 */
   function reset() {
     entries.value = [];
+    pathInput.value = "";
     selected.value = null;
     navigated = false;
   }
@@ -147,6 +160,7 @@ export function useFilePane(
   // reactive 包装：模板与父组件直接 pane.path / pane.sorted 访问，无需 .value。
   return reactive({
     path,
+    pathInput,
     entries,
     loading,
     selected,

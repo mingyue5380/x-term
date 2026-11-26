@@ -153,8 +153,13 @@ impl PgConn {
             .connect(&url)
             .await
             .map_err(|e| AppError::Storage(format!("连接库 {db} 失败: {e}")))?;
-        let mut conn = tmp.acquire().await?;
-        let qr = exec_on_conn(&mut conn, SQL, limit).await;
+        // 连接必须先于 close() 归还：`Pool::close` 要等池内连接数归零才返回，
+        // 而连接数只有在该连接 drop（归还）之后才会减一。查完还握着 conn 去
+        // close()，两边互等，这条命令就永远不会返回。
+        let qr = {
+            let mut conn = tmp.acquire().await?;
+            exec_on_conn(&mut conn, SQL, limit).await
+        };
         tmp.close().await;
         let qr = qr?;
         Ok(qr.rows.into_iter().filter_map(|mut r| r.pop()).collect())

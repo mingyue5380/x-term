@@ -35,8 +35,21 @@ const filteredEntries = computed(() => {
       e.algorithm.toLowerCase().includes(q),
   );
 });
-/** id -> 当前码（含周期起始时间戳，便于本地倒计时）。 */
-const codes = ref<Map<string, { code: string; codeTs: number; period: number }>>(new Map());
+/** id -> 当前码及其过期时间（expiresAt 为 Unix 秒，由后端的 remainingSeconds 推算）。 */
+const codes = ref<Map<string, { code: string; expiresAt: number; period: number }>>(new Map());
+
+/**
+ * 由后端的 remainingSeconds 推算验证码的过期时间（Unix 秒）。
+ *
+ * 历史缺陷（2026-11-26 审查 P1）：此前忽略 remainingSeconds，按「收到响应的时刻 +
+ * period」算有效期——在周期第 25 秒加载时，界面会对 5 秒后就失效的码倒计时 30 秒。
+ *
+ * 按发请求的时刻而不是收到响应的时刻推算：后端在两者之间生成，这样算出的过期
+ * 时间只会偏早不会偏晚，不会把已失效的码继续显示为有效。
+ */
+function expiresAtFrom(requestedAtMs: number, c: TotpCode): number {
+  return Math.floor(requestedAtMs / 1000) + c.remainingSeconds;
+}
 
 /** 生成失败的条目重试冷却：失败后延迟再试，避免每秒 tick 无限重试风暴。 */
 const RETRY_BACKOFF_MS = 10_000;
@@ -72,10 +85,11 @@ async function refreshAllCodes() {
       const lastFail = failedAt.value.get(e.id);
       if (lastFail && now - lastFail < RETRY_BACKOFF_MS) return;
       try {
+        const requestedAt = Date.now();
         const c = await totpApi.totpGenerate(e.id);
         next.set(e.id, {
           code: c.code,
-          codeTs: Math.floor(Date.now() / 1000),
+          expiresAt: expiresAtFrom(requestedAt, c),
           period: e.period,
         });
         failedAt.value.delete(e.id);
@@ -89,12 +103,10 @@ async function refreshAllCodes() {
   codes.value = next;
 }
 
-/** 某条目的显示码（按 codeTs + period 判断是否仍在有效期；过期返回空，触发刷新）。 */
+/** 某条目的显示码（按 expiresAt 判断是否仍在有效期；过期返回空，触发刷新）。 */
 function displayCode(e: TotpEntry): string {
   const c = codes.value.get(e.id);
-  if (!c) return "";
-  const elapsed = nowSec.value - c.codeTs;
-  if (elapsed >= e.period) return "------"; // 过期，等待刷新
+  if (!c || remainingOf(c) <= 0) return "";
   return c.code;
 }
 
@@ -102,17 +114,18 @@ function displayCode(e: TotpEntry): string {
 function progressPercent(e: TotpEntry): number {
   const c = codes.value.get(e.id);
   if (!c) return 0;
-  const elapsed = nowSec.value - c.codeTs;
-  if (elapsed >= e.period) return 0;
-  return Math.max(0, ((e.period - elapsed) / e.period) * 100);
+  return (remainingOf(c) / e.period) * 100;
 }
 
 /** 倒计时秒数。 */
 function remaining(e: TotpEntry): number {
   const c = codes.value.get(e.id);
-  if (!c) return 0;
-  const r = e.period - (nowSec.value - c.codeTs);
-  return r > 0 ? r : 0;
+  return c ? remainingOf(c) : 0;
+}
+
+/** 一个码的剩余有效秒数；已过期为 0。 */
+function remainingOf(c: { expiresAt: number }): number {
+  return Math.max(0, c.expiresAt - nowSec.value);
 }
 
 /** 是否即将过期（<5s，高亮提示用户等待）。 */
@@ -127,7 +140,7 @@ function startTick() {
     // 任一条目过期则刷新全部（简单起见）。
     const anyExpired = entries.value.some((e) => {
       const c = codes.value.get(e.id);
-      return !c || nowSec.value - c.codeTs >= e.period;
+      return !c || remainingOf(c) <= 0;
     });
     if (anyExpired) await refreshAllCodes();
   }, 1000);
@@ -304,10 +317,11 @@ async function submitAdd() {
     ElMessage.success("已添加");
     // 立即生成码。
     try {
+      const requestedAt = Date.now();
       const c = await totpApi.totpGenerate(entry.id);
       codes.value.set(entry.id, {
         code: c.code,
-        codeTs: Math.floor(Date.now() / 1000),
+        expiresAt: expiresAtFrom(requestedAt, c),
         period: entry.period,
       });
     } catch {

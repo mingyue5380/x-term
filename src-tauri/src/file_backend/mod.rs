@@ -195,6 +195,9 @@ pub trait FileBackend: Send + Sync {
     ) -> AppResult<()>;
 
     /// 上传本地文件到远程路径，逐块上传并通过 `progress` 回调进度。
+    ///
+    /// 目标在传输期间原封不动：各后端先写 [`PART_SUFFIX`] 临时文件，全部写完后才
+    /// 改名到位；取消或出错只清理临时文件（与 [`download_to_temp`] 对称）。
     async fn upload(&self, local_path: &Path, remote: &str, progress: ProgressCb) -> AppResult<()>;
 
     /// 重命名远程文件或目录。

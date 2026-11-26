@@ -33,13 +33,28 @@ pub fn show_main_window(app: &AppHandle) {
 }
 
 /// 按设置创建/移除托盘图标。幂等：重复调用不会产生重复图标。
+///
+/// 创建与销毁都必须在主线程（Windows 消息循环）。`sync` 多在阻塞线程池上被调用
+/// （保存设置 / 备份导入），所以创建也回主线程派发。
+///
+/// 历史缺陷（2026-11-26 审查 P1）：此前只有移除回主线程，在设置里打开"关闭到
+/// 托盘"时图标建在阻塞线程池的线程上——那条线程不泵消息，托盘点击和菜单都没有
+/// 反应，而 `tray_is_active` 仍为 true，前端据此把窗口藏起来后再也唤不回。
 pub fn sync(app: &AppHandle, enabled: bool) {
     if enabled {
         if app.tray_by_id(TRAY_ID).is_none() {
-            match build_tray(app) {
-                Ok(true) => log::info!("[tray] 托盘图标已创建"),
-                Ok(false) => {} // 图标不可用，已在 build_tray 内记日志
-                Err(e) => log::error!("[tray] 创建托盘图标失败: {e}"),
+            let handle = app.clone();
+            if let Err(e) = app.run_on_main_thread(move || {
+                // 回到主线程时可能已被别的调用创建，再查一次。
+                if handle.tray_by_id(TRAY_ID).is_none() {
+                    match build_tray(&handle) {
+                        Ok(true) => log::info!("[tray] 托盘图标已创建"),
+                        Ok(false) => {} // 图标不可用，已在 build_tray 内记日志
+                        Err(e) => log::error!("[tray] 创建托盘图标失败: {e}"),
+                    }
+                }
+            }) {
+                log::error!("[tray] 派发托盘创建任务失败: {e}");
             }
         }
     } else if let Some(tray) = app.remove_tray_by_id(TRAY_ID) {

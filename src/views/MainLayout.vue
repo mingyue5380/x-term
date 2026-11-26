@@ -8,6 +8,7 @@ import { useSessionsStore } from "@/stores/sessions";
 import { flushAllAiPersist, useAiDbStore, useAiDesktopStore, useAiSshStore } from "@/stores/ai";
 import { useTransferStore } from "@/stores/transfer";
 import { useTerminalsStore } from "@/stores/terminals";
+import { useFileTabsStore } from "@/stores/fileTabs";
 import { useUiStore } from "@/stores/ui";
 import { useMcpStore } from "@/stores/mcp";
 import { useAppShortcuts, isEditableTarget } from "@/composables/useAppShortcuts";
@@ -28,6 +29,7 @@ const aiDb = useAiDbStore();
 const aiDesktop = useAiDesktopStore();
 const transfer = useTransferStore();
 const terminalsStore = useTerminalsStore();
+const fileTabs = useFileTabsStore();
 const ui = useUiStore();
 const settings = useSettingsStore();
 /**
@@ -198,12 +200,16 @@ onMounted(async () => {
   );
 
   // 多窗口：别的窗口增删改了会话/分组配置时重新加载会话树；删除会话配置时还要
-  // 关掉本窗口里属于它的终端页签（配置没了就无法重连，与发起删除的窗口一致）。
+  // 关掉本窗口里属于它的终端页签与文件传输页签（配置没了就无法重连，与发起
+  // 删除的窗口一致）。
   await track(
     listen<{ deletedSessionId?: string | null }>(windowsApi.SESSIONS_CHANGED_EVENT, (e) => {
       void sessions.load().catch((err) => console.error("同步会话列表失败:", err));
       const deleted = e.payload?.deletedSessionId;
-      if (deleted) void terminalsStore.closeBySessionId(deleted);
+      if (deleted) {
+        void terminalsStore.closeBySessionId(deleted);
+        void fileTabs.closeByTarget("sftp", deleted);
+      }
     }),
   );
 
@@ -389,10 +395,13 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onNumberKeydown));
       >
         <el-icon><DArrowRight /></el-icon>
       </button>
-      <!-- KeepAlive 缓存终端页/SQL 页/桌面页/网络页：保留 AI 助手面板的滚动位置/输入草稿，
-           且桌面页已连接的 VNC/RDP 会话、网络页进行中的扫描/抓包在切走再切回时不中断。 -->
+      <!-- KeepAlive 缓存终端页/SQL 页/桌面页/网络页/文件页：保留 AI 助手面板的滚动位置/输入草稿，
+           且桌面页已连接的 VNC/RDP 会话、网络页进行中的扫描/抓包、文件页已打开的传输标签
+           与进行中的传输在切走再切回时不中断。 -->
       <router-view v-slot="{ Component }">
-        <KeepAlive :include="['Workspace', 'SqlConsoleView', 'RemoteDesktopView', 'NetworkView']">
+        <KeepAlive
+          :include="['Workspace', 'SqlConsoleView', 'RemoteDesktopView', 'NetworkView', 'FileExplorerView']"
+        >
           <component :is="Component" />
         </KeepAlive>
       </router-view>

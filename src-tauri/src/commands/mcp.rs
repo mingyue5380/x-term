@@ -670,6 +670,8 @@ pub async fn mcp_rebind_multi(
 }
 
 /// 为指定 kind 生成随机 token（uuid 去横线），写入配置文件并返回。
+///
+/// 服务运行中时同步更换运行中的 token（旧 token 立即失效），无需重启。
 #[tauri::command]
 pub async fn mcp_generate_token(kind: String, state: State<'_, AppState>) -> AppResult<String> {
     let app = state.app.clone();
@@ -680,6 +682,8 @@ pub async fn mcp_generate_token(kind: String, state: State<'_, AppState>) -> App
         let token = uuid::Uuid::new_v4().simple().to_string();
         cfg.token = Some(token.clone());
         set_instance_config(state.inner(), kind, cfg)?;
+        // 配置落盘后再换运行中的 token：写盘失败时不留下"文件与运行值不一致"。
+        crate::mcp::server::rotate_token(kind, &token);
         Ok(token)
     })
     .await

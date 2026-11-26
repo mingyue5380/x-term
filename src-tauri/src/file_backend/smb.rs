@@ -12,14 +12,14 @@ use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use smb2::{ClientConfig, FileDownload, SmbClient, Tree};
+use smb2::{ClientConfig, FileDownload, RenameOptions, SmbClient, Tree};
 use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 
 use super::{
     format_modified, join_relative, normalize_input_relative, normalize_relative, ChunkSource,
-    FileBackend, FileEntry, FileMeta, ProgressCb, download_to_local, ensure_local_writable,
-    never_cancel,
+    FileBackend, FileEntry, FileMeta, PART_SUFFIX, ProgressCb, download_to_local,
+    ensure_local_writable, never_cancel,
 };
 use crate::error::{AppError, AppResult};
 
@@ -166,17 +166,24 @@ impl FileBackend for SmbBackend {
     }
 
     async fn upload(&self, local_path: &Path, remote: &str, progress: ProgressCb) -> AppResult<()> {
+        // 先传到临时文件，写完后用「替换已存在目标」的改名一步换到位：传输期间目标
+        // 原封不动，出错只删临时文件。此前直接写目标路径、失败后再删同一路径——
+        // 覆盖上传中途出错，远端原来那份就没了（#23 只修了下载这一侧）。
         let p = normalize_relative(remote);
+        let part = format!("{p}{}", PART_SUFFIX);
         let total = tokio::fs::metadata(local_path).await?.len();
+        let mut file = tokio::fs::File::open(local_path).await?;
 
         // 打开写入器后释放会话锁；FileWriter 自带连接克隆并支持流水线写入。
         let mut writer = {
             let mut guard = self.session.lock().await;
             let SmbSession { client, tree } = &mut *guard;
-            client.create_file_writer(tree, &p).await.map_err(smb_err)?
+            client
+                .create_file_writer(tree, &part)
+                .await
+                .map_err(smb_err)?
         };
 
-        let mut file = tokio::fs::File::open(local_path).await?;
         let mut buf = vec![0u8; 256 * 1024];
         let mut transferred = 0u64;
         let result: AppResult<()> = async {
@@ -193,17 +200,38 @@ impl FileBackend for SmbBackend {
         }
         .await;
 
-        if let Err(e) = result {
-            // 放弃未完成的上传并删除远端半成品。
-            let _ = writer.abort().await;
+        // 传输失败：放弃未完成的上传。finish / abort 都会关掉句柄，之后才能删临时文件。
+        let result = match result {
+            Err(e) => {
+                let _ = writer.abort().await;
+                Err(e)
+            }
+            // finish 关闭文件句柄并等待服务端确认写入；这一步失败同样算上传失败。
+            Ok(()) => writer.finish().await.map_err(smb_err),
+        };
+        let result = match result {
+            Err(e) => Err(e),
+            Ok(_) => {
+                let mut guard = self.session.lock().await;
+                let SmbSession { client, tree } = &mut *guard;
+                client
+                    .rename_with(
+                        tree,
+                        &part,
+                        &p,
+                        RenameOptions::new().replace_if_exists(true),
+                    )
+                    .await
+                    .map_err(smb_err)
+            }
+        };
+        if result.is_err() {
+            // 尽力删除远端临时文件。
             let mut guard = self.session.lock().await;
             let SmbSession { client, tree } = &mut *guard;
-            let _ = client.delete_file(tree, &p).await;
-            return Err(e);
+            let _ = client.delete_file(tree, &part).await;
         }
-
-        writer.finish().await.map_err(smb_err)?;
-        Ok(())
+        result
     }
 
     async fn rename(&self, oldpath: &str, newpath: &str) -> AppResult<()> {

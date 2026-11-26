@@ -327,7 +327,7 @@ pub async fn start_mcp_server(
         bound_resource_id: Mutex::new(bound_resource_id),
         bound_resource_ids: Mutex::new(bound_resource_ids),
         bound_database,
-        token,
+        token: Mutex::new(token),
         clients: Arc::new(Mutex::new(HashMap::new())),
         client_names: Arc::new(Mutex::new(HashMap::new())),
         streamable_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -496,6 +496,30 @@ pub fn rebind_mcp(kind: McpKind, bound_source: &str, resource_id: &str) -> AppRe
     }
 }
 
+/// 运行中更换 token，立即生效无需重启。
+///
+/// 由 `commands::mcp::mcp_generate_token` 调用。此后旧 token 立即失效：每个请求
+/// （`/mcp`、`/messages`、`GET /sse`）都重新校验；已建立的 SSE 长连接一并断开，
+/// 持旧 token 的客户端重连也过不了校验。
+///
+/// 历史缺陷（2026-11-26 审查 P1）：此前新 token 只写进配置文件，运行中的服务
+/// 仍用启动时捕获的那份——token 泄露后点「重新生成」，旧 token 到重启前都有效。
+///
+/// 返回服务是否在运行（未运行时只需保存配置，启动时自然生效）。
+pub fn rotate_token(kind: McpKind, token: &str) -> bool {
+    let guard = SERVERS.lock();
+    match guard.get(&kind) {
+        Some(h) => {
+            *h.shared.token.lock() = token.to_string();
+            // 断开存量 SSE 长连接：它们是凭旧 token 建立的。
+            h.sse_shutdown.notify_waiters();
+            log::info!("[mcp] {} 已更换 token，存量 SSE 连接已断开", kind.label());
+            true
+        }
+        None => false,
+    }
+}
+
 /// 运行中热切换多机模式的机器集合，立即生效无需重启。
 ///
 /// 由 `commands::mcp::mcp_rebind_multi` 调用（ids 已做存在性校验）。
@@ -561,7 +585,8 @@ struct SharedState {
     bound_resource_ids: Mutex<Vec<String>>,
     /// 绑定的具体数据库名（仅 kind=Db 有效）。设置后 exec_sql 只针对该库。
     bound_database: Option<String>,
-    token: String,
+    /// 当前生效的 Bearer token。用 Mutex 包裹支持运行中更换（[`rotate_token`]）。
+    token: Mutex<String>,
     /// sessionId -> 该 SSE 连接的 mpsc 发送端（旧 HTTP+SSE 传输用）。
     clients: Arc<Mutex<HashMap<String, SseSender>>>,
     /// sessionId -> 客户端名（initialize 的 clientInfo.name，两种传输共用）。
@@ -886,7 +911,9 @@ async fn messages_handler(
 ///
 /// 比较用常量时间实现（长度不同直接 false），避免逐字节短路泄露前缀。
 fn check_token(shared: &SharedState, query_token: Option<&str>, headers: &HeaderMap) -> bool {
-    let expected = shared.token.trim();
+    // 每个请求都重新读取：运行中更换 token 后，旧 token 的下一个请求即被拒绝。
+    let expected = shared.token.lock();
+    let expected = expected.trim();
     if expected.is_empty() {
         return false;
     }

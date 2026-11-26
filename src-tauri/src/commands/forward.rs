@@ -33,19 +33,38 @@ fn emit_state(app: &AppHandle, rule_id: &str, running: bool, reason: &str) {
 /// 后台监控一条运行中的隧道：轮询 SSH 连接存活状态，连接断开（服务器重启 /
 /// 网络中断 / keepalive 超时）时把它从 tunnels 表移除并通知前端——否则前端会
 /// 一直显示"运行中"，而实际转发早已不可用。
-fn spawn_tunnel_monitor(app: AppHandle, state: AppState, rule_id: String, tunnel_handle: std::sync::Arc<russh::client::Handle<crate::ssh::client::ClientHandler>>) {
+///
+/// 只处理自己监控的那一条连接。规则停止后重新启动会在同一个 `rule_id` 下换上新
+/// 连接，旧连接的 `is_closed()` 为 true 并不代表新隧道断了。
+fn spawn_tunnel_monitor(
+    app: AppHandle,
+    state: AppState,
+    rule_id: String,
+    tunnel_handle: std::sync::Arc<russh::client::Handle<crate::ssh::client::ClientHandler>>,
+) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(TUNNEL_MONITOR_INTERVAL).await;
             // stop() 移除时监控任务应随之退出：连接句柄仍可能被 accept 循环
-            // 持有（已 abort 则已释放），以 tunnels 表是否仍登记该规则为准。
-            if !state.tunnels.lock().contains_key(&rule_id) {
+            // 持有（已 abort 则已释放），以 tunnels 表是否仍登记**这条连接**为准。
+            //
+            // 历史缺陷（2026-11-26 审查 P1）：此前只看 `rule_id` 是否还在表里。停止
+            // 后 5 秒内重启同一规则时，表里已是新隧道，旧监控却看到自己手里的旧
+            // 连接已关闭，于是把新隧道一并移除并停掉，提示"SSH 连接断开"。
+            // 判断与移除在同一个 guard 内完成，不给"停止后重启"留窗口。
+            let mut guard = state.tunnels.lock();
+            let is_own_tunnel = guard
+                .get(&rule_id)
+                .and_then(|t| t.handle.as_ref())
+                .is_some_and(|h| std::sync::Arc::ptr_eq(h, &tunnel_handle));
+            if !is_own_tunnel {
                 return;
             }
             if tunnel_handle.is_closed() {
                 log::warn!("转发 {} 的 SSH 连接已断开，标记为停止", rule_id);
-                let tunnel = state.tunnels.lock().remove(&rule_id);
-                if let Some(t) = tunnel {
+                if let Some(t) = guard.remove(&rule_id) {
+                    // parking_lot guard 非 Send：释放锁之后才能 spawn。
+                    drop(guard);
                     tokio::spawn(crate::ssh::tunnel::stop(t));
                 }
                 emit_state(&app, &rule_id, false, "SSH 连接断开");
