@@ -180,6 +180,28 @@ impl FtpBackend {
         }
         Ok(entries)
     }
+
+    /// 取一条路径的元信息：MLST 是标准路径；部分服务器未实现，回退为列出父目录
+    /// 后查找。找不到返回 `NotFound`（父目录也列不出来时是别的错误）。
+    async fn stat_path(stream: &mut AsyncRustlsFtpStream, path: &str) -> AppResult<FileMeta> {
+        if let Ok(line) = stream.mlst(Some(path)).await {
+            if let Ok(f) = ListParser::parse_mlst(&line) {
+                return Ok(file_meta(&f));
+            }
+        }
+
+        let parent = ftp_parent(path);
+        let name = ftp_basename(path);
+        let entries = Self::list_entries(stream, &parent).await?;
+        match entries.into_iter().find(|e| e.name == name) {
+            Some(e) => Ok(FileMeta {
+                size: e.size,
+                is_dir: e.is_dir,
+                modified: e.modified,
+            }),
+            None => Err(AppError::NotFound(format!("FTP 路径不存在: {}", path))),
+        }
+    }
 }
 
 #[async_trait]
@@ -198,25 +220,7 @@ impl FileBackend for FtpBackend {
             });
         }
         let mut stream = self.stream.lock().await;
-
-        // MLST 是标准路径；部分服务器未实现，回退为列出父目录后查找。
-        if let Ok(line) = stream.mlst(Some(path)).await {
-            if let Ok(f) = ListParser::parse_mlst(&line) {
-                return Ok(file_meta(&f));
-            }
-        }
-
-        let parent = ftp_parent(path);
-        let name = ftp_basename(path);
-        let entries = Self::list_entries(&mut stream, &parent).await?;
-        match entries.into_iter().find(|e| e.name == name) {
-            Some(e) => Ok(FileMeta {
-                size: e.size,
-                is_dir: e.is_dir,
-                modified: e.modified,
-            }),
-            None => Err(AppError::NotFound(format!("FTP 路径不存在: {}", path))),
-        }
+        Self::stat_path(&mut stream, path).await
     }
 
     async fn download(
@@ -255,8 +259,15 @@ impl FileBackend for FtpBackend {
         let total = tokio::fs::metadata(local_path).await?.len();
         let mut file = tokio::fs::File::open(local_path).await?;
         let mut stream = self.stream.lock().await;
-        // 目标原本是否存在：决定改名被服务端以「目标已存在」拒绝时，能否走备份顺序。
-        let target_existed = stream.size(remote).await.is_ok();
+        // 目标若已存在，必须是普通文件。不先拦下目录的话：个别服务端允许给目录
+        // 改名，后面「目标已存在」的覆盖流程会把整个目录挪走、让上传的文件顶替它
+        // 的名字。查不到目标（不存在）或查不了（Unknown）都不影响上传本身。
+        let target = Self::stat_path(&mut stream, remote).await;
+        if matches!(&target, Ok(meta) if meta.is_dir) {
+            return Err(AppError::InvalidInput(format!(
+                "FTP 目标 `{remote}` 是目录，不能作为上传目标"
+            )));
+        }
 
         let sent: AppResult<()> = async {
             let mut data = stream.put_with_stream(&part).await.map_err(ftp_err)?;
@@ -279,7 +290,7 @@ impl FileBackend for FtpBackend {
         .await;
 
         let result = match sent {
-            Ok(()) => rename_upload_into_place(&mut stream, &part, remote, target_existed).await,
+            Ok(()) => rename_upload_into_place(&mut stream, &part, remote, &target).await,
             Err(e) => Err(e),
         };
         if result.is_err() {
@@ -333,14 +344,18 @@ impl FileBackend for FtpBackend {
 /// 把上传完的临时文件改名到目标路径。
 ///
 /// 多数 FTP 服务端的 RNFR/RNTO 与 POSIX 语义一致，直接替换已存在的目标。少数实现
-/// （如 IIS）在目标已存在时拒绝改名；目标原本就存在时走下面的**非破坏性**顺序：
-/// 旧目标先挪到备份名 → 新文件改名到位 → 删备份。任何一步失败都把备份挪回原名，
-/// 用户原来的文件不会丢。其它错误原样返回，不动旧目标（与 SFTP 上传的同一流程一致）。
+/// （如 IIS）在目标已存在时拒绝改名；此时走下面的**非破坏性**顺序：旧目标先挪到
+/// 备份名 → 新文件改名到位 → 删备份。任何一步失败都把备份挪回原名，用户原来的
+/// 文件不会丢。其它错误原样返回，不动旧目标（与 SFTP 上传的同一流程一致）。
+///
+/// `target` 是上传前查到的目标元信息：只有「目标确认是已存在的普通文件」且服务端
+/// 以 5xx 永久拒绝改名时才走备份顺序。目标查不到、查不了、或不是普通文件时一律
+/// 原样返回错误——宁可这次上传失败，也不冒险挪动不确定的东西。
 async fn rename_upload_into_place(
     stream: &mut AsyncRustlsFtpStream,
     from: &str,
     to: &str,
-    target_existed: bool,
+    target: &AppResult<FileMeta>,
 ) -> AppResult<()> {
     // 统一成 String：rename 的两个路径参数是同一个泛型，混用不同生命周期的 &str
     // 无法推断。
@@ -349,16 +364,18 @@ async fn rename_upload_into_place(
         Ok(()) => return Ok(()),
         Err(e) => e,
     };
-    // FTP 没有专门的状态码表示「目标已存在」：5xx 是服务端对这次改名的永久拒绝，
-    // 目标本就不存在时拒绝只可能别有原因（权限等），不必试备份顺序。
-    let refused_permanently = matches!(
-        &err,
-        FtpError::UnexpectedResponse(resp) if (500..600).contains(&resp.status.code())
-    );
-    if !(target_existed && refused_permanently) {
+    let target_is_file = matches!(target, Ok(meta) if !meta.is_dir);
+    let refused_permanently = match &err {
+        FtpError::UnexpectedResponse(resp) => is_permanent_refusal(&resp.body, resp.status.code()),
+        // 连接类错误（对端断开、超时）：不是拒绝，原样返回。
+        _ => false,
+    };
+    if !(target_is_file && refused_permanently) {
         return Err(ftp_err(err));
     }
     let backup = format!("{to}{}.old", PART_SUFFIX);
+    // 上次中途失败可能留下同名备份；这类服务端不允许改名覆盖已有的名字，先删掉。
+    let _ = stream.rm(&backup).await;
     stream
         .rename(to.clone(), backup.clone())
         .await
@@ -377,6 +394,19 @@ async fn rename_upload_into_place(
     // 备份删不掉只留一个残件，不影响结果。
     let _ = stream.rm(&backup).await;
     Ok(())
+}
+
+/// 改名失败是否属于服务端的永久拒绝（5xx）。
+///
+/// 状态码优先取应答正文开头三位：`Status` 是固定枚举，表外的码（如 554）会归成
+/// `Unknown = 0`，只看枚举会漏掉。取不到正文时退回枚举值。
+fn is_permanent_refusal(body: &[u8], fallback_code: u32) -> bool {
+    let code = body
+        .get(..3)
+        .and_then(|head| std::str::from_utf8(head).ok())
+        .and_then(|head| head.parse::<u32>().ok())
+        .unwrap_or(fallback_code);
+    (500..600).contains(&code)
 }
 
 /// 递归删除目录（FTP 的 RMD 只能删空目录）。
@@ -561,6 +591,21 @@ const _: fn() = || {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 改名失败的 5xx 判定以应答正文开头三位为准：`Status` 是固定枚举，表外的码
+    /// （如 554）会归成 Unknown = 0，只看枚举会漏掉。
+    #[test]
+    fn permanent_refusal_reads_code_from_body() {
+        // 表内的 550：正文与枚举一致。
+        assert!(is_permanent_refusal(b"550 Rename failed.", 550));
+        // 表外的 554：枚举是 Unknown(0)，正文才是真实状态码。
+        assert!(is_permanent_refusal(b"554 File exists", 0));
+        // 4xx 是临时性错误；没有正文（枚举也为 0）不算永久拒绝。
+        assert!(!is_permanent_refusal(b"450 busy", 450));
+        assert!(!is_permanent_refusal(b"", 0));
+        // 正文不是数字时退回枚举值。
+        assert!(is_permanent_refusal(b"garbage", 550));
+    }
 
     #[test]
     fn parse_mlsd_line() {

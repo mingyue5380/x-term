@@ -474,6 +474,11 @@ pub(crate) fn apply_payload_whole(
     if let Some(settings) = &settings {
         settings.activate(state);
     }
+    // mcp.json 被整体替换：运行中的服务要改用文件里的 token，否则页面显示新 token、
+    // 服务仍认旧 token（与「重新生成 token」不热轮换是同一个问题）。
+    if mcp.is_some() {
+        crate::commands::mcp::rotate_running_tokens(state);
+    }
     Ok(())
 }
 

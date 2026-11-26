@@ -16,7 +16,8 @@
 //!   JumpServer），以「会话」为单位按需进出资产主机——`bastion_list_hosts`
 //!   （资产菜单）/ `bastion_create_session`（进入目标主机，返回 sessionId）/
 //!   `bastion_session_exec`（会话内执行）/ `bastion_upload_file`（经会话 shell
-//!   以 base64 分块上传本地文件到目标主机）/ `bastion_close_session` /
+//!   以 base64 分块上传本地文件到目标主机）/ `bastion_download_file`（同一通道
+//!   反向：分块读回远端文件）/ `bastion_close_session` /
 //!   `bastion_list_sessions`。连接模型为「基础连接 + 多 channel」：MFA 只在
 //!   建立基础连接时输一次，之后各目标主机复用该已认证连接开 channel；支持
 //!   配置「登录后命令」（如 `sudo su -`），会话空闲自动回收，停止服务时全断。
@@ -28,10 +29,16 @@
 //! - [`exec`]：不依赖活跃终端实例的执行实现（按"连接名"解析配置后建立短连接执行；
 //!   直连模式从工具参数解析目标后执行）。
 //! - [`server`]：基于 axum 0.7 的 HTTP + SSE 传输，实现 `initialize` / `tools/list`
-//!   / `tools/call` 三个 JSON-RPC 方法。
+//!   / `tools/call`，以及本地技能的 `resources/*` / `prompts/*` 两组 JSON-RPC 方法。
 //! - [`tools`]：工具定义（tools/list 的 inputSchema）与元信息（名称校验 / 只读性 /
 //!   白名单语义 / 日志与确认卡片文案），纯函数层。
-//! - [`upload`]：堡垒机会话文件上传的纯逻辑（base64 分块 / 远端命令拼装 / 输出解析）。
+//! - [`upload`]：堡垒机会话文件传输（上传 / 下载）的纯逻辑（base64 分块 / 远端
+//!   命令拼装 / 输出解析）。
+//! - [`zmodem`]：终端标签页绑定模式下的上传 / 下载——把 MCP 的传输接到终端已有的
+//!   rz / sz 支持上（登记请求、等前端认领与回报）。
+//! - [`skills`]：本地技能库（与 AI 助手共用「设置 › AI › 技能」的技能目录）——
+//!   工具 `list_skills` / `load_skill`、资源 `xterm://skill/<技能名>[/<文件>]`、
+//!   提示词（每条技能一条斜杠命令）；每个实例可单独开关（`exposeSkills`）。
 //!
 //! # 安全
 //! - 监听地址默认 127.0.0.1（仅本机）；允许配置为 0.0.0.0 / 局域网 IP 对外
@@ -39,17 +46,23 @@
 //! - 所有请求需携带 Bearer token（`Authorization: Bearer <token>` 或 `?token=`）。
 //! - 写/执行类工具默认经过人工确认；用户可将运行模式切换为「白名单运行」
 //!   （SSH=命令白名单 / DB=只读 SQL 自动放行）或「自动运行」（全部自动执行）；
-//!   **文件传输工具（upload_file / download_file）例外**：本地路径不做沙箱
+//!   **文件传输工具（upload_file / download_file / bastion_upload_file /
+//!   bastion_download_file）例外**：本地路径不做沙箱
 //!   （外部客户端把本机文件传到 S3/SFTP 是功能刚需），故无论何种运行模式
 //!   都强制人工确认——确认卡片展示完整的本地/远端路径与目标，用户可见可控。
 //! - client 模式下密码不落日志、不写入确认事件（确认浮层参数副本已剔除 password）。
+//! - 本地技能是只读内容、且受技能根目录沙箱约束：读取不经人工确认，但照常进
+//!   执行日志与审计。实例监听在对外地址时，持 token 的客户端都能读到技能目录里的
+//!   文本文件——不希望某个实例暴露就在 MCP 页关掉它的「暴露本地技能」。
 
 pub mod approval;
 pub mod bastion;
 pub mod exec;
 pub mod server;
+pub mod skills;
 pub mod tools;
 pub mod upload;
+pub mod zmodem;
 
 pub use approval::McpKind;
 pub use server::{mcp_server_status, start_mcp_server, stop_mcp_server, McpServerStatus};

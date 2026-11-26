@@ -183,7 +183,7 @@ const paneRefs = ref<InstanceType<typeof FileTransferPane>[]>([]);
 const nativeDragOver = ref(false);
 
 function activePane(): InstanceType<typeof FileTransferPane> | null {
-  return paneRefs.value.find((p) => p.tab.id === fileTabs.activeId) ?? null;
+  return paneRefs.value.find((p) => p.tabId === fileTabs.activeId) ?? null;
 }
 
 let dragDropUnlisten: UnlistenFn | null = null;

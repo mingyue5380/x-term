@@ -318,6 +318,15 @@ pub struct AiSettings {
     /// 可复用 skill 列表（由对话总结生成，注入对应 domain 的 system prompt）。
     #[serde(default)]
     pub skills: Vec<SkillConfig>,
+    /// 本地技能目录（Agent Skills 格式：`<技能>/SKILL.md`，见
+    /// [`crate::ai::local_skills`]）。空串 = 未配置。配置后智能体可按需加载目录
+    /// 下的技能，三个助手域共用。
+    #[serde(default)]
+    pub local_skills_dir: String,
+    /// 是否把本地技能的名称 + 描述注入智能体提示词（模型据此判断该加载哪个
+    /// 技能）。关闭后只有用户在 AI 面板里手动勾选的本地技能生效。
+    #[serde(default = "default_true")]
+    pub local_skills_catalog: bool,
 
     // === 向后兼容：旧字段（已迁移到 ssh_agent）。保留字段以便读取旧 settings.json，
     //     迁移逻辑见 [`migrate_legacy_ai`]。序列化时跳过写出，避免数据重复丢失。 ===
@@ -338,6 +347,8 @@ impl Default for AiSettings {
             sql_agent: SqlAgentSettings::default(),
             file_access: FileAccessSettings::default(),
             skills: Vec::new(),
+            local_skills_dir: String::new(),
+            local_skills_catalog: true,
             command_whitelist: Vec::new(),
             auto_approve_whitelist: false,
             terminal_visualization: false,
@@ -526,6 +537,11 @@ pub fn migrate_legacy_ai(ai: &mut AiSettings) {
 /// - `top` / `htop` / `less`：交互式，会接管共享终端（终端可视化默认开启）；
 /// - `sed`：`-i` 静默改写文件（后端历来的决定，前端"恢复默认"曾把它写回）。
 ///
+/// 2026-11-26 复查：
+/// - `uniq`：带两个文件参数时把结果写到第二个（`uniq in out`），与 `sort -o` 同类；
+/// - `ss`：`-K` / `--kill` 会终止连接。默认表保留 `ss`（只读用法很常见），写操作
+///   由 [`crate::ai::tools::is_dangerous`] 拦截，任何模式下都要确认。
+///
 /// 敏感路径（`.ssh/`、`/etc/shadow`、云凭据等）由
 /// [`crate::ai::tools::is_whitelisted`] 统一拦截，与具体命令无关。
 pub(crate) fn default_command_whitelist() -> Vec<String> {
@@ -535,7 +551,7 @@ pub(crate) fn default_command_whitelist() -> Vec<String> {
         // 进程 / 负载
         "ps",
         // 文件查看：读敏感路径由 is_whitelisted 统一拒绝
-        "ls", "cat", "head", "tail", "stat", "file", "wc", "uniq",
+        "ls", "cat", "head", "tail", "stat", "file", "wc",
         // 文本过滤（不含 sed / awk / sort）
         "grep", "egrep", "fgrep",
         // 网络查看
@@ -563,7 +579,8 @@ pub(crate) fn default_command_whitelist() -> Vec<String> {
 /// [`migrate_unsafe_whitelist`]）；确实需要的用户可在设置页改成带参数的窄前缀
 /// （如 `find /var/log -name`）重新加入。
 ///
-/// `sed` 是旧版前端"恢复默认"按钮写入的条目（后端默认表从未包含它）。
+/// `sed` 是旧版前端"恢复默认"按钮写入的条目（后端默认表从未包含它）；
+/// `uniq` 曾是内置默认值，2026-11-26 起移出（带两个文件参数时会写文件）。
 const UNSAFE_LEGACY_WHITELIST: &[&str] = &[
     "hostname",
     "date",
@@ -580,6 +597,7 @@ const UNSAFE_LEGACY_WHITELIST: &[&str] = &[
     "mount",
     "ip",
     "sed",
+    "uniq",
 ];
 
 /// 从存量配置里移除旧版默认白名单中的不安全条目。

@@ -186,13 +186,19 @@ impl FileBackend for SmbBackend {
 
         let mut buf = vec![0u8; 256 * 1024];
         let mut transferred = 0u64;
+        // 写入是否已被告知失败：write_chunk 报错时库已经把句柄关掉（它内部置 done
+        // 并发 CLOSE），再调 abort() 会对同一个 FileId 关第二次。
+        let mut writer_closed = false;
         let result: AppResult<()> = async {
             loop {
                 let n = file.read(&mut buf).await?;
                 if n == 0 {
                     break;
                 }
-                writer.write_chunk(&buf[..n]).await.map_err(smb_err)?;
+                if let Err(e) = writer.write_chunk(&buf[..n]).await {
+                    writer_closed = true;
+                    return Err(smb_err(e));
+                }
                 transferred += n as u64;
                 progress(transferred, total);
             }
@@ -200,10 +206,13 @@ impl FileBackend for SmbBackend {
         }
         .await;
 
-        // 传输失败：放弃未完成的上传。finish / abort 都会关掉句柄，之后才能删临时文件。
+        // 传输失败：放弃未完成的上传。本地读失败时写入器还开着，关掉它才能删临时
+        // 文件；写入本身失败时库已经关了句柄，直接丢弃写入器即可。
         let result = match result {
             Err(e) => {
-                let _ = writer.abort().await;
+                if !writer_closed {
+                    let _ = writer.abort().await;
+                }
                 Err(e)
             }
             // finish 关闭文件句柄并等待服务端确认写入；这一步失败同样算上传失败。

@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { ChatMessage } from "./types";
+import type { ChatMessage, LocalSkillContent, LocalSkillScan } from "./types";
 
 export interface AiChatRequest {
   requestId: string;
@@ -33,6 +33,20 @@ export function aiCompleteCommand(input: string): Promise<string> {
 /** 设置某个助手域的工作目录（传空串清除）。 */
 export function setWorkspaceDir(domain: string, path: string): Promise<void> {
   return invoke<void>("set_workspace_dir", { domain, path });
+}
+
+// ---------------------------------------------------------------------------
+// 本地技能目录（Agent Skills 格式：`<技能>/SKILL.md`）
+// ---------------------------------------------------------------------------
+
+/** 扫描设置里的本地技能目录（名称 + 描述）。目录不可用时 reject。 */
+export function aiScanLocalSkills(): Promise<LocalSkillScan> {
+  return invoke<LocalSkillScan>("ai_scan_local_skills");
+}
+
+/** 读取一个本地技能的文件（file 省略 = 技能主文件 SKILL.md）。 */
+export function aiReadLocalSkill(name: string, file?: string): Promise<LocalSkillContent> {
+  return invoke<LocalSkillContent>("ai_read_local_skill", { name, file: file ?? null });
 }
 
 // ---------------------------------------------------------------------------

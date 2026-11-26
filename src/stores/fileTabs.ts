@@ -44,6 +44,12 @@ export function fileTargetKey(kind: FileTargetKind, id: string): string {
   return `${kind}:${id}`;
 }
 
+/**
+ * 「连接途中标签被关闭」之后，文件账号的后端连接延迟多久再关（见 establish）：
+ * 留出用户重新点开同一账号、拿到同一个句柄的时间。
+ */
+const CANCELLED_CONNECT_CLOSE_DELAY_MS = 3000;
+
 export const useFileTabsStore = defineStore("fileTabs", () => {
   const tabs = ref<FileTab[]>([]);
   const activeId = ref<string | null>(null);
@@ -89,7 +95,20 @@ export const useFileTabsStore = defineStore("fileTabs", () => {
       throw e;
     }
     if (!tabs.value.includes(tab)) {
-      await closeConn(isSftpTarget, connId);
+      // 连接期间标签被关闭：后端连接已经建立，收掉它。SFTP 每次打开都是新句柄，
+      // 直接关。文件账号的连接按账号缓存——后端 `file_connect` 对同一账号返回同一个
+      // 句柄：用户关掉连接中的标签后马上又点开同一账号时，新标签拿到的就是这个
+      // 句柄，立即关会让新标签握着一个已关闭的连接。所以延迟几秒再关，届时已被
+      // 别的标签持有就不关。
+      if (isSftpTarget) {
+        await closeConn(true, connId);
+      } else {
+        setTimeout(() => {
+          if (!tabs.value.some((t) => t.connId === connId)) {
+            void closeConn(false, connId);
+          }
+        }, CANCELLED_CONNECT_CLOSE_DELAY_MS);
+      }
       return;
     }
     tab.connId = connId;

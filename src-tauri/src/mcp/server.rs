@@ -5,7 +5,8 @@
 //!   `event: endpoint\ndata: /messages?sessionId=<id>`，随后保持连接并把后续 POST
 //!   的 JSON-RPC 响应通过该 SSE 流推送回客户端。
 //! - `POST /messages?sessionId=<id>`：接收 JSON-RPC 请求（`initialize` /
-//!   `tools/list` / `tools/call`），解析后异步执行，结果通过对应 sessionId 的 SSE
+//!   `tools/list` / `tools/call`，以及本地技能的 `resources/*` / `prompts/*`），
+//!   解析后异步执行，结果通过对应 sessionId 的 SSE
 //!   连接推送。POST 本身返回 HTTP 202（无 body）。
 //!
 //! # 安全
@@ -42,6 +43,7 @@ use crate::error::{AppError, AppResult};
 use crate::mcp::approval::{ApprovalRequest, McpKind, SharedApprovalRegistry};
 use crate::mcp::bastion;
 use crate::mcp::exec;
+use crate::mcp::skills;
 use crate::mcp::tools;
 use crate::state::AppState;
 
@@ -498,26 +500,31 @@ pub fn rebind_mcp(kind: McpKind, bound_source: &str, resource_id: &str) -> AppRe
 
 /// 运行中更换 token，立即生效无需重启。
 ///
-/// 由 `commands::mcp::mcp_generate_token` 调用。此后旧 token 立即失效：每个请求
-/// （`/mcp`、`/messages`、`GET /sse`）都重新校验；已建立的 SSE 长连接一并断开，
-/// 持旧 token 的客户端重连也过不了校验。
+/// 由 `commands::mcp::mcp_generate_token`（重新生成）与 `rotate_running_tokens`
+/// （`mcp.json` 被备份导入 / 配置同步整体替换）调用。此后旧 token 立即失效：
+/// 每个请求（`/mcp`、`/messages`、`GET /sse`）都重新校验；已建立的 SSE 长连接
+/// 一并断开，持旧 token 的客户端重连也过不了校验。
 ///
 /// 历史缺陷（2026-11-26 审查 P1）：此前新 token 只写进配置文件，运行中的服务
 /// 仍用启动时捕获的那份——token 泄露后点「重新生成」，旧 token 到重启前都有效。
 ///
-/// 返回服务是否在运行（未运行时只需保存配置，启动时自然生效）。
+/// 返回服务是否在运行且 token 确实变了（未运行时只需保存配置，启动时自然生效；
+/// 值没变则不动，免得白白踢掉在线的 SSE 连接）。
 pub fn rotate_token(kind: McpKind, token: &str) -> bool {
     let guard = SERVERS.lock();
-    match guard.get(&kind) {
-        Some(h) => {
-            *h.shared.token.lock() = token.to_string();
-            // 断开存量 SSE 长连接：它们是凭旧 token 建立的。
-            h.sse_shutdown.notify_waiters();
-            log::info!("[mcp] {} 已更换 token，存量 SSE 连接已断开", kind.label());
-            true
-        }
-        None => false,
+    let Some(h) = guard.get(&kind) else {
+        return false;
+    };
+    let mut current = h.shared.token.lock();
+    if *current == token {
+        return false;
     }
+    *current = token.to_string();
+    drop(current);
+    // 断开存量 SSE 长连接：它们是凭旧 token 建立的。
+    h.sse_shutdown.notify_waiters();
+    log::info!("[mcp] {} 已更换 token，存量 SSE 连接已断开", kind.label());
+    true
 }
 
 /// 运行中热切换多机模式的机器集合，立即生效无需重启。
@@ -1214,8 +1221,10 @@ async fn dispatch(
 ///
 /// - `initialize`：返回协议版本、capabilities、serverInfo。
 /// - `ping`：返回空结果（MCP 规定的存活探测）。
-/// - `tools/list`：返回该实例的工具定义。
+/// - `tools/list`：返回该实例的工具定义（本地技能开放时另含 list_skills / load_skill）。
 /// - `tools/call`：执行工具（list_* 直接；exec_* 经人工确认）。
+/// - `resources/list` / `resources/templates/list` / `resources/read`、`prompts/list` /
+///   `prompts/get`：本地技能的资源与提示词（见 [`crate::mcp::skills`]）。
 /// - 其它方法：返回 method not found 错误。
 ///
 /// 只处理请求（带 id）；通知由 [`dispatch`] 拦下。
@@ -1230,16 +1239,27 @@ async fn dispatch_request(
     match req.method.as_str() {
         "ping" => JsonRpcResponse::success(req.id.clone(), json!({})),
         "initialize" => {
-            let result = json!({
+            let mut capabilities = json!({ "tools": {} });
+            // 本地技能（见 mcp::skills）：开放时声明资源 / 提示词能力，并在
+            // instructions 里告诉客户端模型先查技能目录。
+            let instructions = if skills::exposes(shared.kind) {
+                capabilities["resources"] = json!({});
+                capabilities["prompts"] = json!({});
+                skills::instructions(&shared.state).await
+            } else {
+                None
+            };
+            let mut result = json!({
                 "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": {}
-                },
+                "capabilities": capabilities,
                 "serverInfo": {
                     "name": "x-term",
                     "version": "0.1.0"
                 }
             });
+            if let Some(instructions) = instructions {
+                result["instructions"] = Value::String(instructions);
+            }
             JsonRpcResponse::success(req.id.clone(), result)
         }
         "tools/list" => {
@@ -1256,13 +1276,26 @@ async fn dispatch_request(
             } else {
                 Vec::new()
             };
+            // File MCP：工具描述里的路径写法随绑定账号的协议而异（账号已删除则为 None）。
+            let bound_account_kind = if shared.kind == McpKind::File {
+                exec::account_kind_by_id(&shared.state, &shared.bound_resource_id.lock())
+            } else {
+                None
+            };
             let defs = tools::tool_defs(
                 shared.kind,
                 &shared.resource_mode,
                 &shared.bound_source.lock(),
                 shared.bound_database.as_deref(),
                 &machines,
+                bound_account_kind.as_deref(),
             );
+            // 本地技能工具与 kind / 资源模式无关，追加在实例自身的工具后面
+            // （堡垒机模式下同样提供）。
+            let mut defs = defs;
+            if skills::exposes(shared.kind) {
+                defs.extend(skills::tool_defs());
+            }
             JsonRpcResponse::success(req.id.clone(), json!({ "tools": defs }))
         }
         "tools/call" => {
@@ -1278,6 +1311,82 @@ async fn dispatch_request(
             };
             let content = handle_tool_call(shared, &name, &arguments, client_name).await;
             JsonRpcResponse::success(req.id.clone(), content)
+        }
+        // 本地技能的资源 / 提示词（见 mcp::skills）：同样把本地文件读给外部客户端，
+        // 统一经 skills_rpc 留痕。
+        "resources/list" => {
+            let state = &shared.state;
+            skills_rpc(
+                shared,
+                req,
+                client_name,
+                "[只读] 列出技能资源".to_string(),
+                async move {
+                    skills::resources_list(state)
+                        .await
+                        .map(|resources| json!({ "resources": resources }))
+                },
+            )
+            .await
+        }
+        "resources/templates/list" => skills_rpc(
+            shared,
+            req,
+            client_name,
+            "[只读] 列出技能资源模板".to_string(),
+            async { Ok(json!({ "resourceTemplates": skills::resource_templates() })) },
+        )
+        .await,
+        "resources/read" => {
+            let uri = req
+                .params
+                .as_ref()
+                .and_then(|p| p.get("uri"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let state = &shared.state;
+            skills_rpc(
+                shared,
+                req,
+                client_name,
+                format!("[只读] 读取技能资源: {}", uri.chars().take(300).collect::<String>()),
+                async move { skills::resources_read(state, &uri).await },
+            )
+            .await
+        }
+        "prompts/list" => {
+            let state = &shared.state;
+            skills_rpc(
+                shared,
+                req,
+                client_name,
+                "[只读] 列出技能提示词".to_string(),
+                async move {
+                    skills::prompts_list(state)
+                        .await
+                        .map(|prompts| json!({ "prompts": prompts }))
+                },
+            )
+            .await
+        }
+        "prompts/get" => {
+            let name = req
+                .params
+                .as_ref()
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let state = &shared.state;
+            skills_rpc(
+                shared,
+                req,
+                client_name,
+                format!("[只读] 取技能提示词: {}", name.chars().take(100).collect::<String>()),
+                async move { skills::prompts_get(state, &name).await },
+            )
+            .await
         }
         other => JsonRpcResponse::error(req.id.clone(), -32601, &format!("未知方法: {}", other)),
     }
@@ -1314,6 +1423,54 @@ fn parse_call_params(params: &Option<Value>) -> Result<(String, Value), String> 
     Ok((name, arguments))
 }
 
+/// 本地技能的资源 / 提示词方法（`resources/*`、`prompts/*`，见 [`crate::mcp::skills`]）。
+///
+/// 不是工具调用，但同样把本地文件读给了外部客户端：
+/// - 实例未开放本地技能时按「方法不存在」回应（与 `initialize` 里不声明这两项能力一致）；
+/// - 成功与失败都照常进执行日志与审计（`tool_name` 记方法名，输出取回给客户端的正文）；
+/// - 失败按「资源 / 提示词不存在」回 JSON-RPC 错误，说明里带原因。
+async fn skills_rpc<F>(
+    shared: &Arc<SharedState>,
+    req: &JsonRpcRequest,
+    client_name: &str,
+    detail: String,
+    fut: F,
+) -> JsonRpcResponse
+where
+    F: std::future::Future<Output = Result<Value, String>> + Send,
+{
+    if !skills::exposes(shared.kind) {
+        return JsonRpcResponse::error(
+            req.id.clone(),
+            -32601,
+            &format!("未知方法: {}", req.method),
+        );
+    }
+    let started = std::time::Instant::now();
+    let res = fut.await;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    // 沿用工具执行的记录形态：审计输出取回给客户端的正文（清单类只记条数）。
+    let as_text = res
+        .as_ref()
+        .map(skills::audit_output)
+        .map_err(|e| AppError::InvalidInput(e.clone()));
+    log_execution(
+        shared,
+        client_name,
+        &req.method,
+        crate::audit::approval::AUTO,
+        "本地技能",
+        &detail,
+        &Value::Null,
+        &as_text,
+        elapsed_ms,
+    );
+    match res {
+        Ok(result) => JsonRpcResponse::success(req.id.clone(), result),
+        Err(message) => JsonRpcResponse::error(req.id.clone(), skills::RPC_NOT_FOUND, &message),
+    }
+}
+
 /// 执行一个工具调用，返回 MCP `tools/call` 的 result 内容。
 ///
 /// `result` 形如 `{content: [{type:"text", text:"..."}], isError: bool}`。
@@ -1339,6 +1496,33 @@ async fn handle_tool_call(
             shared.kind.label(),
             name
         ))));
+    }
+
+    // 本地技能工具（list_skills / load_skill）：不依赖绑定目标、与资源模式无关，
+    // 只读免确认。放在堡垒机反向守卫之前——堡垒机模式下同样可用。实例关掉了
+    // 「暴露本地技能」时拒绝（客户端可能还缓存着旧的工具列表）。
+    if tools::is_skill_tool(name) {
+        if !skills::exposes(shared.kind) {
+            return tool_text_result(Err(AppError::InvalidInput(format!(
+                "{} 未开放本地技能（可在 X-Term 的 MCP 页开启）",
+                shared.kind.label()
+            ))));
+        }
+        let started = std::time::Instant::now();
+        let res = skills::call_tool(&shared.state, name, arguments).await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        log_execution(
+            shared,
+            client_name,
+            name,
+            crate::audit::approval::AUTO,
+            "本地技能",
+            &format!("[只读] {}", tools::readonly_detail(name, arguments)),
+            arguments,
+            &res,
+            elapsed_ms,
+        );
+        return tool_text_result(res);
     }
 
     // 堡垒机工具仅在堡垒机模式（启动时固化）下提供。
@@ -1453,14 +1637,14 @@ async fn handle_tool_call(
     // - manual：人工确认（默认）；
     // - auto：全部自动执行；
     // - whitelist：白名单内自动放行（SSH=命令白名单、DB=只读 SQL），其余确认。
-    // 例外：文件传输工具（upload_file / download_file / bastion_upload_file）
-    // 读写**本机任意路径**（localPath 不设沙箱是功能刚需——外部客户端要把本机
-    // 任意文件上传到 S3/SFTP/目标主机），无论何种模式都必须人工确认；确认卡片
-    // 会展示完整的本地/远端路径与目标，用户可见可控。
+    // 例外：文件传输工具（upload_file / download_file / bastion_upload_file /
+    // bastion_download_file）读写**本机任意路径**（localPath 不设沙箱是功能刚需
+    // ——外部客户端要把本机任意文件上传到 S3/SFTP/目标主机），无论何种模式都
+    // 必须人工确认；确认卡片会展示完整的本地/远端路径与目标，用户可见可控。
     let mode = run_mode_of(shared.kind);
     let is_file_tool = matches!(
         name,
-        "upload_file" | "download_file" | "bastion_upload_file"
+        "upload_file" | "download_file" | "bastion_upload_file" | "bastion_download_file"
     );
     let whitelist_hit = mode == "whitelist"
         && !is_file_tool
@@ -1738,7 +1922,7 @@ fn resolve_target(shared: &SharedState, arguments: &Value) -> Result<ResolvedTar
         }
         // File MCP 仅支持 bound 模式（绑定 file_account）；client 模式拒绝。
         McpKind::File if client_mode => Err(AppError::InvalidInput(format!(
-            "{} 不支持客户端直连模式，请在页面绑定 S3 文件账号",
+            "{} 不支持客户端直连模式，请在页面绑定文件账号",
             shared.kind.label()
         ))),
         McpKind::File => {
@@ -1760,9 +1944,9 @@ fn resolve_target(shared: &SharedState, arguments: &Value) -> Result<ResolvedTar
 /// 按已解析的目标执行工具：按 kind 路由到对应的子分派函数。
 ///
 /// - [`run_ssh_tool`]：exec_ssh / 文件三件套（bound/terminal/multi/client 四模式）
-///   + 堡垒机模式的 6 个 bastion_* 工具；
+///   + 堡垒机模式的 7 个 bastion_* 工具；
 /// - [`run_db_tool`]：exec_sql（bound / client）；
-/// - [`run_file_tool`]：S3 三件套（仅 bound）。
+/// - [`run_file_tool`]：文件三件套，绑定文件账号（S3 / FTP / FTPS / SMB / NFS，仅 bound）。
 async fn run_target(
     shared: &Arc<SharedState>,
     tool_name: &str,
@@ -1827,9 +2011,12 @@ async fn run_ssh_tool(
                 ResolvedTarget::Bound { resource_id, .. } => {
                     exec::list_files_by_id(&shared.state, resource_id, &path).await
                 }
-                // 终端标签页绑定只支持命令执行，文件操作走 SFTP 短连接不可用。
+                // 到终端所在的主机没有 SFTP 通道，列目录无从谈起（上传 / 下载另有
+                // ZMODEM 通道，见下方两个分支）。
                 ResolvedTarget::Terminal { .. } => Err(AppError::InvalidInput(
-                    "终端标签页绑定模式仅支持 exec_ssh；文件操作请改绑会话配置".into(),
+                    "终端标签页绑定模式不支持 list_files（没有到终端所在主机的 SFTP 通道）：\
+                     请用 exec_ssh 执行 ls，或改绑 SSH 会话配置"
+                        .into(),
                 )),
                 ResolvedTarget::Direct {
                     host,
@@ -1858,9 +2045,16 @@ async fn run_ssh_tool(
                     exec::upload_file_by_id(&shared.state, resource_id, &local_path, &remote_path)
                         .await
                 }
-                ResolvedTarget::Terminal { .. } => Err(AppError::InvalidInput(
-                    "终端标签页绑定模式仅支持 exec_ssh；文件操作请改绑会话配置".into(),
-                )),
+                // 终端标签页绑定：没有到终端所在主机的 SFTP，改经 ZMODEM（rz）。
+                ResolvedTarget::Terminal { instance_id, .. } => {
+                    crate::mcp::zmodem::upload_file(
+                        &shared.state,
+                        instance_id,
+                        &remote_path,
+                        &local_path,
+                    )
+                    .await
+                }
                 ResolvedTarget::Direct {
                     host,
                     port,
@@ -1889,9 +2083,16 @@ async fn run_ssh_tool(
                     exec::download_file_by_id(&shared.state, resource_id, &remote_path, &local_path)
                         .await
                 }
-                ResolvedTarget::Terminal { .. } => Err(AppError::InvalidInput(
-                    "终端标签页绑定模式仅支持 exec_ssh；文件操作请改绑会话配置".into(),
-                )),
+                // 终端标签页绑定：没有到终端所在主机的 SFTP，改经 ZMODEM（sz）。
+                ResolvedTarget::Terminal { instance_id, .. } => {
+                    crate::mcp::zmodem::download_file(
+                        &shared.state,
+                        instance_id,
+                        &remote_path,
+                        &local_path,
+                    )
+                    .await
+                }
                 ResolvedTarget::Direct {
                     host,
                     port,
@@ -1968,6 +2169,20 @@ async fn run_ssh_tool(
                 )),
             }
         }
+        "bastion_download_file" => {
+            let session_id = bastion::arg_session_id(arguments)?;
+            let remote_path = exec::arg_remote_path(arguments)?;
+            let local_path = exec::arg_local_path(arguments)?;
+            match target {
+                ResolvedTarget::Bound { .. } => {
+                    bastion::download_file(&session_id, &remote_path, &local_path, &shared.state)
+                        .await
+                }
+                _ => Err(AppError::InvalidInput(
+                    "bastion_download_file 仅在堡垒机模式下可用".into(),
+                )),
+            }
+        }
         other => Err(AppError::InvalidInput(format!(
             "{} 不提供工具 `{}`",
             shared.kind.label(),
@@ -2035,7 +2250,7 @@ async fn run_db_tool(
     }
 }
 
-/// File kind 的工具执行分派（绑定 S3 账号，仅 bound 模式）。
+/// File kind 的工具执行分派（绑定文件账号，仅 bound 模式）。
 async fn run_file_tool(
     shared: &Arc<SharedState>,
     tool_name: &str,
@@ -2051,7 +2266,9 @@ async fn run_file_tool(
     };
     match tool_name {
         "list_files" => {
-            let path = exec::arg_path(arguments)?;
+            // 根目录按工具描述传空串（S3 bucket 根 / SMB 共享根 / NFS 导出根）：
+            // 不能用 arg_path，它把空串当成缺少参数。
+            let path = exec::arg_path_allow_empty(arguments)?;
             exec::list_files_by_account(&shared.state, resource_id, &path).await
         }
         "upload_file" => {

@@ -65,6 +65,7 @@ const LOCAL_PATHS: &[&[&str]] = &[
     &["terminal", "downloadDir"],
     &["terminal", "localShell"],
     &["ai", "fileAccess", "workspaceDirs"],
+    &["ai", "localSkillsDir"],
     &["configSync", "gitName"],
     &["configSync", "gitEmail"],
     &["configSync", "deviceName"],

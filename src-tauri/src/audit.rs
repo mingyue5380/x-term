@@ -315,6 +315,8 @@ const WATCHED_SETTINGS: &[(&str, &str)] = &[
     ("ai.sqlAgent.runMode", "SQL 智能体运行模式"),
     ("ai.sqlAgent.sqlMode", "SQL 执行模式"),
     ("ai.fileAccess.enabled", "AI 本地文件读写"),
+    // 技能目录决定 AI 免确认就能读取哪些本地文件、遵循哪些指令。
+    ("ai.localSkillsDir", "AI 本地技能目录"),
     ("audit.enabled", "审计总开关"),
     ("audit.aiTool", "审计·AI 工具调用"),
     ("audit.mcp", "审计·MCP 调用"),

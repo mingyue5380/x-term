@@ -107,6 +107,7 @@ function toolLabel(toolName: string): string {
   if (toolName === "bastion_session_exec") return "堡垒机执行命令";
   if (toolName === "bastion_close_session") return "堡垒机关闭会话";
   if (toolName === "bastion_upload_file") return "堡垒机上传文件";
+  if (toolName === "bastion_download_file") return "堡垒机下载文件";
   return toolName;
 }
 

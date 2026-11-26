@@ -75,9 +75,12 @@ export function useFilePane(
     try {
       const items = await loader(p);
       if (seq !== loadSeq) return false; // 过期响应丢弃（快速双击/刷新并发时）。
+      const previous = path.value;
       entries.value = items;
       path.value = p;
-      pathInput.value = p;
+      // 路径框只在实际进入别的目录、或者输入框还停在当前目录（用户没改）时同步：
+      // 同目录的后台刷新（传输完成后的自动刷新）不能冲掉正在输入的路径。
+      if (p !== previous || pathInput.value === previous) pathInput.value = p;
       navigated = true;
       // 目录切换/刷新后清空选中：残留高亮可能指向已不存在的同名文件。
       selected.value = null;
@@ -106,8 +109,10 @@ export function useFilePane(
 
   async function goUp() {
     if (!path.value) return;
+    // parentOf 返回 null 表示无法上溯；返回空串是相对路径后端的根（S3 / SMB /
+    // NFS），从顶层目录要能回到根。
     const parent = await opts.parentOf(path.value);
-    if (parent && parent !== path.value) await navigate(parent);
+    if (parent !== null && parent !== path.value) await navigate(parent);
   }
 
   /** 路径框回车：导航到输入的路径。失败时保留输入内容便于修改，path 不变。 */

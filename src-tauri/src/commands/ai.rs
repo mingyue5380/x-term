@@ -28,10 +28,11 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{AppHandle, Manager, State};
 
+use crate::ai::local_skills::{self, LocalSkill, SkillContent};
 use crate::ai::provider::{build_provider, ChatMessage, ChatWithToolsResult, LlmProvider, Role};
 use crate::ai::tools::{
     self, DesktopToolOutcome, ToolApproval, ToolDef, ToolResult,
@@ -115,14 +116,17 @@ pub async fn ai_chat(
         .ai
         .active_provider()
         .ok_or_else(|| AppError::InvalidInput("未配置 AI provider，请先在设置中添加".into()))?;
-    // 该请求域（ssh/db/desktop）是否存在已启用技能：存在时 agent 模式追加
-    // load_skill 工具（配合系统提示词里的技能目录摘要按需加载）。
+    // 该请求域（ssh/db/desktop）是否有可用技能——已启用的对话总结技能，或配置了
+    // 本地技能目录（三个域共用）：有则 agent 模式追加 load_skill 工具（配合系统
+    // 提示词里的技能目录按需加载）。这里只看目录是否配置、不碰磁盘（网络盘 /
+    // 已断开的盘会卡住这里），目录实际可不可用由 load_skill 执行时报告。
     let req_domain = req.domain.clone().unwrap_or_default();
     let has_skills = settings
         .ai
         .skills
         .iter()
-        .any(|s| s.enabled && s.domain == req_domain);
+        .any(|s| s.enabled && s.domain == req_domain)
+        || !settings.ai.local_skills_dir.trim().is_empty();
     // 多模态兜底：非多模态模型不发送图片字段。前端发送时已按激活模型过滤，
     // 但旧对话历史 / 其它调用方仍可能带图——文本模型（如 DeepSeek）遇到
     // image_url / image 块会直接 400，这里在入口统一剥离，双保险。
@@ -528,6 +532,87 @@ pub async fn set_workspace_dir(
     })
     .await
     .map_err(|e| AppError::Config(format!("设置工作目录任务失败: {}", e)))?
+}
+
+// ===========================================================================
+// 本地技能目录（Agent Skills 格式）
+// ===========================================================================
+
+/// 本地技能目录的扫描结果（设置页展示、AI 面板构建技能目录用）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalSkillsScan {
+    /// 实际扫描的目录（设置里的 `localSkillsDir`）。前端据此丢弃「扫描期间目录
+    /// 又被改掉」的过期结果。
+    pub dir: String,
+    pub skills: Vec<LocalSkill>,
+    /// 不影响使用的异常（frontmatter 缺字段、技能重名等）。
+    pub warnings: Vec<String>,
+}
+
+/// 扫描设置里的本地技能目录，返回技能清单（名称 + 描述）。
+///
+/// 目录以设置里的值为准、不由前端传路径。未配置时返回空清单；目录不可用
+/// （不存在、不是绝对路径等）时报错，文案可直接展示给用户。
+///
+/// async：目录遍历放阻塞线程池（同步命令在主线程执行，目录大 / 网络盘时会冻结 UI）。
+#[tauri::command]
+pub async fn ai_scan_local_skills(state: State<'_, AppState>) -> AppResult<LocalSkillsScan> {
+    let app = state.app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let dir = crate::config::settings_load_inner(&state)?
+            .ai
+            .local_skills_dir
+            .trim()
+            .to_string();
+        if dir.is_empty() {
+            return Ok(LocalSkillsScan {
+                dir,
+                skills: Vec::new(),
+                warnings: Vec::new(),
+            });
+        }
+        let report = local_skills::scan_root(&dir).map_err(AppError::InvalidInput)?;
+        Ok(LocalSkillsScan {
+            dir,
+            skills: report.skills,
+            warnings: report.warnings,
+        })
+    })
+    .await
+    .map_err(|e| AppError::Config(format!("扫描技能目录任务失败: {}", e)))?
+}
+
+/// 读取一个本地技能的文件（AI 面板勾选本地技能时调用）。
+///
+/// `file` 省略取技能主文件 `SKILL.md`（去掉 frontmatter）。面板把正文随本次请求
+/// 注入系统提示词——非 agent 模式没有 load_skill 工具，全量注入是唯一途径。
+/// 路径校验与 load_skill 工具共用同一实现（[`crate::ai::local_skills::load`]）。
+#[tauri::command]
+pub async fn ai_read_local_skill(
+    name: String,
+    file: Option<String>,
+    state: State<'_, AppState>,
+) -> AppResult<SkillContent> {
+    let app = state.app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let dir = crate::config::settings_load_inner(&state)?
+            .ai
+            .local_skills_dir;
+        let dir = dir.trim();
+        if dir.is_empty() {
+            return Err(AppError::InvalidInput(
+                "尚未配置本地技能目录，请到「设置 › AI › 技能」选择".into(),
+            ));
+        }
+        local_skills::load(dir, name.trim(), file.as_deref())
+            .map(|(_, content)| content)
+            .map_err(AppError::InvalidInput)
+    })
+    .await
+    .map_err(|e| AppError::Config(format!("读取技能文件任务失败: {}", e)))?
 }
 
 // ===========================================================================

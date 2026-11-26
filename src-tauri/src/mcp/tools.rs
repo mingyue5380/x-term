@@ -24,7 +24,10 @@ use crate::state::AppState;
 /// 该 kind 的 MCP 实例是否支持指定工具。
 ///
 /// SSH MCP 暴露 exec_ssh + 3 个文件工具（多机模式另含 list_machines；堡垒机
-/// 模式另含 6 个 bastion_* 工具）；DB MCP 仅暴露 exec_sql。
+/// 模式另含 7 个 bastion_* 工具；终端标签页绑定下 upload_file / download_file
+/// 经 ZMODEM 执行、没有 list_files）；DB MCP 仅暴露 exec_sql。三个 kind 另有
+/// 通用的本地技能工具 list_skills / load_skill（与资源模式无关，是否开放由
+/// [`crate::mcp::skills::exposes`] 决定）。
 pub(crate) fn kind_supports_tool(kind: McpKind, name: &str) -> bool {
     matches!(
         (kind, name),
@@ -39,19 +42,37 @@ pub(crate) fn kind_supports_tool(kind: McpKind, name: &str) -> bool {
             | (McpKind::Ssh, "bastion_close_session")
             | (McpKind::Ssh, "bastion_list_sessions")
             | (McpKind::Ssh, "bastion_upload_file")
+            | (McpKind::Ssh, "bastion_download_file")
+            | (McpKind::Ssh, "list_skills")
+            | (McpKind::Ssh, "load_skill")
             | (McpKind::Db, "exec_sql")
+            | (McpKind::Db, "list_skills")
+            | (McpKind::Db, "load_skill")
             | (McpKind::File, "list_files")
             | (McpKind::File, "upload_file")
             | (McpKind::File, "download_file")
+            | (McpKind::File, "list_skills")
+            | (McpKind::File, "load_skill")
     )
 }
 
+/// 本地技能工具（list_skills / load_skill）：与 kind / 资源模式无关，不依赖绑定目标。
+pub(crate) fn is_skill_tool(name: &str) -> bool {
+    matches!(name, "list_skills" | "load_skill")
+}
+
 /// 工具是否为只读（跳过人工确认）。`list_files` / `list_machines`（多机元数据）
-/// 与 `bastion_list_hosts`（读资产菜单）/ `bastion_list_sessions`（会话元数据）只读。
+/// 与 `bastion_list_hosts`（读资产菜单）/ `bastion_list_sessions`（会话元数据）
+/// 与本地技能工具只读。
 pub(crate) fn is_readonly_tool(name: &str) -> bool {
     matches!(
         name,
-        "list_files" | "list_machines" | "bastion_list_hosts" | "bastion_list_sessions"
+        "list_files"
+            | "list_machines"
+            | "bastion_list_hosts"
+            | "bastion_list_sessions"
+            | "list_skills"
+            | "load_skill"
     )
 }
 
@@ -103,6 +124,35 @@ pub(crate) fn readonly_detail(name: &str, arguments: &Value) -> String {
         }
         "bastion_list_hosts" => "读取堡垒机资产菜单".to_string(),
         "bastion_list_sessions" => "列出堡垒机会话".to_string(),
+        "list_skills" => {
+            let query = arguments
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if query.is_empty() {
+                "列出本地技能目录".to_string()
+            } else {
+                format!("列出本地技能目录: {}", exec::truncate_log(query, 100))
+            }
+        }
+        "load_skill" => {
+            let name = arguments.get("name").and_then(Value::as_str).unwrap_or("");
+            let file = arguments
+                .get("file")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if file.is_empty() {
+                format!("加载本地技能: {}", exec::truncate_log(name, 100))
+            } else {
+                format!(
+                    "加载本地技能文件: {}/{}",
+                    exec::truncate_log(name, 100),
+                    exec::truncate_log(file, 200)
+                )
+            }
+        }
         _ => name.to_string(),
     }
 }
@@ -125,7 +175,7 @@ pub(crate) fn exec_detail_for(name: &str, arguments: &Value) -> String {
             let path = arguments.get("path").and_then(Value::as_str).unwrap_or("");
             format!("path: {}", path)
         }
-        "upload_file" | "download_file" => {
+        "upload_file" | "download_file" | "bastion_download_file" => {
             let local = arguments
                 .get("localPath")
                 .and_then(Value::as_str)
@@ -264,6 +314,28 @@ pub(crate) fn describe_tool(kind: McpKind, name: &str, arguments: &Value, resour
                 remote
             )
         }
+        "bastion_download_file" => {
+            let sid = arguments
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let local = arguments
+                .get("localPath")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let remote = arguments
+                .get("remotePath")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            format!(
+                "[{} · 堡垒机 {} · 会话 {}] 下载文件: {} → {}",
+                label,
+                resource,
+                sid.chars().take(8).collect::<String>(),
+                remote,
+                local
+            )
+        }
         "upload_file" => {
             let local = arguments
                 .get("localPath")
@@ -348,6 +420,8 @@ fn timeout_prop() -> Value {
 /// - SSH MCP 暴露 `exec_ssh` + `list_files` / `upload_file` / `download_file`（文件
 ///   级运维，基于 SFTP 短连接）。
 /// - DB MCP 暴露 `exec_sql`（若绑定了具体库，描述中注明）。
+/// - File MCP 暴露 `list_files` / `upload_file` / `download_file`（基于绑定的文件
+///   账号；路径写法随账号协议而异，见 `bound_account_kind`）。
 ///
 /// 按 `resource_mode` 分支：
 /// - `"bound"`（默认）：目标由绑定资源决定，工具参数只传 command/sql/path 等。
@@ -359,18 +433,20 @@ fn timeout_prop() -> Value {
 ///   `bastion_*` 会话式工具。
 ///
 /// `machines` 是 multi 模式当前的授权机器清单（其它模式忽略；由调用方现算，
-/// 热切换后立即反映新集合）。
+/// 热切换后立即反映新集合）。`bound_account_kind` 是 File MCP 绑定账号的协议
+/// （其它 kind 忽略）；None 表示账号取不到，工具描述退回通用写法。
 pub(crate) fn tool_defs(
     kind: McpKind,
     resource_mode: &str,
     bound_source: &str,
     bound_database: Option<&str>,
     machines: &[MultiMachine],
+    bound_account_kind: Option<&str>,
 ) -> Vec<Value> {
     match kind {
         McpKind::Ssh => tool_defs_ssh(resource_mode, bound_source, machines),
         McpKind::Db => tool_defs_db(resource_mode, bound_database),
-        McpKind::File => tool_defs_file(),
+        McpKind::File => tool_defs_file(bound_account_kind),
     }
 }
 
@@ -379,7 +455,7 @@ fn tool_defs_ssh(resource_mode: &str, bound_source: &str, machines: &[MultiMachi
     let client_mode = resource_mode == "client";
     let multi_mode = resource_mode == "multi";
 
-    // 堡垒机模式：只暴露 6 个 bastion_* 工具（以「会话」为单位按需进出
+    // 堡垒机模式：只暴露 7 个 bastion_* 工具（以「会话」为单位按需进出
     // 资产主机；exec_ssh / 文件工具不适用于该模式，避免误在堡垒机本机执行）。
     if resource_mode == "bastion" {
         return vec![
@@ -457,6 +533,26 @@ fn tool_defs_ssh(resource_mode: &str, bound_source: &str, machines: &[MultiMachi
                         "remotePath": { "type": "string", "description": "目标主机上的目标路径，如 /opt/app/x.bin（父目录需已存在）" }
                     },
                     "required": ["sessionId", "localPath", "remotePath"]
+                }
+            }),
+            json!({
+                "name": "bastion_download_file",
+                "description": "把会话所在目标主机上的一个文件下载到 X-Term 所在主机。\
+            实现方式：在会话 shell 里分块读取远端文件并打印为 base64，读回后逐块核对字节数\
+            （远端有 sha256sum 时再比对哈希），全部通过才写到 localPath——因为到目标主机只有 shell 通道，没有 SFTP。\
+            会**覆盖** localPath 上已存在的同名文件；本地父目录必须已存在。\
+            remotePath 必须是目标主机上的普通文件（不支持目录）。单文件上限 32 MiB，整体超时 15 分钟\
+            （受会话通道往返限制，比 SFTP 慢，适合配置、日志、几 MiB 的二进制）。\
+            传输期间该会话不能执行其它命令。\
+            执行前需要 X-Term 用户人工确认（会展示完整的远端与本地路径）。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "sessionId": { "type": "string", "description": "bastion_create_session 返回的会话 id" },
+                        "remotePath": { "type": "string", "description": "目标主机上要下载的文件路径，如 /var/log/app.log（必须是普通文件）" },
+                        "localPath": { "type": "string", "description": "X-Term 所在主机的本地保存路径（父目录必须存在；同名文件会被覆盖）" }
+                    },
+                    "required": ["sessionId", "remotePath", "localPath"]
                 }
             }),
         ];
@@ -566,10 +662,56 @@ target 必须从用户授权的机器中选择（可用 list_machines 查看地�
         }
     }));
 
-    // 终端标签页绑定：只暴露 exec_ssh。list_files / upload_file / download_file
-    // 走 SFTP 短连接、拿不到终端所在的远端主机，执行必然失败——不暴露以免模型
-    // 反复试错（执行侧同样有兜底拒绝）。
+    // 终端标签页绑定：list_files 走 SFTP 短连接、拿不到终端所在的远端主机，不暴露
+    // （执行侧同样有兜底拒绝）。上传 / 下载改经 ZMODEM（rz / sz）在终端里完成：
+    // 终端当前在哪个主机（含 A→B→C 跳板嵌套），传的就是哪个主机上的文件。
     if terminal_bound {
+        tools.push(json!({
+            "name": "download_file",
+            "description": "把绑定的**终端标签页**当前所在主机上的一个文件下载到 X-Term 所在主机。\
+        实现方式：在该终端里执行 sz，由 X-Term 接收（ZMODEM）——终端当前在哪个远端主机\
+        （含 A→B→C 跳板嵌套），下载的就是哪个主机上的文件。\
+        要求该主机安装了 lrzsz 的 sz。终端标签页必须保持打开；用户能在终端里看到进度并可取消。\
+        会**覆盖** localPath 上已存在的同名文件，本地父目录必须已存在。\
+        执行前需要 X-Term 用户人工确认（会展示完整的远端与本地路径）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "remotePath": {
+                        "type": "string",
+                        "description": "终端当前所在主机上的文件路径（绝对路径），如 /var/log/app.log"
+                    },
+                    "localPath": {
+                        "type": "string",
+                        "description": "X-Term 所在主机的本地保存路径（父目录必须存在；同名文件会被覆盖）"
+                    }
+                },
+                "required": ["remotePath", "localPath"]
+            }
+        }));
+        tools.push(json!({
+            "name": "upload_file",
+            "description": "把 X-Term 所在主机的一个本地文件上传到绑定的**终端标签页**当前所在的主机。\
+        实现方式：在该终端里执行 rz，由 X-Term 发送（ZMODEM）——终端当前在哪个远端主机\
+        （含 A→B→C 跳板嵌套），文件就传到哪个主机上。\
+        要求该主机安装了 lrzsz 的 rz。终端标签页必须保持打开；用户能在终端里看到进度并可取消。\
+        remotePath 的父目录必须已存在，会**覆盖**同名文件。\
+        执行前需要 X-Term 用户人工确认（会展示完整的本地与远端路径）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "localPath": {
+                        "type": "string",
+                        "description": "X-Term 所在主机的本地文件路径（必须已存在）"
+                    },
+                    "remotePath": {
+                        "type": "string",
+                        "description": "终端当前所在主机上的目标路径（绝对路径），如 /opt/app/x.bin（父目录需已存在）"
+                    }
+                },
+                "required": ["localPath", "remotePath"]
+            }
+        }));
         return tools;
     }
 
@@ -823,20 +965,91 @@ fn tool_defs_db(resource_mode: &str, bound_database: Option<&str>) -> Vec<Value>
     }
 }
 
-/// File kind 的工具定义（绑定 S3 账号，仅 bound 模式）。
-fn tool_defs_file() -> Vec<Value> {
+/// 绑定账号协议对应的说明（工具描述用）。各协议的路径写法不同：S3 是对象 key，
+/// FTP 是绝对路径，SMB / NFS 是共享 / 导出内的相对路径——描述里说清楚，模型
+/// 才不会把 S3 的 key 写法套到 FTP 账号上。
+struct FileKindHint {
+    /// 存储的叫法（"S3 存储桶" / "SMB 共享"…）。
+    store: &'static str,
+    /// 单个条目的叫法（S3 叫"对象"，其余叫"文件"）。
+    item: &'static str,
+    /// list_files 列的是"某前缀"还是"某目录"下的内容。
+    scope: &'static str,
+    /// list_files 的 path 写法。
+    list_path: &'static str,
+    /// upload_file 的 remotePath 写法。
+    upload_path: &'static str,
+    /// download_file 的 remotePath 写法。
+    download_path: &'static str,
+}
+
+/// 取协议对应的说明；未知协议（含取不到账号的情况）用通用写法。
+fn file_kind_hint(kind: &str) -> FileKindHint {
+    match kind {
+        "s3" => FileKindHint {
+            store: "S3 存储桶",
+            item: "对象",
+            scope: "前缀",
+            list_path: "对象 key 前缀（目录），以 `/` 结尾，如 logs/、backup/2024/。传空串表示 bucket 根。",
+            upload_path: "S3 对象 key（目标路径），如 logs/app.log",
+            download_path: "要下载的 S3 对象 key",
+        },
+        "ftp" | "ftps" => FileKindHint {
+            store: "FTP 服务器",
+            item: "文件",
+            scope: "目录",
+            list_path: "服务器上的绝对路径（目录），如 /home/user、/var/log。",
+            upload_path: "目标路径：服务器上的绝对路径，如 /home/user/app.log",
+            download_path: "要下载的服务器上的绝对路径，如 /home/user/app.log",
+        },
+        "smb" => FileKindHint {
+            store: "SMB 共享",
+            item: "文件",
+            scope: "目录",
+            list_path: "共享内的相对路径（目录），根为空串，如 backup/2024。",
+            upload_path: "目标路径：共享内的相对路径（根为空串），如 backup/app.log",
+            download_path: "要下载的共享内相对路径（根为空串），如 backup/app.log",
+        },
+        "nfs" => FileKindHint {
+            store: "NFS 导出",
+            item: "文件",
+            scope: "目录",
+            list_path: "导出内的相对路径（目录），根为空串，如 data/logs。",
+            upload_path: "目标路径：导出内的相对路径（根为空串），如 data/app.log",
+            download_path: "要下载的导出内相对路径（根为空串），如 data/app.log",
+        },
+        _ => FileKindHint {
+            store: "文件存储",
+            item: "文件",
+            scope: "目录",
+            list_path: "远端目录路径。",
+            upload_path: "远端目标路径",
+            download_path: "要下载的远端文件路径",
+        },
+    }
+}
+
+/// File kind 的工具定义（绑定文件账号，仅 bound 模式）。
+///
+/// `bound_kind` 是绑定账号的协议（s3 / ftp / ftps / smb / nfs）：工具集不随协议
+/// 变，描述里的路径写法随协议变；None（账号已删除）时用通用描述。
+fn tool_defs_file(bound_kind: Option<&str>) -> Vec<Value> {
+    let h = file_kind_hint(bound_kind.unwrap_or(""));
     vec![
         json!({
             "name": "list_files",
-            "description": "列出当前 File MCP 绑定的 S3 存储桶中某前缀下的内容。\
+            "description": format!(
+                "列出当前 File MCP 绑定的{}中某{}下的内容。\
         返回 JSON 数组，元素含 name / isDir / size / modified。只读操作，无需人工确认。\
         目标账号由 X-Term 用户在页面绑定（无需传连接信息）。",
+                h.store, h.scope
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "对象 key 前缀（目录），以 `/` 结尾，如 logs/、backup/2024/。传空串表示 bucket 根。"
+                        "description": h.list_path
                     }
                 },
                 "required": ["path"]
@@ -844,9 +1057,12 @@ fn tool_defs_file() -> Vec<Value> {
         }),
         json!({
             "name": "upload_file",
-            "description": "把 X-Term 所在主机的一个本地文件上传到当前 File MCP 绑定的 S3 存储桶。\
+            "description": format!(
+                "把 X-Term 所在主机的一个本地文件上传到当前 File MCP 绑定的{}。\
         单文件超时 5 分钟。执行前需要 X-Term 用户人工确认。\
         提示：可先用 exec_ssh 配合 shell 命令把内容写入本地文件（如 heredoc），再调用本工具上传。",
+                h.store
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -856,7 +1072,7 @@ fn tool_defs_file() -> Vec<Value> {
                     },
                     "remotePath": {
                         "type": "string",
-                        "description": "S3 对象 key（目标路径），如 logs/app.log"
+                        "description": h.upload_path
                     }
                 },
                 "required": ["localPath", "remotePath"]
@@ -864,14 +1080,17 @@ fn tool_defs_file() -> Vec<Value> {
         }),
         json!({
             "name": "download_file",
-            "description": "从当前 File MCP 绑定的 S3 存储桶下载一个对象到 X-Term 所在主机的本地路径，\
+            "description": format!(
+                "从当前 File MCP 绑定的{}下载一个{}到 X-Term 所在主机的本地路径，\
         成功后返回本地路径。单文件超时 5 分钟。执行前需要 X-Term 用户人工确认。",
+                h.store, h.item
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "remotePath": {
                         "type": "string",
-                        "description": "要下载的 S3 对象 key"
+                        "description": h.download_path
                     },
                     "localPath": {
                         "type": "string",
@@ -882,4 +1101,90 @@ fn tool_defs_file() -> Vec<Value> {
             }
         }),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 取某协议下三个工具的定义，按工具名索引。
+    fn file_tool(kind: Option<&str>, name: &str) -> Value {
+        tool_defs_file(kind)
+            .into_iter()
+            .find(|t| t["name"] == json!(name))
+            .expect("File MCP 应包含该工具")
+    }
+
+    /// 本地技能工具：三个 kind 通用、只读；日志详情带技能名 / 过滤词 / 文件路径。
+    #[test]
+    fn skill_tools_are_universal_and_readonly() {
+        for kind in [McpKind::Ssh, McpKind::Db, McpKind::File] {
+            assert!(kind_supports_tool(kind, "list_skills"));
+            assert!(kind_supports_tool(kind, "load_skill"));
+        }
+        assert!(is_skill_tool("load_skill"));
+        assert!(!is_skill_tool("exec_ssh"));
+        assert!(is_readonly_tool("list_skills") && is_readonly_tool("load_skill"));
+
+        assert_eq!(readonly_detail("list_skills", &json!({})), "列出本地技能目录");
+        assert_eq!(
+            readonly_detail("list_skills", &json!({ "query": " sql " })),
+            "列出本地技能目录: sql"
+        );
+        assert_eq!(
+            readonly_detail("load_skill", &json!({ "name": "hack" })),
+            "加载本地技能: hack"
+        );
+        assert_eq!(
+            readonly_detail("load_skill", &json!({ "name": "hack", "file": "./RED_TEAM.md" })),
+            "加载本地技能文件: hack/./RED_TEAM.md"
+        );
+    }
+
+    /// File MCP 的工具集不随账号协议变；描述里的路径写法随协议变。
+    #[test]
+    fn file_tool_defs_follow_bound_account_kind() {
+        for kind in [Some("s3"), Some("ftp"), Some("smb"), None] {
+            let names: Vec<String> = tool_defs_file(kind)
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(names, ["list_files", "upload_file", "download_file"]);
+        }
+
+        // FTP：绝对路径，存储叫"服务器"。
+        let list = file_tool(Some("ftp"), "list_files");
+        assert!(list["description"].as_str().unwrap().contains("FTP 服务器"));
+        assert!(
+            list["inputSchema"]["properties"]["path"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("绝对路径")
+        );
+        let up = file_tool(Some("ftp"), "upload_file");
+        assert!(
+            up["inputSchema"]["properties"]["remotePath"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("绝对路径")
+        );
+
+        // SMB：共享内相对路径。
+        let dl = file_tool(Some("smb"), "download_file");
+        assert!(
+            dl["inputSchema"]["properties"]["remotePath"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("共享内")
+        );
+
+        // 绑定的账号已删除（取不到协议）：退回通用描述，工具照常可用。
+        let unknown = file_tool(None, "upload_file");
+        assert!(
+            unknown["description"]
+                .as_str()
+                .unwrap()
+                .contains("文件存储")
+        );
+    }
 }

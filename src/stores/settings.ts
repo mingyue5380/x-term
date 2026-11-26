@@ -1,6 +1,7 @@
 import { defineStore } from "pinia";
-import { ref } from "vue";
+import { ref, watch } from "vue";
 import * as configApi from "@/api/config";
+import { aiScanLocalSkills } from "@/api/ai";
 import {
   defaultAppShortcuts,
   defaultAuditSettings,
@@ -10,6 +11,7 @@ import {
   type ConfigSyncSettings,
   type AppShortcuts,
   type FileAccessSettings,
+  type LocalSkillInfo,
   type Settings,
   type ShortcutCommand,
   type SkillConfig,
@@ -17,6 +19,7 @@ import {
   type SqlAgentSettings,
   type TerminalSettings,
 } from "@/api/types";
+import { errorMessage } from "@/utils/error";
 
 // 命令白名单的**唯一来源是后端**（config.rs::default_command_whitelist）。
 // 这里不写副本：旧实现前端兜底 10 项、后端 53 项、设置页 54 项三处漂移，
@@ -94,6 +97,16 @@ export const useSettingsStore = defineStore("settings", () => {
   const audit = ref<AuditSettings>(defaultAuditSettings());
   /** 可复用 skill 列表（注入对应 domain 的 system prompt）。 */
   const skills = ref<SkillConfig[]>([]);
+  /** 本地技能目录（Agent Skills 格式：`<技能>/SKILL.md`）；空串 = 未配置。 */
+  const localSkillsDir = ref("");
+  /** 是否把本地技能的名称 + 描述注入智能体提示词（模型据此按需加载）。 */
+  const localSkillsCatalog = ref(true);
+  /** 本地技能目录的扫描结果。运行期状态（不持久化）：目录变化时自动重扫。 */
+  const localSkills = ref<LocalSkillInfo[]>([]);
+  const localSkillsWarnings = ref<string[]>([]);
+  /** 最近一次扫描的错误（目录不存在等）；空串 = 正常。 */
+  const localSkillsError = ref("");
+  const localSkillsScanning = ref(false);
   /** 快捷命令列表（终端底部按钮栏 + 快捷键绑定）。 */
   const shortcuts = ref<ShortcutCommand[]>([]);
   /** 快捷命令有序分组名列表。 */
@@ -198,6 +211,12 @@ export const useSettingsStore = defineStore("settings", () => {
     if (!sameJson(nextFileAccess, fileAccess.value)) fileAccess.value = nextFileAccess;
     const nextSkills = s.ai.skills ?? [];
     if (!sameJson(nextSkills, skills.value)) skills.value = nextSkills;
+    const nextLocalDir = s.ai.localSkillsDir ?? "";
+    if (nextLocalDir !== localSkillsDir.value) localSkillsDir.value = nextLocalDir;
+    const nextLocalCatalog = s.ai.localSkillsCatalog ?? true;
+    if (nextLocalCatalog !== localSkillsCatalog.value) {
+      localSkillsCatalog.value = nextLocalCatalog;
+    }
     const nextCommands = s.shortcuts?.commands ?? [];
     if (!sameJson(nextCommands, shortcuts.value)) shortcuts.value = nextCommands;
     const nextGroups = s.shortcuts?.groups ?? [];
@@ -244,6 +263,8 @@ export const useSettingsStore = defineStore("settings", () => {
         sqlAgent: sqlAgent.value,
         fileAccess: fileAccess.value,
         skills: skills.value,
+        localSkillsDir: localSkillsDir.value,
+        localSkillsCatalog: localSkillsCatalog.value,
       },
       shortcuts: {
         commands: shortcuts.value,
@@ -265,6 +286,8 @@ export const useSettingsStore = defineStore("settings", () => {
     // 中间值覆盖（2026-11-25 自检修复）。
     const merged = await configApi.settingsSave(s);
     applySettings(merged);
+    // 技能目录刚改过、而此前那次扫描读到的还是旧设置（见 scanLocalSkills）时补扫一次。
+    if (localSkillsDir.value.trim() !== scannedDir) void scanLocalSkills();
   }
 
   /** 读取某个应用快捷键的当前绑定（无则返回默认）。 */
@@ -373,6 +396,51 @@ export const useSettingsStore = defineStore("settings", () => {
     if (s) s.enabled = !s.enabled;
   }
 
+  // --- 本地技能目录 ---
+
+  /** 最近一次完成扫描时对应的目录（空串 = 未配置）。save 之后据此判断要不要补扫。 */
+  let scannedDir = "";
+  /** 扫描序号：目录连续变化时只采纳最后一次扫描的结果。 */
+  let scanSeq = 0;
+
+  /** 扫描本地技能目录（设置页展示 + AI 面板的技能目录）。
+   *
+   * 后端按**已保存**的设置读目录：目录刚改、还没保存完的那次扫描可能读到旧目录
+   * （返回的 dir 与当前不符），结果直接丢弃，由 save() 末尾的补扫兜底。 */
+  async function scanLocalSkills() {
+    const seq = ++scanSeq;
+    const dir = localSkillsDir.value.trim();
+    if (!dir) {
+      scannedDir = "";
+      localSkills.value = [];
+      localSkillsWarnings.value = [];
+      localSkillsError.value = "";
+      return;
+    }
+    localSkillsScanning.value = true;
+    try {
+      const res = await aiScanLocalSkills();
+      if (seq !== scanSeq || res.dir !== dir) return;
+      scannedDir = dir;
+      localSkills.value = res.skills;
+      localSkillsWarnings.value = res.warnings;
+      localSkillsError.value = "";
+    } catch (e) {
+      if (seq !== scanSeq) return;
+      scannedDir = dir;
+      localSkills.value = [];
+      localSkillsWarnings.value = [];
+      localSkillsError.value = errorMessage(e);
+    } finally {
+      if (seq === scanSeq) localSkillsScanning.value = false;
+    }
+  }
+
+  // 设置加载完成、或技能目录变了（本窗口改 / 别的窗口保存后重载）：重新扫描。
+  watch([loaded, localSkillsDir], ([isLoaded]) => {
+    if (isLoaded) void scanLocalSkills();
+  });
+
   return {
     terminal,
     aiProviders,
@@ -381,6 +449,13 @@ export const useSettingsStore = defineStore("settings", () => {
     sqlAgent,
     fileAccess,
     skills,
+    localSkillsDir,
+    localSkillsCatalog,
+    localSkills,
+    localSkillsWarnings,
+    localSkillsError,
+    localSkillsScanning,
+    scanLocalSkills,
     shortcuts,
     shortcutGroups,
     shortcutBarExpanded,

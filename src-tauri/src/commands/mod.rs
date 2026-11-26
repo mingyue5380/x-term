@@ -156,6 +156,8 @@ pub fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wr
         crate::commands::ai::ai_default_command_whitelist,
         crate::commands::ai::ai_complete_command,
         crate::commands::ai::set_workspace_dir,
+        crate::commands::ai::ai_scan_local_skills,
+        crate::commands::ai::ai_read_local_skill,
         crate::commands::ai::ai_list_conversations,
         crate::commands::ai::ai_save_conversations,
         // config
@@ -195,6 +197,9 @@ pub fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wr
         crate::commands::mcp::mcp_load_config,
         crate::commands::mcp::mcp_generate_token,
         crate::commands::mcp::mcp_respond_approval,
+        // MCP 终端绑定模式的上传 / 下载（经 rz / sz）：前端认领请求与回报结果
+        crate::commands::mcp::mcp_zmodem_take,
+        crate::commands::mcp::mcp_zmodem_report,
         crate::commands::mcp::mcp_rebind,
         crate::commands::mcp::mcp_rebind_multi,
         crate::commands::mcp::mcp_log,

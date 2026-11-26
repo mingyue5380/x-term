@@ -12,6 +12,8 @@
 //! - `bastion_upload_file(sessionId, localPath, remotePath)`：经会话 shell 把本地
 //!   文件以 base64 分块写入远端临时文件、再解码落盘并校验（详见 [`crate::mcp::upload`]）
 //!   ——到目标主机只有 shell 通道，没有 SFTP；
+//! - `bastion_download_file(sessionId, remotePath, localPath)`：与上传对称——分块让
+//!   远端打印 base64 读回，逐块核对字节数后写入本地临时文件，校验通过才落盘；
 //! - `bastion_close_session(sessionId)`：关闭并移除会话；
 //! - `bastion_list_hosts()`：复用基础连接开 channel，返回登录后回显的资产菜单
 //!   文本（best-effort：不同堡垒机版本菜单格式不同，解析交由外部 AI 阅读）；
@@ -101,13 +103,15 @@ const EXEC_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// 每块都要等一次哨兵确认，轮询间隔直接决定上传吞吐（分块本身很小），
 /// 故用更密的轮询换取速度。
 const UPLOAD_POLL_INTERVAL: Duration = Duration::from_millis(20);
-/// 上传分块与收尾命令各自的等待上限。
+/// 传输的每一步（分块、探测、收尾命令）各自的等待上限。
 const UPLOAD_STEP_TIMEOUT: Duration = Duration::from_secs(60);
 /// 上传（base64 分块）的整体超时。
 ///
 /// 会话 shell 通道每块都要一次往返，比 SFTP 慢；给足 15 分钟，超时即报错，
 /// 由调用方决定重试（中途可用 bastion_close_session 放弃）。
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// 下载（分块读回 base64）的整体超时，与上传一致。
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// 同时存在的堡垒机会话数上限（防御打满堡垒机连接数）。
 const MAX_SESSIONS: usize = 16;
 /// 空闲回收任务的扫描间隔。
@@ -483,21 +487,33 @@ struct ExecOutcome {
     completed: bool,
 }
 
-/// 哨兵式执行：写入 `<cmd>; echo <SENTINEL>`，轮询哨兵出现判定完成，
-/// 截取新增输出、清理回显与哨兵行后返回。
+/// 哨兵式执行的原始结果：清理后的**完整**输出（不截断）。
+struct RawExecOutcome {
+    text: String,
+    /// 新增输出超过环形缓冲容量，窗口开头已被滚出。
+    overflow: bool,
+    /// 是否检测到哨兵（命令确实执行完毕）。
+    completed: bool,
+}
+
+/// 哨兵式执行的主体：写入 `<cmd>; echo <SENTINEL>`，轮询哨兵出现判定完成，
+/// 截取新增输出、清理回显与哨兵行。
 ///
 /// 算法与 `exec::exec_ssh_terminal` 一致（≥2 次出现 = 回显行 + 输出行；
 /// 1 次且不在回显行 + 输出静默 = 无回显 shell 场景）。
 ///
+/// 输出不截断地返回，由调用方决定：普通命令截到 16 KiB（[`sentinel_exec_inner`]）；
+/// 下载分块要的是完整的一块（约 175 KiB），截断就废了。
+///
 /// `poll` 为轮询间隔：普通命令用 [`EXEC_POLL_INTERVAL`]；上传分块这类"每块都要
 /// 等一次确认"的场景用更密的 [`UPLOAD_POLL_INTERVAL`]，否则间隔直接变成吞吐瓶颈。
-async fn sentinel_exec_inner(
+async fn sentinel_exec_raw(
     session: &SshSession,
     state: &AppState,
     command: &str,
     timeout: Duration,
     poll: Duration,
-) -> AppResult<ExecOutcome> {
+) -> AppResult<RawExecOutcome> {
     use rand::Rng;
     let nonce: u64 = rand::thread_rng().gen();
     let sentinel = format!("__XTERM_BASTION_{nonce:x}__");
@@ -548,20 +564,19 @@ async fn sentinel_exec_inner(
 
         if Instant::now() >= deadline {
             // 超时：先补发 Ctrl-C（heredoc / 交互程序卡住时把 shell 恢复回提示符，
-            // 否则后续命令会被当成卡住程序的输入）。写失败不影响返回结果。
-            let _ = session.write(vec![0x03]);
-            let (window, overflow) = session.snapshot_after(base);
-            let cleaned = crate::utils::strip_ansi(&window);
-            let mut text = format!(
-                "命令已写入堡垒机会话执行，但 {} 秒内未检测到完成（可能仍在运行或等待输入）。\n目前输出：\n{}",
-                timeout.as_secs(),
-                truncate(&cleaned)
-            );
-            if overflow {
-                text.push_str(&crate::ai::tools::output_overflow_note());
+            // 否则后续命令会被当成卡住程序的输入）。
+            if session.write(vec![0x03]).is_err() {
+                // 写不进去说明 reader 已经退出（连接被对端关闭 / 网络中断）：按
+                // 断线处理，调用方据此移除会话。否则会报"命令未获确认"却留着
+                // 一个死会话，下一次调用还要再等一轮超时。
+                return Err(AppError::Ssh(
+                    "堡垒机会话连接已断开（reader 已退出）".into(),
+                ));
             }
-            return Ok(ExecOutcome {
-                text,
+            let (window, overflow) = session.snapshot_after(base);
+            return Ok(RawExecOutcome {
+                text: crate::utils::strip_ansi(&window),
+                overflow,
                 completed: false,
             });
         }
@@ -570,14 +585,40 @@ async fn sentinel_exec_inner(
     let (window, overflow) = session.snapshot_after(base);
     let cleaned =
         crate::ai::tools::clean_window(&crate::utils::strip_ansi(&window), &exec_text, &sentinel);
-    let mut text = truncate(&cleaned);
-    if overflow {
-        text.push_str(&crate::ai::tools::output_overflow_note());
-    }
-    Ok(ExecOutcome {
-        text,
+    Ok(RawExecOutcome {
+        text: cleaned,
+        overflow,
         completed: true,
     })
+}
+
+/// [`sentinel_exec_raw`] 的常用形态：输出截断到 16 KiB；未完成时返回带提示的
+/// "目前输出"（`completed = false`）。
+async fn sentinel_exec_inner(
+    session: &SshSession,
+    state: &AppState,
+    command: &str,
+    timeout: Duration,
+    poll: Duration,
+) -> AppResult<ExecOutcome> {
+    let raw = sentinel_exec_raw(session, state, command, timeout, poll).await?;
+    let (text, completed) = if raw.completed {
+        (truncate(&raw.text), true)
+    } else {
+        (
+            format!(
+                "命令已写入堡垒机会话执行，但 {} 秒内未检测到完成（可能仍在运行或等待输入）。\n目前输出：\n{}",
+                timeout.as_secs(),
+                truncate(&raw.text)
+            ),
+            false,
+        )
+    };
+    let mut text = text;
+    if raw.overflow {
+        text.push_str(&crate::ai::tools::output_overflow_note());
+    }
+    Ok(ExecOutcome { text, completed })
 }
 
 /// [`sentinel_exec_inner`] 的便捷封装：只取输出文本（调用方不关心是否完成）。
@@ -1080,11 +1121,105 @@ pub async fn upload_file(
         Err(e) => {
             // 例外：连接确实已断（写失败 / 写超时）时移除会话——与 session_exec 同一
             // 判定，否则后续调用只会在这条死连接上反复失败。
-            let msg = e.to_string();
-            let broken = msg.contains("断开")
-                || msg.contains("reader 已退出")
-                || msg.contains("写入堡垒机会话超时");
-            if broken && remove_session(session_id).await.is_some() {
+            if connection_broken(&e) && remove_session(session_id).await.is_some() {
+                log::warn!("[mcp] 堡垒机会话 {} 在传输中断开，自动移除", session_id);
+                return Err(AppError::Ssh(
+                    "会话连接已断开（堡垒机可能主动关闭或网络中断），该会话已移除；请重新 bastion_create_session".into(),
+                ));
+            }
+            Err(e)
+        }
+    }
+}
+
+/// 连接是否已断：写超时 / reader 退出说明 PTY 已无响应，大概率被堡垒机单方面关闭。
+/// 传输类工具据此决定是否移除会话。
+fn connection_broken(e: &AppError) -> bool {
+    let msg = e.to_string();
+    msg.contains("断开") || msg.contains("reader 已退出") || msg.contains("写入堡垒机会话超时")
+}
+
+/// `bastion_download_file`：把会话所在目标主机上的一个文件下载到 X-Term 所在主机。
+///
+/// 与 [`upload_file`] 对称，同样只有 shell 通道：先探测远端文件的大小，再分块让
+/// 远端打印 base64（每块带起止标记），读回、核对字节数后写入本地临时文件；全部
+/// 到齐后比对字节数（远端有 sha256sum 时再比对哈希），通过才改名到目标路径——
+/// 目标位置原有的文件在整个过程中不动。整段传输持有会话忙锁，避免与
+/// `bastion_session_exec` 交叉读同一个 PTY。
+pub async fn download_file(
+    session_id: &str,
+    remote_path: &str,
+    local_path: &str,
+    state: &AppState,
+) -> AppResult<String> {
+    let remote_path = remote_path.trim();
+    if remote_path.is_empty() {
+        return Err(AppError::InvalidInput("remotePath 不能为空".into()));
+    }
+    // 本地目标先校验（父目录存在、不是应用自身的配置 / 数据目录），失败即早退，
+    // 不占用会话。
+    let local = std::path::PathBuf::from(local_path);
+    if let Some(parent) = local.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            return Err(AppError::InvalidInput(format!(
+                "本地目标目录 `{}` 不存在",
+                parent.display()
+            )));
+        }
+    }
+    crate::mcp::exec::ensure_local_write_allowed(state, &local)?;
+    // 目标已存在时先确认它能被写入（被别的程序占用、是个目录、没有权限）：不的话
+    // 要等整个文件传完、改名时才发现，白占会话最长 15 分钟。
+    crate::file_backend::ensure_local_writable(&local).await?;
+
+    let (session_arc, busy, host_label) = {
+        let map = SESSIONS.lock().await;
+        let s = map.get(session_id).ok_or_else(|| {
+            AppError::NotFound(format!(
+                "会话 {} 不存在（可能已被关闭或空闲回收）。可用会话见 bastion_list_sessions，或用 bastion_create_session 重新建立",
+                session_id
+            ))
+        })?;
+        (s.session.clone(), s.busy.clone(), s.host_label.clone())
+    };
+    let Ok(_guard) = busy.try_lock() else {
+        return Err(AppError::InvalidInput(
+            "该会话正有另一个命令/传输在执行，请稍后再试".into(),
+        ));
+    };
+
+    touch_last_active(session_id).await;
+    let result = {
+        let session = session_arc.lock().await;
+        do_download(&session, state, remote_path, &local).await
+    };
+
+    match result {
+        Ok((size, unverified)) => {
+            touch_last_active(session_id).await;
+            // None = sha256 比对通过；否则是没做成哈希比对的原因。
+            let integrity = match unverified {
+                None => "sha256 校验一致".to_string(),
+                Some(reason) => format!("字节数校验一致（未做 sha256 比对：{reason}）"),
+            };
+            log::info!(
+                "[mcp] 下载成功：{} → {}（目标主机 {}，{} 字节，{}）",
+                remote_path,
+                local_path,
+                host_label,
+                size,
+                integrity
+            );
+            Ok(format!(
+                "下载成功：{} → {}（目标主机 {}，{} 字节，{}）",
+                remote_path, local_path, host_label, size, integrity
+            ))
+        }
+        // 失败通常是远端侧问题（文件不存在 / 不可读 / 连接中断），会话本身通常
+        // 仍可用，故不移除会话，把原始诊断信息交给调用方决定下一步。
+        Err(e) => {
+            // 例外：连接确实已断时移除会话——与上传同一判定。
+            if connection_broken(&e) && remove_session(session_id).await.is_some() {
                 log::warn!("[mcp] 堡垒机会话 {} 在传输中断开，自动移除", session_id);
                 return Err(AppError::Ssh(
                     "会话连接已断开（堡垒机可能主动关闭或网络中断），该会话已移除；请重新 bastion_create_session".into(),
@@ -1269,6 +1404,169 @@ async fn cleanup_temp(session: &SshSession, state: &AppState, temp_path: &str) {
     let cmd = crate::mcp::upload::cleanup_command(temp_path);
     let _ = sentinel_exec_inner(session, state, &cmd, UPLOAD_STEP_TIMEOUT, UPLOAD_POLL_INTERVAL)
         .await;
+}
+
+/// 下载的一步：写入命令并等哨兵确认（完成）才返回，输出**不截断**。
+///
+/// 一块 base64 约 175 KiB，远超普通命令的 16 KiB 截断，所以不能走
+/// [`run_upload_step`]。
+async fn run_download_step(session: &SshSession, state: &AppState, cmd: &str) -> AppResult<String> {
+    let raw = sentinel_exec_raw(
+        session,
+        state,
+        cmd,
+        UPLOAD_STEP_TIMEOUT,
+        UPLOAD_POLL_INTERVAL,
+    )
+    .await?;
+    if !raw.completed {
+        return Err(AppError::Ssh(format!(
+            "命令未获确认（只被回显或未执行）。远端回显：\n{}",
+            truncate(raw.text.trim())
+        )));
+    }
+    if raw.overflow {
+        return Err(AppError::Ssh(
+            "输出超过会话缓冲容量，数据不完整（远端文件在传输中被改写？）".into(),
+        ));
+    }
+    Ok(raw.text)
+}
+
+/// 执行下载：探测远端文件 → 分块读回并写入本地临时文件 → 校验 → 改名到位。
+///
+/// 返回 `(字节数, 未做 sha256 比对的原因)`。原因为 None 表示 sha256 比对通过；
+/// 否则只依赖逐块的字节数核对——远端没有 sha256sum，或者校验那一步没能执行
+/// （超时、连接断开），两种情况分开报给调用方。
+async fn do_download(
+    session: &SshSession,
+    state: &AppState,
+    remote_path: &str,
+    local: &std::path::Path,
+) -> AppResult<(u64, Option<&'static str>)> {
+    use tokio::io::AsyncWriteExt;
+
+    use crate::mcp::upload as up;
+    use sha2::{Digest, Sha256};
+
+    // 1. 探测：必须是可读的普通文件，且不超过大小上限。
+    let nonce: String = uuid::Uuid::new_v4().simple().to_string().chars().take(8).collect();
+    let out = run_download_step(session, state, &up::probe_command(remote_path, &nonce)).await?;
+    let Some(size) = up::parse_probe(&out, &nonce) else {
+        return Err(AppError::Ssh(format!(
+            "无法读取远端文件大小（文件不存在、不是普通文件或不可读）。远端回显：\n{}",
+            truncate(out.trim())
+        )));
+    };
+    if size > up::MAX_DOWNLOAD_BYTES {
+        return Err(AppError::Ssh(format!(
+            "文件过大（{size} 字节）：经会话 shell 下载的上限为 {} MiB。\
+             可在目标主机上先压缩或拆分，或用 bastion_session_exec 只取需要的部分",
+            up::MAX_DOWNLOAD_BYTES / 1024 / 1024
+        )));
+    }
+
+    // 2. 分块写入本地临时文件：目标位置原有的文件在整个过程中不动。
+    //    `staged` 没走到 commit 就被丢弃时会删掉临时文件。
+    let (mut file, staged) = crate::file_backend::StagedDownload::create(local).await?;
+    let mut hasher = Sha256::new();
+    let local_sha = async {
+        fetch_chunks(session, state, remote_path, size, &mut file, &mut hasher).await?;
+        file.flush().await.map_err(|e| {
+            AppError::Io(std::io::Error::new(
+                e.kind(),
+                format!("写入本地临时文件失败: {e}"),
+            ))
+        })?;
+        Ok::<_, AppError>(hex::encode(hasher.finalize()))
+    }
+    .await;
+    // 句柄先于 `staged` 释放：Windows 上文件被占用时删不掉，也改不了名。
+    drop(file);
+    let local_sha = local_sha?;
+
+    // 3. 校验：远端有 sha256sum 时比对读到的这一段的哈希，否则只有逐块的字节数
+    //    核对。只算开头 `size` 字节：文件正在被追加（活跃日志）时，整份文件的
+    //    哈希和本地拿到的这一段必然对不上，那样校验永远失败。
+    let unverified = match run_download_step(
+        session,
+        state,
+        &up::sha256_range_command(remote_path, size),
+    )
+    .await
+    {
+        Ok(out) => match up::parse_sha256(&out) {
+            Some(remote_sha) if remote_sha == local_sha => None,
+            Some(remote_sha) => {
+                return Err(AppError::Ssh(format!(
+                    "校验和不一致：远端 {remote_sha} ≠ 本地 {local_sha}\
+                     （传输损坏，或文件开头这段在下载期间被改写）。本地临时文件已删除，请重试"
+                )));
+            }
+            None => Some("远端无 sha256sum"),
+        },
+        Err(e) => {
+            log::warn!("[mcp] 下载后的 sha256 校验未能执行（按字节数放行）: {e}");
+            Some("校验步骤未能执行")
+        }
+    };
+
+    // 4. 改名到位。
+    staged.commit().await?;
+    Ok((size, unverified))
+}
+
+/// 逐块读回远端文件并写入本地：每块核对字节数，同时累计 sha256。
+async fn fetch_chunks(
+    session: &SshSession,
+    state: &AppState,
+    remote_path: &str,
+    size: u64,
+    out: &mut tokio::fs::File,
+    hasher: &mut sha2::Sha256,
+) -> AppResult<()> {
+    use tokio::io::AsyncWriteExt;
+
+    use sha2::Digest;
+
+    use crate::mcp::upload as up;
+
+    let total_chunks = size.div_ceil(up::DOWNLOAD_CHUNK_BYTES);
+    let deadline = Instant::now() + DOWNLOAD_TIMEOUT;
+    for index in 0..total_chunks {
+        if Instant::now() >= deadline {
+            return Err(AppError::Ssh(format!(
+                "下载超时（{} 分钟，已完成 {}/{} 块）。可改用更小的文件或更强的网络后重试",
+                DOWNLOAD_TIMEOUT.as_secs() / 60,
+                index,
+                total_chunks
+            )));
+        }
+        // 最后一块可能不足一块。
+        let expect_raw = up::DOWNLOAD_CHUNK_BYTES.min(size - index * up::DOWNLOAD_CHUNK_BYTES);
+        let cmd = up::chunk_command(remote_path, index);
+        let data = run_download_step(session, state, &cmd)
+            .await
+            .and_then(|window| up::parse_chunk(&window).map_err(AppError::Ssh))
+            .and_then(|b64| {
+                up::decode_chunk(&b64, expect_raw as usize).map_err(AppError::Ssh)
+            })
+            .map_err(|e| {
+                AppError::Ssh(format!(
+                    "第 {}/{} 块读取失败：{e}",
+                    index + 1,
+                    total_chunks
+                ))
+            })?;
+        hasher.update(&data);
+        out.write_all(&data).await.map_err(|e| {
+            AppError::Io(std::io::Error::new(
+                e.kind(),
+                format!("写入本地临时文件失败: {e}"),
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 /// `bastion_close_session`：关闭并移除指定会话。

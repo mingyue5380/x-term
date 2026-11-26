@@ -262,6 +262,8 @@ const {
   // raw 旁路：ZMODEM 协议帧/文件内容是任意二进制，跳过后端编码转换。
   (bytes) => terminalApi.terminalWrite(props.instanceId, bytesToBase64(bytes), true),
   writeOutput,
+  // SSH MCP「终端标签页绑定」发起的 rz / sz 传输按实例 id 向后端认领请求。
+  () => props.instanceId,
 );
 
 const zmodemPercent = computed(() => {

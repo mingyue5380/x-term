@@ -20,9 +20,11 @@ import type { ToolCallItem } from "@/stores/ai";
 import { bytesToBase64 } from "@/utils/binary";
 import type { ImagePart, ToolRunMode } from "@/api/types";
 import { RUN_MODE_OPTIONS } from "@/api/types";
+import { aiReadLocalSkill } from "@/api/ai";
+import { errorMessage } from "@/utils/error";
 import SkillDialog from "@/components/ai/SkillDialog.vue";
 import SkillManagerDialog from "@/components/ai/SkillManagerDialog.vue";
-import type { SkillConfig } from "@/api/types";
+import type { LocalSkillInfo, SkillConfig } from "@/api/types";
 
 /** 助手域：ssh=终端助手（终端页）；db=数据库助手（SQL 页）；desktop=桌面助手（桌面页）。
  *  决定用哪个 store、暴露哪些工具。 */
@@ -551,8 +553,58 @@ const modelOptions = computed(() =>
   })),
 );
 
-/** 本域可用技能列表（技能按钮下拉用；启用+禁用都列出，禁用项灰色标注）。 */
+/** 本域可用的对话总结技能（技能按钮下拉用；启用+禁用都列出，禁用项灰色标注）。 */
 const domainSkills = computed(() => settings.skills.filter((s) => s.domain === props.domain));
+
+/** 本地技能（设置页配置的技能目录，所有助手域共用；正文在勾选时读取）。 */
+const localSkills = computed(() => settings.localSkills);
+/** 本地技能勾选后在 selectedSkills 里的 id 前缀（对话总结技能的 id 都是 `skill-` 开头，不会撞）。 */
+const LOCAL_SKILL_PREFIX = "local:";
+const isLocalSkill = (id: string) => id.startsWith(LOCAL_SKILL_PREFIX);
+const isLocalSkillPicked = (name: string) =>
+  selectedSkills.value.some((x) => x.id === `${LOCAL_SKILL_PREFIX}${name}`);
+
+/** 技能下拉的搜索词（对话总结技能按标题/内容、本地技能按名称/描述过滤）。 */
+const skillQuery = ref("");
+const matchesQuery = (text: string, q: string) => text.toLowerCase().includes(q);
+const visibleDomainSkills = computed(() => {
+  const q = skillQuery.value.trim().toLowerCase();
+  return q
+    ? domainSkills.value.filter(
+        (s) => matchesQuery(s.title, q) || matchesQuery(s.content, q),
+      )
+    : domainSkills.value;
+});
+const visibleLocalSkills = computed(() => {
+  const q = skillQuery.value.trim().toLowerCase();
+  return q
+    ? localSkills.value.filter(
+        (s) => matchesQuery(s.name, q) || matchesQuery(s.description, q),
+      )
+    : localSkills.value;
+});
+/** 下拉里有没有可列出的技能（搜索无结果与「根本没有技能」的空态文案不同）。 */
+const hasAnySkills = computed(() => domainSkills.value.length > 0 || localSkills.value.length > 0);
+/** 技能超过这个数量时，下拉顶部显示搜索框（本地技能库动辄上百个）。 */
+const SKILL_SEARCH_THRESHOLD = 8;
+const showSkillSearch = computed(
+  () => hasAnySkills.value && domainSkills.value.length + localSkills.value.length > SKILL_SEARCH_THRESHOLD,
+);
+/** 下拉收起时清空搜索词：下次打开从头选。 */
+function onSkillDropdownVisible(visible: boolean) {
+  if (!visible) skillQuery.value = "";
+}
+/** 搜索框里按回车：选中过滤结果里的第一项（输入法合成中的回车不算）。 */
+function onSkillSearchEnter(e: KeyboardEvent) {
+  if (e.isComposing) return;
+  const local = visibleLocalSkills.value[0];
+  if (local) {
+    void toggleLocalSkill(local);
+  } else {
+    const saved = visibleDomainSkills.value[0];
+    if (saved) toggleSkill(saved);
+  }
+}
 
 // --- 执行模式图标（面板过窄时选择框只显示图标，title 提示全名） ----------------
 /** 三种执行模式的图标：手动=锁（逐条解锁确认），白名单=钥匙（放行名单内命令），自动=闪电（全自动直通）。 */
@@ -585,14 +637,43 @@ function removeSelectedSkill(id: string) {
   selectedSkills.value = selectedSkills.value.filter((x) => x.id !== id);
 }
 
-/** 技能下拉命令分发：__manage__ 打开管理弹窗，其余按 id 切换勾选。 */
+/** 技能下拉命令分发：__manage__ 打开管理弹窗，`local:` 前缀切换本地技能，其余按 id 切换。 */
 function onSkillCommand(cmd: string) {
   if (cmd === "__manage__") {
     skillManagerVisible.value = true;
     return;
   }
+  if (cmd.startsWith(LOCAL_SKILL_PREFIX)) {
+    const s = localSkills.value.find((x) => `${LOCAL_SKILL_PREFIX}${x.name}` === cmd);
+    if (s) void toggleLocalSkill(s);
+    return;
+  }
   const s = domainSkills.value.find((x) => x.id === cmd);
   if (s) toggleSkill(s);
+}
+
+// --- 本地技能勾选 -----------------------------------------------------------
+/** 勾选 / 取消勾选本地技能：勾选时读取 SKILL.md 正文，之后与对话总结技能走同一条
+ *  注入路径（随问题全量注入系统提示词；agent 模式下其余本地技能只列目录）。 */
+async function toggleLocalSkill(s: LocalSkillInfo) {
+  const id = `${LOCAL_SKILL_PREFIX}${s.name}`;
+  const i = selectedSkills.value.findIndex((x) => x.id === id);
+  if (i >= 0) {
+    selectedSkills.value.splice(i, 1);
+    return;
+  }
+  try {
+    const res = await aiReadLocalSkill(s.name);
+    selectedSkills.value.push({
+      id,
+      title: s.name,
+      content: res.content,
+      domain: props.domain,
+      enabled: true,
+    });
+  } catch (e) {
+    ElMessage.error(`读取技能「${s.name}」失败：${errorMessage(e)}`);
+  }
 }
 
 /** 当前激活模型 key（`${kind}:${model}`）。 */
@@ -1368,12 +1449,13 @@ function buildAttachedDdlSection(): string {
   );
 }
 
-/** 拼接已启用的 skill 段落（注入 system prompt）。无启用 skill 返回空串。
+/** 拼接已启用的 skill 段落（注入 system prompt）。无可用 skill 返回空串。
  *
- * 用户在下拉中显式选择的技能（selectedSkills）总是注入；其余已启用技能：
- * agent 模式只注入目录摘要（借鉴 deepseek-harness 的 tool-skill，技能多了
- * 之后全量注入会持续膨胀上下文，完整正文由模型按需调 load_skill 加载）；
- * 非 agent 模式（无工具可调）全量注入，保证技能内容对模型可见可用。 */
+ * 用户在下拉中显式选择的技能（selectedSkills，含勾选的本地技能）总是注入；其余
+ * 已启用的对话总结技能：agent 模式只注入目录摘要（借鉴 deepseek-harness 的
+ * tool-skill，技能多了之后全量注入会持续膨胀上下文，完整正文由模型按需调
+ * load_skill 加载）；非 agent 模式（无工具可调）全量注入，保证技能内容对模型
+ * 可见可用。未勾选的本地技能只在 agent 模式列目录（见 buildLocalSkillsSection）。 */
 function buildSkillsSection(agent: boolean): string {
   // 显式选择的技能优先（即使全局 enabled=false 也注入——用户手动勾选即意图）。
   const picked = selectedSkills.value.filter((s) => s.domain === props.domain);
@@ -1383,7 +1465,8 @@ function buildSkillsSection(agent: boolean): string {
       s.enabled &&
       !picked.some((p) => p.id === s.id),
   );
-  if (picked.length === 0 && rest.length === 0) return "";
+  const local = agent ? buildLocalSkillsSection() : "";
+  if (picked.length === 0 && rest.length === 0) return local;
   const fullInject = (list: SkillConfig[]) =>
     list.map((s) => `【${s.title}】\n${s.content}`).join("\n\n");
   if (!agent) {
@@ -1412,7 +1495,49 @@ function buildSkillsSection(agent: boolean): string {
         "加载全文；目录摘要已足够理解任务时不必加载，且不要重复加载同一技能。",
     );
   }
+  parts.push(local);
   return parts.join("");
+}
+
+/** 本地技能目录注入提示词的预算（字符数）：超出后其余技能只列名称，
+ *  防止超大的技能库撑爆上下文。 */
+const LOCAL_SKILLS_CATALOG_BUDGET = 40_000;
+
+/** 拼接本地技能目录段落（仅 agent 模式：模型据此用 load_skill 按需加载正文）。
+ *
+ * 每条是「名称：描述」；已勾选的本地技能正文已全量注入，不再重复列出。
+ * 设置页关闭「注入技能目录」时返回空串。 */
+function buildLocalSkillsSection(): string {
+  const catalog = localSkills.value;
+  if (!settings.localSkillsCatalog || catalog.length === 0) return "";
+  const pickedNames = new Set(
+    selectedSkills.value.filter((s) => isLocalSkill(s.id)).map((s) => s.title),
+  );
+  const rest = catalog.filter((s) => !pickedNames.has(s.name));
+  if (rest.length === 0) return "";
+  const entries: string[] = [];
+  const overflow: string[] = [];
+  let used = 0;
+  for (const s of rest) {
+    const entry = `- ${s.name}：${s.description || "（无描述）"}`;
+    if (used + entry.length > LOCAL_SKILLS_CATALOG_BUDGET) {
+      overflow.push(s.name);
+      continue;
+    }
+    used += entry.length;
+    entries.push(entry);
+  }
+  let section =
+    `\n\n=== 本地技能库（共 ${rest.length} 个）===\n` +
+    "任务与下列任一技能的描述相符时，先调用 load_skill 加载它的完整内容（name 与技能名完全一致），" +
+    "再按技能内容执行；只加载与当前任务相关的技能，不要全部加载。\n" +
+    "技能正文里引用的附带文件（如 ./RED_TEAM.md、../shared/SEVERITY_RATING.md、../别的技能/SKILL.md）" +
+    "用 load_skill 的 file 参数按原样传入相对路径即可加载。\n" +
+    entries.join("\n");
+  if (overflow.length > 0) {
+    section += "\n- 以下技能仅有名称（需要时同样用 load_skill 加载）：" + overflow.join("、");
+  }
+  return section;
 }
 
 // --- skill 总结与管理 -----------------------------------------------------
@@ -2752,9 +2877,10 @@ function renderMarkdown(text: string): string {
             :key="s.id"
             closable
             size="small"
+            :type="isLocalSkill(s.id) ? 'info' : 'primary'"
             @close="removeSelectedSkill(s.id)"
           >
-            {{ s.title }}
+            {{ isLocalSkill(s.id) ? `本地 · ${s.title}` : s.title }}
           </el-tag>
           <el-button link size="small" class="attached-clear" @click="selectedSkills = []">
             清空
@@ -2787,31 +2913,71 @@ function renderMarkdown(text: string): string {
             />
             <!-- 输入框内底部工具行：左=技能/模式/执行模式，右=模型选择+发送（同一行） -->
             <div class="composer-inline-bar">
-              <!-- 技能按钮（+）：下拉勾选本域技能，已选的在输入框上方显示（向上弹出） -->
+              <!-- 技能按钮（+）：下拉勾选技能，已选的在输入框上方显示（向上弹出）。
+                   本地技能（设置页配置的技能目录）在前、对话总结技能在后；技能多时带搜索框 -->
               <el-dropdown
                 trigger="click"
                 popper-class="ai-skill-dropdown"
                 placement="top-start"
                 @command="onSkillCommand"
+                @visible-change="onSkillDropdownVisible"
               >
                 <button class="skill-btn" title="选择技能">
                   <el-icon><Plus /></el-icon>
                 </button>
                 <template #dropdown>
                   <el-dropdown-menu>
-                    <el-dropdown-item
-                      v-for="s in domainSkills"
-                      :key="s.id"
-                      :command="s.id"
-                      :title="s.content"
+                    <div v-if="showSkillSearch" class="skill-search">
+                      <el-input
+                        v-model="skillQuery"
+                        size="small"
+                        clearable
+                        placeholder="搜索技能"
+                        :prefix-icon="'Search'"
+                        @keydown.enter.prevent="onSkillSearchEnter"
+                      />
+                    </div>
+                    <template v-if="visibleLocalSkills.length > 0">
+                      <div v-if="domainSkills.length > 0" class="skill-group-title">
+                        本地技能（{{ visibleLocalSkills.length }}）
+                      </div>
+                      <el-dropdown-item
+                        v-for="s in visibleLocalSkills"
+                        :key="`${LOCAL_SKILL_PREFIX}${s.name}`"
+                        :command="`${LOCAL_SKILL_PREFIX}${s.name}`"
+                        :title="s.description ? `${s.name}：${s.description}` : s.name"
+                      >
+                        <span class="skill-item-title">{{ s.name }}</span>
+                        <el-icon v-if="isLocalSkillPicked(s.name)" class="skill-check">
+                          <CircleCheckFilled />
+                        </el-icon>
+                      </el-dropdown-item>
+                    </template>
+                    <template v-if="visibleDomainSkills.length > 0">
+                      <div v-if="localSkills.length > 0" class="skill-group-title">
+                        对话总结技能
+                      </div>
+                      <el-dropdown-item
+                        v-for="s in visibleDomainSkills"
+                        :key="s.id"
+                        :command="s.id"
+                        :title="s.content"
+                      >
+                        <span class="skill-item-title">{{ s.title }}</span>
+                        <el-icon v-if="selectedSkills.some((x) => x.id === s.id)" class="skill-check">
+                          <CircleCheckFilled />
+                        </el-icon>
+                      </el-dropdown-item>
+                    </template>
+                    <div
+                      v-if="visibleLocalSkills.length === 0 && visibleDomainSkills.length === 0"
+                      class="skill-empty"
                     >
-                      <span class="skill-item-title">{{ s.title }}</span>
-                      <el-icon v-if="selectedSkills.some((x) => x.id === s.id)" class="skill-check">
-                        <CircleCheckFilled />
-                      </el-icon>
-                    </el-dropdown-item>
-                    <div v-if="domainSkills.length === 0" class="skill-empty">
-                      暂无技能，可从「总结成技能」生成
+                      {{
+                        hasAnySkills
+                          ? "没有匹配的技能"
+                          : "暂无技能：可从「总结成技能」生成，或到 设置 › AI › 技能 配置本地技能目录"
+                      }}
                     </div>
                     <el-dropdown-item divided command="__manage__">
                       <el-icon><Collection /></el-icon>管理技能
@@ -3234,9 +3400,30 @@ function renderMarkdown(text: string): string {
 :global(.runmode-pop) {
   max-width: 210px;
 }
-/* "/技能"下拉（挂 body，全局样式）：限宽 + 技能名截断 */
+/* "/技能"下拉（挂 body，全局样式）：限宽 + 技能名截断；技能多时限高滚动 */
 :global(.ai-skill-dropdown) {
   max-width: 280px;
+}
+:global(.ai-skill-dropdown .el-dropdown-menu) {
+  max-height: 360px;
+  overflow-y: auto;
+}
+/* 带搜索框时保底宽度（技能少时保持原来的自适应宽度） */
+:global(.ai-skill-dropdown:has(.skill-search)) {
+  min-width: 260px;
+}
+/* 搜索框吸顶（菜单本身是滚动容器） */
+:global(.ai-skill-dropdown .skill-search) {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 6px 10px 4px;
+  background: var(--el-bg-color-overlay);
+}
+:global(.ai-skill-dropdown .skill-group-title) {
+  padding: 6px 20px 2px;
+  font-size: 11px;
+  color: var(--el-text-color-placeholder);
 }
 :global(.ai-skill-dropdown .el-dropdown-menu__item) {
   max-width: 260px;

@@ -23,8 +23,9 @@
 //!   （IronRDP WASM 会话），后端只负责下发与等待回执，详见 [`desktop_tools`]。
 //! - `todo_write`：任务清单记账工具（agent 模式**始终**下发，不受上下文裁剪）。
 //!   整表替换语义，emit `ai:todo` 事件供前端渲染，详见 [`todo_tool`]。
-//! - `load_skill`：按标题加载已启用技能全文（该域存在启用技能时才下发），
-//!   配合 agent 提示词里的技能目录摘要按需取用，详见 [`skill_tool`]。
+//! - `load_skill`：加载一条技能的完整内容——对话总结技能按标题精确匹配，本地
+//!   技能目录（Agent Skills 格式）里的技能按名称加载、附带文件按相对路径加载。
+//!   该域存在可用技能时下发，详见 [`skill_tool`]。
 //!
 //! # 执行流程
 //!
@@ -52,6 +53,7 @@ use serde_json::{json, Value};
 use tauri::AppHandle;
 use tokio::time::timeout;
 
+use crate::ai::local_skills;
 use crate::ai::provider::ImagePart;
 use crate::database::script_split::{next_span, ScanOpts, Span};
 use crate::error::{AppError, AppResult};
@@ -214,8 +216,9 @@ const MAX_FILE_READ_BYTES: usize = 1024 * 1024;
 const MAX_FILE_WRITE_BYTES: usize = 10 * 1024 * 1024;
 /// list_files 单目录最多返回条目数。
 const MAX_LIST_ENTRIES: usize = 200;
-/// load_skill 单条技能内容返回上限（4 KiB）。技能内容由对话总结生成（≤500 字），
-/// 该上限仅作防御（防用户手动编辑出超长内容撑爆上下文）。
+/// load_skill 单条对话总结技能内容返回上限（4 KiB）。技能内容由对话总结生成
+/// （≤500 字），该上限仅作防御（防用户手动编辑出超长内容撑爆上下文）。
+/// 本地技能文件的上限另见 [`local_skills::MAX_FILE_BYTES`]。
 const MAX_SKILL_BYTES: usize = 4 * 1024;
 
 // ===========================================================================
@@ -564,22 +567,34 @@ status 取值：pending（待办）、in_progress（进行中）、completed（�
 
 /// 技能加载工具（借鉴 deepseek-harness `tool-skill`）。
 ///
-/// agent 模式下系统提示词只注入**技能目录摘要**（标题 + 内容开头），模型需要
-/// 完整技能内容时调用本工具按**标题精确匹配**加载。是只读操作，自动放行。
-/// 仅当该助手域存在已启用的技能时由编排层下发。
+/// agent 模式下系统提示词只注入**技能目录摘要**，模型需要完整技能内容时调用本
+/// 工具按需加载。是只读操作，自动放行。仅当该助手域存在已启用的对话总结技能、
+/// 或配置了本地技能目录时由编排层下发。
+///
+/// 两个来源：
+/// - 对话总结技能：按**标题精确匹配**；
+/// - 本地技能目录（Agent Skills 格式）：按**技能名**加载 `SKILL.md`，`file` 参数
+///   取技能的附带文件（路径相对技能目录），见 [`local_skills`]。
 pub fn skill_tool() -> ToolDef {
     ToolDef {
         name: "load_skill".into(),
-        description: "加载一条已启用技能的完整内容。name 必须与系统提示词「可用技能」\
-目录中的标题**完全一致**。仅当你需要该技能的完整步骤/命令细节时才调用；\
-目录摘要已足够理解任务时不必加载。加载后按技能内容执行，不要重复加载同一技能。"
+        description: "加载一条技能的完整内容。name 必须与系统提示词技能目录中的\
+名称**完全一致**（对话总结技能用标题，本地技能用技能名）。仅当你需要该技能的\
+完整步骤/命令细节时调用；目录摘要已足够理解任务时不必加载。加载后按技能内容\
+执行，不要重复加载同一技能。本地技能正文引用的附带文件用 file 参数加载。"
             .into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "name": {
                     "type": "string",
-                    "description": "技能标题（与目录中的标题完全一致）"
+                    "description": "技能名称（与技能目录中的名称完全一致）"
+                },
+                "file": {
+                    "type": "string",
+                    "description": "可选，仅本地技能：技能附带文件的路径，相对该技能的目录，\
+如 RED_TEAM.md、references/x.md。技能正文里以 ./ 或 ../ 开头的相对路径按原样传入\
+（如 ../shared/SEVERITY_RATING.md、../别的技能/SKILL.md）。省略时加载技能主文件 SKILL.md"
                 }
             },
             "required": ["name"]
@@ -914,7 +929,8 @@ pub async fn execute_tool(
         "list_files" => list_files(state, &call.arguments, file_domain),
         // todo_write：纯记账工具，校验后 emit ai:todo 事件（前端按事件流展示清单）。
         "todo_write" => execute_todo_write(app, request_id, &call.arguments),
-        // load_skill：从设置读取技能全文（只读，无副作用）。
+        // load_skill：读取技能全文（对话总结技能来自设置，本地技能来自技能目录；
+        // 只读，无副作用）。
         "load_skill" => execute_load_skill(state, &call.arguments, file_domain),
         // 桌面工具的执行体在**前端**（IronRDP WASM 会话）：编排层不应把它们
         // 送到这里，若到达说明路由有误，给出明确错误而不是静默失败。
@@ -2174,10 +2190,14 @@ fn validate_todo_list(args: &Value) -> Result<Vec<crate::events::AiTodoItem>, St
 // 技能加载工具（load_skill）
 // ===========================================================================
 
-/// load_skill 执行器：从设置按「标题精确匹配」加载技能全文。
+/// load_skill 执行器：加载一条技能的完整内容（只读，无副作用）。
 ///
-/// 技能与前端 settings.json 同源（`ai.skills`，前端保存、后端读取），按请求
-/// 所属 domain + enabled 过滤。只读操作，无副作用。
+/// 两个来源依次查找：
+/// 1. **对话总结技能**：与前端 settings.json 同源（`ai.skills`，前端保存、后端
+///    读取），按「标题精确匹配」，只在该技能所属 domain + enabled 时可用（与前端
+///    目录注入的过滤规则一致）；
+/// 2. **本地技能**：设置页配置的技能目录（Agent Skills 格式），按技能名定位，
+///    可选的 `file` 取技能的附带文件，见 [`local_skills::load`]。
 fn execute_load_skill(state: &AppState, args: &Value, domain: &str) -> ToolResult {
     let name = match args.get("name").and_then(Value::as_str) {
         Some(n) => n.trim(),
@@ -2186,66 +2206,56 @@ fn execute_load_skill(state: &AppState, args: &Value, domain: &str) -> ToolResul
     if name.is_empty() {
         return ToolResult::err("load_skill 的 name 不能为空");
     }
+    let file = args
+        .get("file")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|f| !f.is_empty());
     let settings = match crate::config::settings_load_inner(state) {
         Ok(s) => s,
         Err(e) => return ToolResult::err(format!("读取设置失败: {e}")),
     };
-    // 取该域启用的技能；未启用视为不可用（与前端目录注入的过滤规则一致）。
-    let mut catalog: Vec<crate::config::SkillConfig> = settings
+    // 取该域启用的对话总结技能；未启用视为不可用（与前端目录注入的过滤规则一致）。
+    let catalog: Vec<crate::config::SkillConfig> = settings
         .ai
         .skills
         .into_iter()
         .filter(|s| s.enabled && s.domain == domain)
         .collect();
-    // 标题精确匹配（trim 后比对；找不到返回引导，告诉模型有哪些可用技能）。
-    let skill = catalog
-        .iter()
-        .position(|s| s.title.trim() == name)
-        .map(|idx| catalog.remove(idx))
-        .unwrap_or_else(|| {
-            // 未命中：把可用标题列表附在错误里，帮模型纠正名称。
-            let titles: Vec<String> = catalog.into_iter().map(|s| s.title).collect();
-            if titles.is_empty() {
-                return crate::config::SkillConfig {
-                    id: String::new(),
-                    title: name.to_string(),
-                    content: String::new(),
-                    domain: domain.to_string(),
-                    enabled: false,
-                };
-            }
-            // 哨兵：content 置空 + 错误由下方处理。
-            crate::config::SkillConfig {
-                id: String::new(),
-                title: format!("__not_found__:{}", titles.join(" / ")),
-                content: String::new(),
-                domain: domain.to_string(),
-                enabled: false,
-            }
-        });
-    if skill.title.starts_with("__not_found__") {
-        let titles = skill.title.trim_start_matches("__not_found__:");
-        return ToolResult::err(format!(
-            "没有找到标题为「{name}」的技能。当前可用的技能：{titles}"
-        ));
+    // 标题精确匹配（trim 后比对）。对话总结技能没有附带文件，指定了 file 就只查本地技能。
+    if file.is_none() {
+        if let Some(skill) = catalog.iter().find(|s| s.title.trim() == name) {
+            let (content, cut) = cut_at_char_boundary(&skill.content, MAX_SKILL_BYTES);
+            let content = if cut {
+                format!("{content}…\n[技能内容过长，已截断]")
+            } else {
+                content.to_string()
+            };
+            return ToolResult::ok(format!(
+                "技能「{}」完整内容如下：\n{}",
+                skill.title, content
+            ));
+        }
     }
-    // 防御性截断（技能内容正常 ≤500 字，上限 4 KiB 防手动编辑超长）。
-    let content = if skill.content.len() > MAX_SKILL_BYTES {
-        let cut = skill
-            .content
-            .char_indices()
-            .take_while(|(i, _)| *i <= MAX_SKILL_BYTES)
-            .last()
-            .map(|(i, _)| i)
-            .unwrap_or(MAX_SKILL_BYTES);
-        format!("{}…\n[技能内容过长，已截断]", &skill.content[..cut])
-    } else {
-        skill.content
-    };
-    ToolResult::ok(format!(
-        "技能「{}」完整内容如下：\n{}",
-        skill.title, content
-    ))
+    let local_dir = settings.ai.local_skills_dir.trim();
+    if local_dir.is_empty() {
+        // 未命中：把可用标题列表附在错误里，帮模型纠正名称。
+        let titles: Vec<&str> = catalog.iter().map(|s| s.title.trim()).collect();
+        return match titles.is_empty() {
+            true => ToolResult::err(format!(
+                "没有找到标题为「{name}」的技能，且当前没有可用的技能（未配置本地技能目录）"
+            )),
+            false => ToolResult::err(format!(
+                "没有找到标题为「{name}」的技能。当前可用的技能：{}",
+                titles.join(" / ")
+            )),
+        };
+    }
+    let is_main = file.is_none();
+    match local_skills::load(local_dir, name, file) {
+        Ok((skill, content)) => ToolResult::ok(local_skills::format_loaded(&skill, &content, is_main)),
+        Err(e) => ToolResult::err(format!("加载技能「{name}」失败：{e}")),
+    }
 }
 
 // ===========================================================================
@@ -2272,6 +2282,11 @@ static DANGEROUS_CMD_REGEXES: Lazy<Vec<Regex>> = Lazy::new(|| {
         // sed -i 静默改写文件（-i、-ri、-i.bak 等组合 flag 均命中）。
         // 默认白名单已不含 sed，此正则兜底拦截用户自行加入白名单的场景。
         r"(?i)\bsed\s+-[a-z.]*i[a-z.]*(?:\s|$)",
+        // ss -K / --kill 会终止匹配的连接（root 下）。`ss` 是只读命令，默认白名单
+        // 保留它，写操作形态在这里拦截，任何模式下都要确认。短选项可与其他 flag
+        // 合并（`-tK`、`-Kt`），故按"短选项串里含大写 K"匹配；`-k`（小写）是另一个
+        // 只读选项，不受影响。
+        r"\bss\s+[^;|&\n]*?(?:-[a-zA-Z]*K[a-zA-Z]*\b|--kill\b)",
     ]
     .iter()
     .map(|p| Regex::new(p).unwrap_or_else(|e| panic!("无效正则 {p}: {e}")))
@@ -2989,7 +3004,8 @@ static SENSITIVE_PATH_RE: Lazy<Regex> = Lazy::new(|| {
 ///    → `false`：命令本身只读，但读到的内容是高价值机密。
 /// 3. `ip` 不走前缀匹配：它的子命令位置随全局选项漂移（`ip link show` /
 ///    `ip -br link`），按前缀放行会漏到 `ip -br link set eth0 down`。规则见
-///    [`ip_entry_matches`]。
+///    [`ip_entry_matches`]。包装前缀（`sudo` / `env` / `timeout` …）和绝对路径
+///    形式（`/sbin/ip`）的 `ip` 同样按这条规则走，见 [`is_ip_command`]。
 /// 4. 否则取命令的前缀 token 序列（最多前 3 个 token，覆盖 `systemctl status nginx`、
 ///    `docker ps -a` 这类）逐一与白名单做**前缀匹配**：命令的 trim 后前缀以白名单项开头
 ///    （大小写不敏感，以空格对齐 token 边界）即视为命中。
@@ -3014,7 +3030,7 @@ pub fn is_whitelisted(command: &str, whitelist: &[String]) -> bool {
     //    例：cmd = "systemctl status nginx" → 候选 ["systemctl", "systemctl status", "systemctl status nginx"]
     let lower = cmd.to_ascii_lowercase();
     let tokens: Vec<&str> = lower.split_whitespace().collect();
-    if tokens[0] == "ip" {
+    if is_ip_command(&tokens) {
         return whitelist
             .iter()
             .any(|w| ip_entry_matches(w.trim().to_ascii_lowercase().as_str(), &tokens));
@@ -3047,29 +3063,69 @@ pub fn is_whitelisted(command: &str, whitelist: &[String]) -> bool {
     false
 }
 
+/// 包装类程序（`sudo` / `env` / `timeout` …）：真正的命令在它们后面。
+const COMMAND_WRAPPERS: &[&str] = &[
+    "sudo", "doas", "env", "command", "nohup", "exec", "time", "nice", "ionice", "stdbuf",
+    "setsid", "timeout", "builtin",
+];
+
+/// token 是否就是某个程序名（允许绝对路径形式，如 `/sbin/ip`、`/usr/bin/sudo`）。
+fn token_is(tok: &str, name: &str) -> bool {
+    tok == name || tok.ends_with(&format!("/{name}"))
+}
+
+/// 这条命令（已小写、按空白切好的 token）是不是 `ip`。
+///
+/// 包装之后 `ip` 出现在任意位置都算：包装的选项可能带值（`sudo -u root ip …`），
+/// 逐个解析不可靠；多算（如 `sudo grep ip /etc/hosts`）只会让命令多一次确认，
+/// 不会放行危险操作。
+fn is_ip_command(tokens: &[&str]) -> bool {
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    if token_is(first, "ip") {
+        return true;
+    }
+    COMMAND_WRAPPERS.iter().any(|w| token_is(first, w))
+        && tokens[1..].iter().any(|t| token_is(t, "ip"))
+}
+
+/// 命令是否以包装类程序开头（`sudo` / `env` / `timeout` …，含绝对路径形式）。
+fn has_command_wrapper(lower: &str) -> bool {
+    let Some(first) = lower.split_whitespace().next() else {
+        return false;
+    };
+    COMMAND_WRAPPERS.iter().any(|w| token_is(first, w))
+}
+
 /// `ip` 命令（已小写、按空白切好的 token）与一条白名单 `ip` 条目的匹配规则。
 ///
 /// 历史缺陷（2026-11-26 审查 P1）：`ip` 的子命令位置随全局选项漂移，而前缀匹配
 /// 只比较前 3 个 token——白名单里的 `ip -br link` 恰好 3 个，`ip -br link set eth0
 /// down` 的前缀与之相同，白名单模式下断网命令免确认执行。
 ///
-/// `ip` 条目只在两种形态下命中：
+/// `ip` 条目只在下面几种形态下命中：
 /// - 条目与命令的 token 序列**完全相同**（`ip -br link` 只放行它自己）；
 /// - 条目以只读的 `show` / `list` 子命令结尾，后面可以跟过滤参数
-///   （`ip addr show` 放行 `ip addr show dev eth0`）。
+///   （`ip addr show` 放行 `ip addr show dev eth0`）；
+/// - 条目本身没带子命令（默认表里的 `ip -br addr` / `ip -br link`），而命令紧跟着
+///   `show` / `list`，或 `up` 这种纯过滤操作数（`ip -br link up`）——同样只读。
+///   条目后面跟的是 `set` / `add` /`del` 等写操作时不命中。
 ///
-/// 条目不以 show / list 结尾时，命令一旦多出 token 就不再命中；第 4 步的"条目是
-/// 命令前缀"也不适用于 `ip`。
+/// 条目必须也是 `ip` 命令（含 `sudo ip …` 这类带包装的条目），按**整条** token
+/// 比较；第 4 步的"条目是命令前缀"也不适用于 `ip`。
 fn ip_entry_matches(entry_lower: &str, tokens: &[&str]) -> bool {
     let entry_tokens: Vec<&str> = entry_lower.split_whitespace().collect();
-    if entry_tokens.first() != Some(&"ip") || entry_tokens.len() > tokens.len() {
+    let n = entry_tokens.len();
+    if !is_ip_command(&entry_tokens) || n > tokens.len() {
         return false;
     }
-    if tokens[..entry_tokens.len()] != entry_tokens[..] {
+    if tokens[..n] != entry_tokens[..] {
         return false;
     }
-    entry_tokens.len() == tokens.len()
+    n == tokens.len()
         || matches!(entry_tokens.last().copied(), Some("show" | "list"))
+        || matches!(tokens.get(n).copied(), Some("show" | "list" | "up"))
 }
 
 /// 计算「加白名单」应写入的条目（收窄后的命令前缀）。
@@ -3118,8 +3174,14 @@ pub fn whitelist_prefix_for(command: &str) -> Result<String, String> {
         ));
     }
     // `ip` 条目是整条匹配（见 [`ip_entry_matches`]）：只写前 3 个 token 的话，
-    // 4 个 token 以上的原命令并不会命中，"已加入"就成了假承诺。
-    let take = if program == "ip" {
+    // 更长的原命令并不会命中，"已加入"就成了假承诺。
+    //
+    // 带包装前缀（`sudo` / `env` / `timeout` …）的命令同样整条写入：包装的选项
+    // 可能带值（`sudo -u root systemctl restart nginx`），前 3 个 token 还没走到
+    // 真正的命令——只写它们等于把该身份下的任意命令都放行了。
+    let lower: Vec<String> = tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
+    let lower_refs: Vec<&str> = lower.iter().map(String::as_str).collect();
+    let take = if is_ip_command(&lower_refs) || has_command_wrapper(&lower.join(" ")) {
         tokens.len()
     } else {
         tokens.len().min(3)
@@ -3205,7 +3267,16 @@ pub fn describe_call(name: &str, arguments: &Value) -> String {
         }
         "load_skill" => {
             let name = arguments.get("name").and_then(Value::as_str).unwrap_or("?");
-            format!("加载技能: {name}")
+            let file = arguments
+                .get("file")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|f| !f.is_empty())
+                .map(|f| f.strip_prefix("./").unwrap_or(f));
+            match file {
+                Some(file) => format!("加载技能文件: {name}/{file}"),
+                None => format!("加载技能: {name}"),
+            }
         }
         "ask_user_question" => {
             let n = arguments
@@ -3823,6 +3894,95 @@ mod tests {
         assert!(!is_whitelisted("ip -br link set eth1 down", &[p]));
     }
 
+    /// 条目本身没带子命令（默认表的 `ip -br addr` / `ip -br link`）：后面跟只读的
+    /// show / list / 过滤操作数时照常放行，不能因为收紧把常用的只读形态误伤。
+    #[test]
+    fn whitelist_ip_default_entries_still_allow_readonly_forms() {
+        let wl = crate::config::default_command_whitelist();
+        for cmd in [
+            "ip -br addr show",
+            "ip -br addr show dev eth0",
+            "ip -br link show eth0",
+            "ip -br link up",
+            "ip -br addr",
+            "ip addr show",
+        ] {
+            assert!(is_whitelisted(cmd, &wl), "只读形态应免确认: {cmd}");
+        }
+        for cmd in [
+            "ip -br addr add 10.0.0.1/24 dev eth0",
+            "ip -br addr del 10.0.0.1/24 dev eth0",
+            "ip -br link set eth0 down",
+            "ip -br link down eth0",
+        ] {
+            assert!(!is_whitelisted(cmd, &wl), "写操作不应放行: {cmd}");
+        }
+    }
+
+    /// 包装前缀与绝对路径形式的 `ip` 走同一条规则，否则前缀匹配会把漏洞重新打开。
+    ///
+    /// 历史缺陷（2026-11-26 复查）：只认首 token 为 `ip`，`sudo ip -br link` 经
+    /// 「加白名单」收窄成 `sudo ip -br`，此后 `sudo ip -br link set eth0 down`
+    /// 照旧按前缀放行；`/sbin/ip -br link …` 则直接落回普通前缀匹配。
+    #[test]
+    fn whitelist_ip_rule_covers_wrapped_and_absolute_forms() {
+        // 「加白名单」：包装过的 ip 命令整条写入，不会只留下前 3 个 token。
+        assert_eq!(
+            whitelist_prefix_for("sudo ip -br link").unwrap(),
+            "sudo ip -br link"
+        );
+        assert_eq!(
+            whitelist_prefix_for("/sbin/ip -br link set eth0 down").unwrap(),
+            "/sbin/ip -br link set eth0 down"
+        );
+        // 绝对路径：默认表的 `ip -br link` 不能放行它的写操作。
+        let wl = crate::config::default_command_whitelist();
+        assert!(!is_whitelisted(
+            "/sbin/ip -br link set eth0 down",
+            &wl
+        ));
+        assert!(!is_whitelisted("/usr/sbin/ip -br addr add 10.0.0.1/24 dev eth0", &wl));
+        // 包装过：即使有人手工写了一条过宽的 `sudo ip -br`，也不能按前缀放行。
+        let broad: Vec<String> = vec!["sudo ip -br".into(), "timeout 60 ip".into()];
+        for cmd in [
+            "sudo ip -br link set eth0 down",
+            "sudo -u root ip -br link set eth0 down",
+            "timeout 60 ip -br link set eth0 down",
+        ] {
+            assert!(!is_whitelisted(cmd, &broad), "包装后的 ip 不应放行: {cmd}");
+        }
+        // 完全相同 / 只读后缀仍然放行。
+        let exact: Vec<String> = vec![
+            "sudo ip -br link".into(),
+            "sudo ip -br addr show".into(),
+        ];
+        assert!(is_whitelisted("sudo ip -br link", &exact));
+        assert!(is_whitelisted("sudo ip -br addr show dev eth0", &exact));
+    }
+
+    /// 带包装前缀的命令「加白名单」时整条写入：前 3 个 token 可能还没走到真正的
+    /// 命令（`sudo -u root …`），只写它们等于放行该身份下的任意命令。
+    #[test]
+    fn whitelist_prefix_keeps_wrapped_commands_whole() {
+        assert_eq!(
+            whitelist_prefix_for("sudo -u root systemctl restart nginx").unwrap(),
+            "sudo -u root systemctl restart nginx"
+        );
+        assert_eq!(
+            whitelist_prefix_for("sudo systemctl restart nginx").unwrap(),
+            "sudo systemctl restart nginx"
+        );
+        // 不带包装的命令仍按前 3 个 token 收窄。
+        assert_eq!(
+            whitelist_prefix_for("systemctl restart nginx").unwrap(),
+            "systemctl restart nginx"
+        );
+        // 整条写入的条目只命中它自己（及在它后面追加参数的命令）。
+        let p = whitelist_prefix_for("sudo systemctl restart nginx").unwrap();
+        assert!(is_whitelisted("sudo systemctl restart nginx", std::slice::from_ref(&p)));
+        assert!(!is_whitelisted("sudo systemctl reboot", &[p]));
+    }
+
     /// 敏感路径：只读命令也不能借白名单把凭据读进上下文。
     #[test]
     fn whitelist_rejects_sensitive_paths() {
@@ -3917,6 +4077,29 @@ mod tests {
             None
         ));
         assert!(is_dangerous("bastion_session_exec", &arg("mkfs.ext4 /dev/sda"), None));
+    }
+
+    /// `ss -K` / `--kill` 会终止连接：`ss` 留在默认白名单里（只读用法很常见），
+    /// 写操作形态必须判为危险——白名单模式下仍要人工确认。
+    #[test]
+    fn dangerous_detects_ss_kill() {
+        let arg = |cmd: &str| serde_json::json!({ "command": cmd });
+        let d = |cmd: &str| is_dangerous("exec_ssh", &arg(cmd), None);
+        for cmd in [
+            "ss -K",
+            "ss -K dport = 443",
+            "ss --kill state established",
+            // 短选项可以合并写。
+            "ss -tK",
+            "ss -Kt sport = :80",
+            "sudo ss -K dst 10.0.0.1",
+        ] {
+            assert!(d(cmd), "未识别: {cmd}");
+        }
+        // 只读用法不误判：小写 -k 是另一个只读选项。
+        for cmd in ["ss -tulnp", "ss -tanp", "ss -s", "ss -lntup", "ss -k", "ss -t -l"] {
+            assert!(!d(cmd), "误判: {cmd}");
+        }
     }
 
     /// 存量配置迁移：旧版默认白名单里的不安全条目被移除，用户自加条目保留。
@@ -4174,6 +4357,9 @@ mod tests {
         assert_eq!(describe_call("todo_write", &todo), "更新任务清单（1 项）");
         let skill = serde_json::json!({ "name": "磁盘清理" });
         assert_eq!(describe_call("load_skill", &skill), "加载技能: 磁盘清理");
+        // 本地技能的附带文件：显示成「技能名/相对路径」。
+        let skill_file = serde_json::json!({ "name": "hack", "file": "./RED_TEAM.md" });
+        assert_eq!(describe_call("load_skill", &skill_file), "加载技能文件: hack/RED_TEAM.md");
         // is_dangerous：记账/加载工具恒为安全。
         assert!(!is_dangerous("todo_write", &todo, None));
         assert!(!is_dangerous("load_skill", &skill, None));

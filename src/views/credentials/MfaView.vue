@@ -139,6 +139,10 @@ function startTick() {
     nowSec.value = Math.floor(Date.now() / 1000);
     // 任一条目过期则刷新全部（简单起见）。
     const anyExpired = entries.value.some((e) => {
+      // 冷却中的失败条目不算：否则它每秒都算"过期"，带着整张表每秒重新生成一遍。
+      // 冷却期一到它自然又算过期，由这里触发重试。
+      const lastFail = failedAt.value.get(e.id);
+      if (lastFail && Date.now() - lastFail < RETRY_BACKOFF_MS) return false;
       const c = codes.value.get(e.id);
       return !c || remainingOf(c) <= 0;
     });

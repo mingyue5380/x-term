@@ -4,8 +4,9 @@
 // - SSH MCP（kind="ssh"）：对外暴露 exec_ssh + 文件工具，绑定到一个 SSH 会话。
 // - DB MCP（kind="db"）：对外暴露 exec_sql，绑定到一个 DB profile。
 // - File MCP（kind="file"）：对外暴露 list_files/upload_file/download_file，
-//   绑定到一个 S3 文件账号（仅 bound 模式）。
+//   绑定到一个文件账号（S3 / FTP / FTPS / SMB / NFS，仅 bound 模式）。
 // 三者各自独立启停、监听地址/端口/token/绑定资源。配置持久化在 mcp.json。
+// 各实例另可开放本地技能库（exposeSkills，见 McpInstanceConfig）。
 
 import { invoke } from "@tauri-apps/api/core";
 
@@ -44,7 +45,8 @@ export interface McpInstanceConfig {
    * | "multi"（多机模式，仅 SSH：勾选一组机器，由外部 AI 按工具参数 target 自选目标）
    * | "bastion"（堡垒机模式，仅 SSH：绑定堡垒机会话配置，以「会话」为单位按需
    *   进出资产主机——bastion_list_hosts / bastion_create_session / bastion_session_exec
-   *   / bastion_upload_file / bastion_close_session / bastion_list_sessions）。
+   *   / bastion_upload_file / bastion_download_file / bastion_close_session
+   *   / bastion_list_sessions）。
    * client 模式下调用方需在工具参数中传 host/port/username/password，
    * 凭据仅本次调用有效、不存储不落日志。
    */
@@ -78,6 +80,13 @@ export interface McpInstanceConfig {
    * 期间新请求复用该连接、不重复要求 MFA；0 = 不保持（最后一个会话关闭即断开）。默认 30。
    */
   baseIdleMinutes: number;
+  /**
+   * 是否把本地技能库（「设置 › AI › 技能」配置的技能目录，与 AI 助手共用）开放给
+   * 连接本实例的外部 MCP 客户端：list_skills / load_skill 工具、技能资源
+   * （xterm://skill/<技能名>[/<附带文件>]）与提示词（每条技能一条斜杠命令）。
+   * 只读、受技能目录沙箱约束、无需人工确认。保存后即时生效，无需重启。默认 true。
+   */
+  exposeSkills: boolean;
 }
 
 /** MCP 服务端运行状态。 */
@@ -181,4 +190,47 @@ export interface McpLogContent {
 /** 读取指定 kind 的最新日志文件尾部内容（日志面板轮询用）。 */
 export function mcpLog(kind: McpKind, maxLines?: number): Promise<McpLogContent> {
   return invoke<McpLogContent>("mcp_log", { kind, maxLines });
+}
+
+// ---------------------------------------------------------------------------
+// 终端标签页绑定模式的上传 / 下载（经 ZMODEM：rz / sz）
+//
+// 后端先登记一个带本地路径的请求，再往终端里写 sz / rz；终端的 ZMODEM 逻辑
+// （useZmodemTransfer）在检测到会话时认领它，结束后回报结果。
+// ---------------------------------------------------------------------------
+
+/** MCP 为某个终端登记的 ZMODEM 传输请求。 */
+export interface McpZmodemClaim {
+  requestId: string;
+  /** 下载的保存路径 / 上传的本地文件路径。 */
+  localPath: string;
+  /** 上传时报价给远端的文件名（remotePath 的 basename）；下载时为空。 */
+  remoteName?: string | null;
+}
+
+/** ZMODEM 传输的最终结果（回报给后端，由它返回给 MCP 客户端）。 */
+export interface McpZmodemOutcome {
+  ok: boolean;
+  message: string;
+  bytes?: number;
+  /** 实际落盘的本地路径（下载时）。 */
+  path?: string;
+}
+
+/** 终端上检测到 ZMODEM 会话时调用：认领 MCP 为该终端登记的传输请求。
+ *  direction：远端 sz 为 "download"，远端 rz 为 "upload"。
+ *  没有匹配的请求（用户自己敲的 rz / sz）返回 null。 */
+export function mcpZmodemTake(
+  instanceId: string,
+  direction: "download" | "upload",
+): Promise<McpZmodemClaim | null> {
+  return invoke<McpZmodemClaim | null>("mcp_zmodem_take", { instanceId, direction });
+}
+
+/** 回报 MCP 发起的 ZMODEM 传输：不带 outcome 表示已开始传输，否则是最终结果。 */
+export function mcpZmodemReport(
+  requestId: string,
+  outcome?: McpZmodemOutcome,
+): Promise<boolean> {
+  return invoke<boolean>("mcp_zmodem_report", { requestId, outcome });
 }

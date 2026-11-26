@@ -9,7 +9,8 @@ import type { McpKind, McpInstanceConfig, McpServerStatus, McpApprovalRequest } 
  * 三个独立 MCP 实例：
  * - SSH MCP（ssh）：对外暴露 exec_ssh + 文件工具，绑定一个 SSH 会话。
  * - DB MCP（db）：对外暴露 exec_sql，绑定一个 DB profile。
- * - File MCP（file）：对外暴露 list_files/upload_file/download_file，绑定一个 S3 文件账号。
+ * - File MCP（file）：对外暴露 list_files/upload_file/download_file，绑定一个文件账号
+ *   （S3 / FTP / FTPS / SMB / NFS）。
  * 各自独立配置（host/port/token/resourceId）与运行状态。
  *
  * 待确认请求队列（pendingApprovals）由全局浮层 McpApprovalToast 呈现——外部客户端
@@ -56,6 +57,8 @@ export const useMcpStore = defineStore("mcp", () => {
       postLoginCommand: undefined,
       // 堡垒机模式：基础连接（MFA 一次的那条）空闲保持 30 分钟（0 = 不保持）。
       baseIdleMinutes: 30,
+      // 对外开放本地技能库（技能目录在「设置 › AI › 技能」配置）。
+      exposeSkills: true,
     };
   }
 

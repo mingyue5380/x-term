@@ -66,6 +66,29 @@ export interface FileAccount {
 }
 
 // ---------------------------------------------------------------------------
+// 展示辅助（文件页目标树 / MCP 绑定列表共用）
+// ---------------------------------------------------------------------------
+
+/** 协议的展示名：S3 / FTP / FTPS / SMB / NFS。 */
+export function fileBackendLabel(kind: FileBackendKind): string {
+  return kind.toUpperCase();
+}
+
+/** 账号的目标信息：S3 的 bucket（缺省用 endpoint）、SMB 的共享名、NFS 的导出路径、FTP 的主机。 */
+export function fileAccountDetail(a: FileAccount): string {
+  if (a.kind === "s3") return a.bucket || a.endpoint;
+  if (a.kind === "smb" || a.kind === "nfs") return a.bucket;
+  return a.host;
+}
+
+/** 账号的展示文案：名称 + 协议 + 目标，如「备份桶 (S3 · my-bucket)」。 */
+export function fileAccountLabel(a: FileAccount): string {
+  const protocol = fileBackendLabel(a.kind);
+  const detail = fileAccountDetail(a);
+  return detail ? `${a.name} (${protocol} · ${detail})` : `${a.name} (${protocol})`;
+}
+
+// ---------------------------------------------------------------------------
 // 账号 CRUD
 // ---------------------------------------------------------------------------
 

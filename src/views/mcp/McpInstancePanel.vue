@@ -4,10 +4,10 @@
   作为 McpView 的三个 Tab 共用组件，按 kind 区分：
   - kind="ssh"：对外暴露 exec_ssh + 文件工具，绑定一个 SSH 会话。
   - kind="db"：对外暴露 exec_sql，绑定一个 DB profile。
-  - kind="file"：对外暴露 list_files/upload_file/download_file，绑定一个 S3 文件账号（仅 bound 模式）。
+  - kind="file"：对外暴露 list_files/upload_file/download_file，绑定一个文件账号（S3 / FTP / FTPS / SMB / NFS，仅 bound 模式）。
 
   资源模式（resourceMode）：
-  - "bound"（默认）：绑定资源为 SSH 会话 / DB profile / S3 文件账号，工具只传 command/sql/path 等。
+  - "bound"（默认）：绑定资源为 SSH 会话 / DB profile / 文件账号，工具只传 command/sql/path 等。
   - "client"（客户端直连）：免绑定实例，调用方在工具参数中传
     host/port/username/password，凭据即用即弃、不存储不落日志。
     （File MCP 不支持 client 模式）
@@ -33,8 +33,9 @@ import StatusDot from "@/components/StatusDot.vue";
 import { useMcpStore } from "@/stores/mcp";
 import { useSessionsStore } from "@/stores/sessions";
 import { useTerminalsStore } from "@/stores/terminals";
+import { useSettingsStore } from "@/stores/settings";
 import { dbListProfiles, dbConnect, dbListDatabases, dbDisconnect } from "@/api/db";
-import { fileAccountList } from "@/api/fileBackend";
+import { fileAccountLabel, fileAccountList } from "@/api/fileBackend";
 import type { FileAccount } from "@/api/fileBackend";
 import type { McpBoundSource, McpInstanceConfig, McpKind } from "@/api/mcp";
 import type { DbProfile, Session } from "@/api/types";
@@ -45,7 +46,7 @@ const mcp = useMcpStore();
 const sessions = useSessionsStore();
 const terminalsStore = useTerminalsStore();
 
-/** 该 kind 的可用资源列表（ssh→SSH 会话；db→DB profile；file→S3 文件账号）。 */
+/** 该 kind 的可用资源列表（ssh→SSH 会话；db→DB profile；file→文件账号）。 */
 const sshSessions = ref<Session[]>([]);
 const dbProfiles = ref<DbProfile[]>([]);
 const fileAccounts = ref<FileAccount[]>([]);
@@ -62,7 +63,7 @@ const title = computed(() => (isSsh.value ? "SSH MCP" : isFile.value ? "File MCP
 const toolHint = computed(() => {
   if (isFile.value) {
     return "对外暴露 list_files(path) / upload_file(localPath, remotePath) / download_file(remotePath, localPath)，\
-目标即下方绑定的 S3 文件账号。File MCP 仅支持绑定模式。";
+目标即下方绑定的文件账号（S3 / FTP / FTPS / SMB / NFS）。File MCP 仅支持绑定模式。";
   }
   if (clientMode.value) {
     return isSsh.value
@@ -72,6 +73,7 @@ const toolHint = computed(() => {
   if (bastionMode.value) {
     return "对外暴露 bastion_list_hosts（只读，列资产菜单）/ bastion_create_session(host)（进入目标主机，返回 sessionId）\
 / bastion_session_exec(sessionId, command) / bastion_upload_file(sessionId, localPath, remotePath)（经会话 shell 上传本地文件到目标主机）\
+/ bastion_download_file(sessionId, remotePath, localPath)（经会话 shell 把目标主机上的文件下载到本地）\
 / bastion_close_session / bastion_list_sessions（只读）。\
 AI 经下方绑定的堡垒机（SSH 会话配置）按需进出资产主机：所有主机会话复用同一条已认证连接，\
 动态口令/MFA 仅在首次建立连接时输入一次；若配置了登录后命令会先执行它。会话空闲自动回收。";
@@ -83,7 +85,9 @@ AI 经下方绑定的堡垒机（SSH 会话配置）按需进出资产主机：�
   }
   if (terminalBound.value) {
     return "对外暴露 exec_ssh(command)：命令写入下方绑定的终端标签页执行（支持 A→B→C 跳板嵌套，\
-命令在终端当前所在的远端主机上执行，用户可实时看到执行过程）。";
+命令在终端当前所在的远端主机上执行，用户可实时看到执行过程）。\
+upload_file / download_file：经 ZMODEM（rz / sz）在该终端当前所在的主机上传下载文件，\
+要求该主机安装 lrzsz；传输期间终端标签页须保持打开。";
   }
   return isSsh.value
     ? "对外暴露 exec_ssh(command)，目标服务器即下方绑定的 SSH 会话。"
@@ -230,6 +234,22 @@ const logHint =
   "每次调用的时间、命令与结果写入本地日志文件（位于应用数据目录 mcp-logs/，含 SQL 与耗时）。\
 开启后每次启动服务生成一个日志文件，重启服务后生效。";
 
+/** 「暴露本地技能」用的技能库状态：技能目录在「设置 › AI › 技能」配置，所有 MCP 实例共用。 */
+const settings = useSettingsStore();
+const skillsState = computed(() => {
+  if (!settings.localSkillsDir) return "尚未配置技能目录（配置后本服务自动带上技能）";
+  if (settings.localSkillsError) return "技能目录不可用";
+  return `当前技能库共 ${settings.localSkills.length} 个技能`;
+});
+const skillsHint = computed(
+  () =>
+    "把「设置 › AI › 技能」里配置的本地技能库（Agent Skills 格式，与内置 AI 助手共用）开放给连接本服务的外部 MCP 客户端：\
+list_skills / load_skill 两个只读工具（模型自主按需加载，含技能的附带文件）、技能资源（xterm://skill/<技能名>）、\
+以及每条技能一个提示词（支持提示词的客户端里显示为斜杠命令）。\
+读取受技能目录沙箱约束、无需人工确认，照常进执行日志与审计；监听在对外地址时，持 token 的客户端都能读到技能目录里的文本文件。\
+保存后即时生效（客户端需重新拉取工具列表）。" + skillsState.value + "。",
+);
+
 /** 已打开的终端标签页（含断开的，断开的禁选；连接中的无 instanceId 不列出）。 */
 const terminalOptions = computed(() =>
   terminalsStore.tabs
@@ -355,10 +375,10 @@ async function loadResources() {
     );
   } else if (isFile.value) {
     try {
-      // File MCP 目前只支持 S3 账号；FTP/FTPS/SMB/NFS 账号只在文件传输页使用。
-      fileAccounts.value = (await fileAccountList()).filter((a) => a.kind === "s3");
+      // 各协议账号都可作为 File MCP 的目标（后端按账号类型建立连接）。
+      fileAccounts.value = await fileAccountList();
     } catch (e) {
-      ElMessage.error("加载 S3 文件账号列表失败：" + String(e));
+      ElMessage.error("加载文件账号列表失败：" + String(e));
     }
   } else {
     try {
@@ -562,6 +582,20 @@ async function saveRunMode() {
   }
 }
 
+/** 「暴露本地技能」开关：保存配置（后端立即生效，无需重启）。 */
+async function saveExposeSkills() {
+  try {
+    await mcp.saveConfig(props.kind);
+    lastSaved = { ...config.value };
+    ElMessage.success(
+      config.value.exposeSkills ? "已开放本地技能（即时生效）" : "已关闭本地技能（即时生效）",
+    );
+  } catch (e) {
+    rollbackConfig();
+    ElMessage.error("保存失败：" + String(e));
+  }
+}
+
 async function start() {
   // 多机模式：勾选集合非空即可（无单选 resourceId）。
   if (multiMode.value) {
@@ -574,11 +608,11 @@ async function start() {
       ? "终端标签页"
       : bastionMode.value
         ? "堡垒机会话配置"
-        : isSsh.value
-          ? "SSH 会话"
-          : isFile.value
-            ? "S3 文件账号"
-            : "数据库连接";
+          : isSsh.value
+            ? "SSH 会话"
+            : isFile.value
+              ? "文件账号"
+              : "数据库连接";
     ElMessage.warning(`请先选择一个${resName}，或选择「客户端直连」模式`);
     return;
   }
@@ -721,14 +755,14 @@ onMounted(async () => {
                 : isSsh
                   ? "SSH 会话"
                   : isFile
-                    ? "S3 文件账号"
+                    ? "文件账号"
                     : "数据库连接"
           }}
           <span class="required">*</span>
         </label>
         <el-select
           v-model="config.resourceId"
-          :placeholder="`选择${terminalBound ? '一个已打开的终端标签页' : bastionMode ? '一个堡垒机会话配置（即堡垒机服务器的 SSH 会话）' : isSsh ? '一个 SSH 会话' : isFile ? '一个 S3 文件账号' : '一个数据库连接'}`"
+          :placeholder="`选择${terminalBound ? '一个已打开的终端标签页' : bastionMode ? '一个堡垒机会话配置（即堡垒机服务器的 SSH 会话）' : isSsh ? '一个 SSH 会话' : isFile ? '一个文件账号' : '一个数据库连接'}`"
           filterable
           class="field-control"
           :disabled="!hasResources"
@@ -757,7 +791,7 @@ onMounted(async () => {
             <el-option
               v-for="a in fileAccounts"
               :key="a.id"
-              :label="`${a.name} (${a.bucket || a.endpoint})`"
+              :label="fileAccountLabel(a)"
               :value="a.id"
             />
           </template>
@@ -843,7 +877,7 @@ onMounted(async () => {
         <span>{{
           terminalBound
             ? "暂无已打开的 SSH 终端，请先在终端页打开一个终端（可嵌套登录后绑定该终端）"
-            : `暂无可用${isSsh ? "SSH 会话" : isFile ? "S3 文件账号" : "数据库连接"}，请先在对应页面创建${isFile ? "" : "，或选择「客户端直连」模式"}`
+            : `暂无可用${isSsh ? "SSH 会话" : isFile ? "文件账号" : "数据库连接"}，请先在对应页面创建${isFile ? "" : "，或选择「客户端直连」模式"}`
         }}</span>
       </div>
 
@@ -984,6 +1018,18 @@ onMounted(async () => {
           </div>
         </div>
         <el-switch v-model="config.enableLog" @change="onFieldChange" />
+      </div>
+
+      <!-- 暴露本地技能：把「设置 › AI › 技能」配置的技能库开放给外部 MCP 客户端
+           （list_skills / load_skill 工具 + 资源 + 提示词）。保存即生效，无需重启 -->
+      <div class="switch-row">
+        <div class="switch-info">
+          <div class="switch-title">
+            暴露本地技能
+            <HelpTip :content="skillsHint" />
+          </div>
+        </div>
+        <el-switch v-model="config.exposeSkills" @change="saveExposeSkills" />
       </div>
     </div>
 

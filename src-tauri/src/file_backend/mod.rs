@@ -332,6 +332,31 @@ pub(crate) struct StagedDownload {
 }
 
 impl StagedDownload {
+    /// 在目标旁新建临时文件，返回它的写句柄。
+    ///
+    /// 数据由调用方自己往句柄里写（如堡垒机下载的分块写入）；
+    /// [`download_to_temp`] 内部也用它。
+    pub(crate) async fn create(target: &Path) -> AppResult<(tokio::fs::File, Self)> {
+        let part_path = part_path_of(target);
+        let file = tokio::fs::File::create(&part_path).await.map_err(|e| {
+            AppError::Io(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "无法创建临时文件 `{}`: {}（请检查目标目录是否有写入权限）",
+                    part_path.display(),
+                    e
+                ),
+            ))
+        })?;
+        Ok((
+            file,
+            StagedDownload {
+                part_path,
+                target: target.to_path_buf(),
+            },
+        ))
+    }
+
     /// 把临时文件改名到目标。失败则删掉临时文件并报错（Windows 上常见原因是
     /// 目标被其他程序占用）。
     pub(crate) async fn commit(self) -> AppResult<()> {
@@ -374,17 +399,7 @@ pub(crate) async fn download_to_temp(
     use std::sync::atomic::Ordering;
     use tokio::io::AsyncWriteExt;
 
-    let part_path = part_path_of(local_path);
-    let mut file = tokio::fs::File::create(&part_path).await.map_err(|e| {
-        AppError::Io(std::io::Error::new(
-            e.kind(),
-            format!(
-                "无法创建临时文件 `{}`: {}（请检查目标目录是否有写入权限）",
-                part_path.display(),
-                e
-            ),
-        ))
-    })?;
+    let (mut file, staged) = StagedDownload::create(local_path).await?;
 
     let written: AppResult<bool> = async {
         let mut transferred: u64 = 0;
@@ -417,18 +432,10 @@ pub(crate) async fn download_to_temp(
     drop(file);
 
     match written {
-        Ok(true) => Ok(Downloaded::Staged(StagedDownload {
-            part_path,
-            target: local_path.to_path_buf(),
-        })),
-        // 取消或出错：删掉临时文件，目标保持原样。
-        outcome => {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            match outcome {
-                Err(e) => Err(e),
-                _ => Ok(Downloaded::Cancelled),
-            }
-        }
+        Ok(true) => Ok(Downloaded::Staged(staged)),
+        // 取消或出错：`staged` 在这里被丢弃，临时文件随之删除，目标保持原样。
+        Err(e) => Err(e),
+        _ => Ok(Downloaded::Cancelled),
     }
 }
 

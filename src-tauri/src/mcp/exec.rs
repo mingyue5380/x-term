@@ -9,12 +9,16 @@
 //! - [`list_ssh_sessions_view`] / [`list_db_profiles_view`]：只读元数据视图。
 //! - [`list_files_by_id`] / [`upload_file_by_id`] / [`download_file_by_id`]：基于
 //!   SFTP 的文件级运维工具（MCP 绑定模式）；`*_direct` 为客户端直连模式。
+//! - [`list_files_by_account`] / [`upload_file_by_account`] /
+//!   [`download_file_by_account`]：File MCP，基于绑定的文件账号
+//!   （S3 / FTP / FTPS / SMB / NFS，仅绑定模式）。
 //! - [`exec_ssh_terminal`]：**终端标签页绑定**模式 —— 命令写入用户已打开的终端
 //!   PTY 执行（支持 A→B→C 跳板嵌套场景，命令在终端当前所在的远端主机上执行）。
 //!
 //! 注意 `resolve_credential` / `fetch_db_password` 都是同步的且需要短生命 DB
 //! 连接，本模块在调用前集中获取连接、解析凭据后立即释放，不在 `.await` 间持有。
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,17 +27,17 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::time::timeout;
 
+use crate::commands::file_backend::create_backend;
 use crate::database::mysql;
 use crate::database::postgres;
 use crate::database::profiles::{list_db_profiles, DbProfile};
 use crate::database::DbConnHandle;
 use crate::error::{AppError, AppResult};
-use crate::file_backend::s3::{S3Backend, S3Config};
 use crate::file_backend::FileBackend;
 use crate::ssh::client::AuthMethod;
 use crate::ssh::sftp::open_sftp;
 use crate::state::{AppState, TerminalSession};
-use crate::storage::file_accounts_repo::{fetch_s3_credential, get_file_account, FileAccount};
+use crate::storage::file_accounts_repo::{get_file_account, FileAccount};
 use crate::storage::sessions_repo::{get_session, list_sessions, Session};
 
 /// exec_ssh 默认单命令执行超时（秒）。工具参数 timeoutSeconds 可覆盖。
@@ -42,6 +46,8 @@ pub const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 30;
 pub const MAX_EXEC_TIMEOUT_SECS: u64 = 300;
 /// SFTP 文件操作超时（5 分钟）。文件传输比单条命令耗时，给较大余量。
 const SFTP_OP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// File MCP 收尾（FTP 的 QUIT / SMB 断开共享 / NFS UMOUNT）的等待上限。
+const FILE_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// SQL 执行超时（120 秒）。
 ///
 /// 必须加：`exec_sql` 持有 `call_slots` 并发许可（16 个），一条挂死语句
@@ -1318,13 +1324,13 @@ pub async fn list_files_direct(
         .map_err(|e| AppError::Storage(format!("序列化目录列表失败: {}", e)))
 }
 
-/// 下载到本机前的写入路径安全校验。
+/// 下载到本机前的写入路径安全校验（File MCP 与堡垒机下载共用）。
 ///
 /// MCP 文件传输的 `localPath` **有意不做目录沙箱**（功能刚需：外部客户端要把
 /// 本机任意文件上传到 S3/SFTP，或把远端文件拉到本机任意位置），安全边界由
 /// "强制人工确认"承担。但下载方向额外禁止写入 X-Term 自身的配置/数据目录
 /// （settings.json、master.key、known_hosts 等所在），防止覆盖应用自身文件。
-fn ensure_local_write_allowed(state: &AppState, local: &Path) -> AppResult<()> {
+pub(crate) fn ensure_local_write_allowed(state: &AppState, local: &Path) -> AppResult<()> {
     // 调用方已校验父目录存在；canonicalize 消除相对路径 / `..` 的绕过。
     let parent = local
         .parent()
@@ -1529,99 +1535,86 @@ pub async fn download_file_direct(
 }
 
 // ===========================================================================
-// 文件操作（File MCP · S3 账号）：list_files / upload_file / download_file
+// 文件操作（File MCP · 文件账号）：list_files / upload_file / download_file
 // ===========================================================================
 //
-// 与 SSH kind 的文件工具并列，但底层走 S3（绑定 file_account，仅 bound 模式）。
-// 范式与 SSH 短连接一致：每次调用读配置 → 解密凭据 → 构造 S3Backend → 操作。
-// S3 无长连接，S3Backend 构造零成本，Arc drop 即释放。
+// 与 SSH kind 的文件工具并列，底层走绑定的文件账号（S3 / FTP / FTPS / SMB / NFS，
+// 仅 bound 模式）。与 SSH 短连接同样的范式：每次调用读配置 → 解析凭据 → 建立
+// 连接 → 操作 → 关闭，不复用文件页里的长连接。
 
 /// 按 id 查 FileAccount；不存在则报错。
 fn find_file_account_by_id(state: &AppState, id: &str) -> AppResult<FileAccount> {
     let conn = state.conn()?;
     get_file_account(&conn, id)?
-        .ok_or_else(|| AppError::NotFound(format!("找不到 id 为 `{}` 的 S3 文件账号", id)))
+        .ok_or_else(|| AppError::NotFound(format!("找不到 id 为 `{}` 的文件账号", id)))
 }
 
-/// 按 id 查 S3 文件账号的展示名（供前端确认浮层标注来源；找不到时返回占位）。
+/// 按 id 查文件账号的展示名（供前端确认浮层标注来源；找不到时返回占位）。
 pub fn account_name_by_id(state: &AppState, id: &str) -> String {
     find_file_account_by_id(state, id)
         .map(|a| a.name)
         .unwrap_or_else(|_| "(未知账号)".into())
 }
 
-/// 解析 file_account 凭据并构造 S3 后端（短连接，Arc drop 即释放）。
+/// 绑定账号的协议（s3 / ftp / ftps / smb / nfs）；账号不存在时返回 None。
 ///
-/// 流程：读 file_account → vault 解密 access_key/secret_key → S3Backend::new。
-/// 与 [`open_sftp_for_config`] 的区别：无 disconnect 步骤（S3 无长连接）。
-async fn open_s3_for_account(
-    state: &AppState,
-    account: FileAccount,
-) -> AppResult<std::sync::Arc<dyn FileBackend>> {
-    // File MCP 目前只支持 S3 账号；FTP/SMB/NFS 账号请在「文件传输」页使用。
-    // 前端绑定列表已过滤，这里再挡一层，避免 hand-edited mcp.json 把新账号当 S3。
-    if account.kind != "s3" {
-        return Err(AppError::InvalidInput(format!(
-            "File MCP 目前只支持 S3 文件账号（`{}` 是 {}）",
-            account.name, account.kind
-        )));
-    }
-    let cred_id = account
-        .credential_id
-        .as_ref()
-        .ok_or_else(|| AppError::Auth(format!("文件账号 `{}` 缺少 credential_id", account.name)))?;
-    let (access_key, secret_key) = {
-        let vault = {
-            let guard = state.vault_read()?;
-            guard
-                .as_ref()
-                .ok_or_else(|| AppError::Auth("保险库未解锁".into()))?
-                .clone()
-        };
-        let conn = state.conn()?;
-        fetch_s3_credential(&conn, cred_id, &vault)?
-    };
-    let config = S3Config {
-        endpoint: account.endpoint,
-        region: account.region,
-        bucket: account.bucket,
-        access_key,
-        secret_key,
-        path_style: account.path_style,
-    };
-    let backend = S3Backend::new(config)?;
-    Ok(std::sync::Arc::new(backend))
+/// tools/list 据此向模型说明该协议下的路径写法。
+pub fn account_kind_by_id(state: &AppState, id: &str) -> Option<String> {
+    find_file_account_by_id(state, id).ok().map(|a| a.kind)
 }
 
-/// 在指定（按 id 查到的）S3 账号对应的存储桶上列举目录（File MCP 绑定模式）。
+/// 在后端上执行一次带超时的操作，随后无论操作成功、失败还是超时，都关闭连接。
 ///
-/// `path` 为对象 key 前缀（约定以 `/` 结尾表示目录）。返回 JSON 序列化的 `Vec<FileEntry>`。
+/// FTP / SMB / NFS 是有状态连接，不显式关闭的话 QUIT / 断开共享 / UMOUNT 不会
+/// 发出（S3 无长连接，close 是空操作）。收尾带超时并忽略错误：操作结果已经
+/// 拿到，收尾失败不应改变它。
+///
+/// 超时必须只包住操作本身，建连在它之外：若把两者与收尾一起包进外层超时，
+/// 超时时整个 future 被丢弃，`close()` 永远走不到——连接就那样被直接丢掉，
+/// 远端看不到任何收尾。
+async fn run_with_backend<T, F>(
+    backend: &Arc<dyn FileBackend>,
+    op: F,
+    op_timeout: Duration,
+    timeout_err: AppError,
+) -> AppResult<T>
+where
+    F: Future<Output = AppResult<T>>,
+{
+    let result = match timeout(op_timeout, op).await {
+        Ok(result) => result,
+        Err(_) => Err(timeout_err),
+    };
+    let _ = timeout(FILE_CLOSE_TIMEOUT, backend.close()).await;
+    result
+}
+
+/// 在绑定账号（按 id 查到）的存储上列举目录（File MCP 绑定模式）。
+///
+/// `path` 的写法随协议而异（S3 为对象 key 前缀、FTP 为绝对路径、SMB / NFS 为
+/// 相对路径）。返回 JSON 序列化的 `Vec<FileEntry>`。
 pub async fn list_files_by_account(
     state: &AppState,
     account_id: &str,
     path: &str,
 ) -> AppResult<String> {
     let account = find_file_account_by_id(state, account_id)?;
-    let run = async {
-        let backend = open_s3_for_account(state, account).await?;
-        let entries = backend.list_dir(path).await?;
-        Ok::<_, AppError>(entries)
-    };
-    let entries = match timeout(SFTP_OP_TIMEOUT, run).await {
-        Ok(Ok(e)) => e,
-        Ok(Err(e)) => return Err(e),
-        Err(_) => {
-            return Err(AppError::Storage(format!(
-                "list_files(S3) 执行超时（目录 `{}`，上限 5 分钟）",
-                path
-            )))
-        }
-    };
+    let backend = create_backend(state, &account).await?;
+    let kind = account.kind.to_uppercase();
+    let entries = run_with_backend(
+        &backend,
+        backend.list_dir(path),
+        SFTP_OP_TIMEOUT,
+        AppError::Storage(format!(
+            "list_files({kind}) 执行超时（目录 `{path}`，上限 5 分钟）"
+        )),
+    )
+    .await?;
     serde_json::to_string(&entries)
         .map_err(|e| AppError::Storage(format!("序列化目录列表失败: {}", e)))
 }
 
-/// 上传本地文件到指定 S3 账号对应的存储桶（File MCP 绑定模式）。
+/// 上传本地文件到绑定账号的存储（File MCP 绑定模式）。
 pub async fn upload_file_by_account(
     state: &AppState,
     account_id: &str,
@@ -1632,27 +1625,27 @@ pub async fn upload_file_by_account(
     let local = PathBuf::from(local_path);
     if !local.exists() {
         return Err(AppError::InvalidInput(format!(
-            "本地文件 `{}` 不存在",
-            local_path
+            "本地文件 `{local_path}` 不存在"
         )));
     }
-    let run = async {
-        let backend = open_s3_for_account(state, account).await?;
-        let noop: crate::file_backend::ProgressCb = std::sync::Arc::new(|_, _| {});
-        backend.upload(&local, remote_path, noop).await?;
-        Ok::<_, AppError>(())
-    };
-    match timeout(SFTP_OP_TIMEOUT, run).await {
-        Ok(Ok(())) => Ok(format!("已上传 {} → {}", local_path, remote_path)),
-        Ok(Err(e)) => Err(e),
-        Err(_) => Err(AppError::Storage(format!(
-            "upload_file(S3) 执行超时（`{}` → `{}`，上限 5 分钟；文件可能过大）",
-            local_path, remote_path
-        ))),
-    }
+    let backend = create_backend(state, &account).await?;
+    let kind = account.kind.to_uppercase();
+    let noop: crate::file_backend::ProgressCb = std::sync::Arc::new(|_, _| {});
+    run_with_backend(
+        &backend,
+        backend.upload(&local, remote_path, noop),
+        SFTP_OP_TIMEOUT,
+        // 超时的上传来不及清理，远端可能留下 `<name>.xterm-part`。
+        AppError::Storage(format!(
+            "upload_file({kind}) 执行超时（`{local_path}` → `{remote_path}`，上限 5 分钟；\
+             文件可能过大。远端可能残留同名的 .xterm-part 临时文件）"
+        )),
+    )
+    .await
+    .map(|_| format!("已上传 {local_path} → {remote_path}"))
 }
 
-/// 从指定 S3 账号对应的存储桶下载文件到本地（File MCP 绑定模式）。
+/// 从绑定账号的存储下载文件到本地（File MCP 绑定模式）。
 pub async fn download_file_by_account(
     state: &AppState,
     account_id: &str,
@@ -1671,20 +1664,31 @@ pub async fn download_file_by_account(
     }
     // 禁止下载到 X-Term 自身配置/数据目录（见 ensure_local_write_allowed 说明）。
     ensure_local_write_allowed(state, &local)?;
-    let run = async {
-        let backend = open_s3_for_account(state, account).await?;
-        let noop: crate::file_backend::ProgressCb = std::sync::Arc::new(|_, _| {});
-        backend.download(remote_path, &local, noop).await?;
-        Ok::<_, AppError>(())
-    };
-    match timeout(SFTP_OP_TIMEOUT, run).await {
-        Ok(Ok(())) => Ok(format!("已下载 {} → {}", remote_path, local_path)),
-        Ok(Err(e)) => Err(e),
-        Err(_) => Err(AppError::Storage(format!(
-            "download_file(S3) 执行超时（`{}` → `{}`，上限 5 分钟；文件可能过大）",
-            remote_path, local_path
-        ))),
-    }
+    let backend = create_backend(state, &account).await?;
+    let kind = account.kind.to_uppercase();
+    let noop: crate::file_backend::ProgressCb = std::sync::Arc::new(|_, _| {});
+    run_with_backend(
+        &backend,
+        backend.download(remote_path, &local, noop),
+        SFTP_OP_TIMEOUT,
+        AppError::Storage(format!(
+            "download_file({kind}) 执行超时（`{remote_path}` → `{local_path}`，上限 5 分钟；\
+             文件可能过大。目标位置原有的文件未改动，旁边可能残留 .xterm-part 临时文件）"
+        )),
+    )
+    .await
+    .map(|_| format!("已下载 {remote_path} → {local_path}"))
+}
+
+/// File MCP 的 `list_files` 路径参数：允许空串。
+///
+/// 根目录按工具描述就是空串（S3 bucket 根 / SMB 共享根 / NFS 导出根）；
+/// [`arg_path`] 把空串当成"缺少参数"，模型照着描述调用会直接报错。
+pub fn arg_path_allow_empty(args: &Value) -> AppResult<String> {
+    args.get("path")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| AppError::InvalidInput("缺少 path 参数".into()))
 }
 
 
@@ -1693,6 +1697,131 @@ mod tests {
     use super::*;
 
     const S: &str = "__XTERM_DONE_abcd__";
+
+    /// File MCP 的收尾：操作无论成败都关闭后端连接。
+    ///
+    /// FTP / SMB / NFS 是有状态连接，不关闭的话 QUIT / 断开共享 / UMOUNT 不会发出。
+    #[tokio::test]
+    async fn file_backend_closed_after_op_regardless_of_result() {
+        use std::path::Path;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use async_trait::async_trait;
+
+        use crate::file_backend::{FileEntry, FileMeta, ProgressCb};
+
+        /// 记录 close 次数、list_dir 可控失败的假后端。
+        struct FakeBackend {
+            closed: Arc<AtomicUsize>,
+            fail: bool,
+            hang: bool,
+        }
+
+        /// 测试桩不会走到的接口。
+        fn unused<T>() -> AppResult<T> {
+            Err(AppError::InvalidInput("测试桩未实现".into()))
+        }
+
+        #[async_trait]
+        impl FileBackend for FakeBackend {
+            async fn list_dir(&self, _path: &str) -> AppResult<Vec<FileEntry>> {
+                if self.hang {
+                    // 永不完成：模拟卡死的传输。
+                    return std::future::pending().await;
+                }
+                if self.fail {
+                    Err(AppError::Storage("boom".into()))
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            async fn stat(&self, _path: &str) -> AppResult<FileMeta> {
+                unused()
+            }
+            async fn download(
+                &self,
+                _remote: &str,
+                _local_path: &Path,
+                _progress: ProgressCb,
+            ) -> AppResult<()> {
+                unused()
+            }
+            async fn upload(
+                &self,
+                _local_path: &Path,
+                _remote: &str,
+                _progress: ProgressCb,
+            ) -> AppResult<()> {
+                unused()
+            }
+            async fn rename(&self, _oldpath: &str, _newpath: &str) -> AppResult<()> {
+                unused()
+            }
+            async fn mkdir(&self, _path: &str) -> AppResult<()> {
+                unused()
+            }
+            async fn remove_file(&self, _path: &str) -> AppResult<()> {
+                unused()
+            }
+            async fn remove_dir(&self, _path: &str) -> AppResult<()> {
+                unused()
+            }
+            async fn close(&self) -> AppResult<()> {
+                self.closed.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let timeout_err = || AppError::Storage("op timed out".into());
+        let fast = Duration::from_millis(50);
+
+        let closed = Arc::new(AtomicUsize::new(0));
+        let ok: Arc<dyn FileBackend> = Arc::new(FakeBackend {
+            closed: Arc::clone(&closed),
+            fail: false,
+            hang: false,
+        });
+        assert!(
+            run_with_backend(&ok, ok.list_dir("dir"), fast, timeout_err())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let failing: Arc<dyn FileBackend> = Arc::new(FakeBackend {
+            closed: Arc::clone(&closed),
+            fail: true,
+            hang: false,
+        });
+        let err = run_with_backend(&failing, failing.list_dir("dir"), fast, timeout_err())
+            .await
+            .unwrap_err();
+
+        // 操作卡死超时：操作 future 被丢弃，连接仍然要关——否则 FTP / SMB / NFS
+        // 的连接就被直接扔掉了，远端看不到 QUIT / 断开共享 / UMOUNT。
+        let hung: Arc<dyn FileBackend> = Arc::new(FakeBackend {
+            closed: Arc::clone(&closed),
+            fail: false,
+            hang: true,
+        });
+        let timeout = run_with_backend(&hung, hung.list_dir("dir"), fast, timeout_err())
+            .await
+            .unwrap_err();
+
+        // 三次调用各关闭一次；失败的那次返回原始错误，不被收尾覆盖。
+        assert_eq!(closed.load(Ordering::SeqCst), 3);
+        assert!(err.to_string().contains("boom"));
+        assert!(timeout.to_string().contains("timed out"));
+    }
+
+    /// File MCP 的 list_files：根目录按工具描述传空串，不能当成缺少参数。
+    #[test]
+    fn file_mcp_list_files_accepts_empty_root() {
+        assert_eq!(arg_path_allow_empty(&serde_json::json!({ "path": "" })).unwrap(), "");
+        assert_eq!(arg_path_allow_empty(&serde_json::json!({ "path": "logs/" })).unwrap(), "logs/");
+        assert!(arg_path_allow_empty(&serde_json::json!({})).is_err());
+        assert!(arg_path_allow_empty(&serde_json::json!({ "path": 1 })).is_err());
+    }
 
     /// 重名展示名去重：唯一名保持原名；重名组按 id 字典序加 #k，编号稳定。
     #[test]

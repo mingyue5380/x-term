@@ -16,13 +16,17 @@
 // - sender 回调把协议字节写回 SSH channel，并串成 promise 链：
 //   上传时等链上的写确认（terminal_write 的 ack 背压）再读下一块，
 //   避免无界输入队列把整个文件堆进内存。
+// - SSH MCP「终端标签页绑定」模式发起的传输（upload_file / download_file）也走
+//   这里的收发逻辑，只是路径由 MCP 调用指定、不弹对话框，结果回报给后端
+//   （见下方「MCP 发起的传输」）。
 // ----------------------------------------------------------------------------
 
 import { ref } from "vue";
 import type { Terminal } from "@xterm/xterm";
-import { create, open as openFile, stat } from "@tauri-apps/plugin-fs";
+import { create, open as openFile, rename, remove, stat } from "@tauri-apps/plugin-fs";
 import { ElMessage } from "element-plus";
 import { zmodemPickFiles, zmodemPickFolder, zmodemSaveFile } from "@/api/terminal";
+import { mcpZmodemReport, mcpZmodemTake, type McpZmodemClaim } from "@/api/mcp";
 import { configuredDownloadDir, uniquePathIn, usableDownloadDir } from "@/utils/downloadPath";
 import { useTransferStore } from "@/stores/transfer";
 import Zmodem from "zmodem.js";
@@ -111,6 +115,11 @@ export function useZmodemTransfer(
   writeOutput: (bytes: Uint8Array) => void = (bytes) => {
     getTerm()?.write(bytes);
   },
+  /**
+   * 终端实例 id：SSH MCP「终端标签页绑定」模式发起的 rz / sz 传输据此向后端认领
+   * 登记的请求（路径由 MCP 调用指定）。缺省为空串 = 不认领，一律走交互流程。
+   */
+  getInstanceId: () => string = () => "",
 ) {
   /** 是否有进行中的 ZMODEM 会话（用于门控键盘输入）。 */
   const active = ref(false);
@@ -119,6 +128,20 @@ export function useZmodemTransfer(
 
   let sentry: InstanceType<typeof Zmodem.Sentry> | null = null;
   let session: ZmodemSession | null = null;
+
+  // --- MCP 发起的传输（SSH MCP「终端标签页绑定」模式的 upload_file / download_file）
+  // 后端先登记一个带本地路径的请求，再往终端里写 sz / rz；检测到会话时向后端
+  // 认领它：路径按请求来（不弹对话框），结束后把结果回报给后端，由它回给 MCP
+  // 客户端。认领不到就是用户自己敲的 rz / sz，走原有的交互流程。
+  let mcp: McpZmodemClaim | null = null;
+  let mcpReported = false;
+
+  /** 向后端回报 MCP 传输的最终结果；每个请求只报一次。 */
+  function finishMcp(ok: boolean, message: string, bytes?: number, path?: string) {
+    if (!mcp || mcpReported) return;
+    mcpReported = true;
+    void mcpZmodemReport(mcp.requestId, { ok, message, bytes, path }).catch(() => {});
+  }
 
   // 发送链：协议字节串行发送并等待写确认，提供背压。
   let writeChain: Promise<void> = Promise.resolve();
@@ -215,6 +238,11 @@ export function useZmodemTransfer(
     active.value = false;
     progress.value = null;
     session = null;
+    // MCP 传输：会话结束了却还没报过结果 → 没传完。仍有报价在收尾（刷盘 / 关
+    // 句柄）时不在这里下结论，交给它来报——那时成败才有定论。
+    if (mcp && !mcpReported && offersInFlight === 0) {
+      finishMcp(false, aborted ? "传输被中止" : "传输会话已结束，但文件未传完");
+    }
     // 批量下载的汇总提示兜底：files_remaining 缺失/不准时按预期数触发不了，
     // 中途失败/取消的批次也需要一条收尾提示（reset 已先复位批量状态，不会
     // 在连接重绑时误报）。
@@ -338,6 +366,8 @@ export function useZmodemTransfer(
     name: string,
     filesRemaining?: number | null,
   ): Promise<string | null> {
+    // MCP 发起的下载：保存路径由请求指定（不弹框、不改名，同名文件覆盖）。
+    if (mcp) return mcp.localPath;
     // lrzsz 的 files_remaining 含当前文件：>1 说明后面还有文件，标记多文件
     // 会话（与保存方式无关：默认目录/批量目录下逐文件 success 也改为汇总）。
     if (!multiFile && typeof filesRemaining === "number" && filesRemaining > 1) {
@@ -436,6 +466,8 @@ export function useZmodemTransfer(
       if (!sess.aborted()) armCloseWatchdog(sess);
       // 会话已结束（最后一个文件刷盘期间收到 ZFIN/OO）：现在成功数已定，补出汇总。
       flushPendingBatchSummary();
+      // MCP 传输走到这里还没报过结果：报价处理提前退出，按未完成报。
+      finishMcp(false, "传输未完成");
     }
   }
 
@@ -447,6 +479,16 @@ export function useZmodemTransfer(
     // 同一会话出现第二个报价即判定为多文件，此后不再逐文件弹另存为。
     sessionOfferCount++;
     if (sessionOfferCount > 1) multiFile = true;
+
+    // MCP 传输只传一个文件：远端在一个会话里报出第二个文件，说明传的不是预期
+    // 的那个，立即中止，不让它再覆盖本地文件。
+    if (mcp && sessionOfferCount > 1) {
+      finishMcp(false, "远端在一个会话里发送了多个文件，MCP 传输只支持单个文件");
+      startDiscard();
+      sendHardAbort();
+      sess.abort();
+      return;
+    }
 
     // 对话框命令异常（后端错误）按取消处理，避免走"传输异常"误报路径。
     const path = await resolveSavePath(name, details.files_remaining).catch(() => null);
@@ -489,10 +531,16 @@ export function useZmodemTransfer(
     // 创建本地文件失败（目录只读/文件名含非法字符等）时必须中止会话：
     // offer 未 accept/skip 的话远端 sz 挂起、不会产生 session_end，
     // active 永久为 true，终端键盘被门控（只能断开重连）。
+    // MCP 下载的保存路径由调用方指定、可能已有同名文件：数据先写到目标旁的
+    // 临时文件，整份收完再改名到位（见函数末尾）。目标位置原有的文件在整个
+    // 过程中原封不动——中途失败 / 取消只是删掉临时文件。交互流程的保存路径不会
+    // 指向已有文件（默认目录自动避让、另存为对话框由用户确认），不需要暂存。
+    const writePath = mcp ? `${path}.xterm-part` : path;
     let handle: Awaited<ReturnType<typeof create>>;
     try {
-      handle = await create(path);
+      handle = await create(writePath);
     } catch (e) {
+      finishMcp(false, `无法创建本地文件 ${path}（${String(e)}）`);
       ElMessage.error(`下载失败：无法创建文件 ${path}（${String(e)}）`);
       startDiscard();
       sendHardAbort();
@@ -557,6 +605,9 @@ export function useZmodemTransfer(
       }, 60_000);
     };
 
+    // MCP 下载：数据是否已完整收进临时文件（改名到位后才算成功，见函数末尾）。
+    let completed = false;
+    let received: number | undefined;
     try {
       await Promise.race([
         offer.accept({
@@ -583,9 +634,14 @@ export function useZmodemTransfer(
           endedAt: Date.now(),
         });
         ElMessage.error(`下载失败：${name}（远端 60 秒无数据，已中止）`);
+        finishMcp(false, "远端 60 秒无数据，传输已中止");
       } else if (sess.aborted()) {
         transfer.update(taskId, { status: "cancelled", endedAt: Date.now() });
         ElMessage.warning(`下载已中止：${name}`);
+        finishMcp(false, "传输被中止");
+      } else if (mcp) {
+        received = details.size ?? progress.value?.transferred;
+        completed = true;
       } else {
         transfer.update(taskId, { status: "done", endedAt: Date.now() });
         // 成功数对整个会话累计（含多文件判定成立之前完成的文件）。
@@ -603,6 +659,7 @@ export function useZmodemTransfer(
     } catch (err) {
       if (!sess.aborted()) {
         console.warn("[zmodem] 下载失败", err);
+        finishMcp(false, err instanceof Error ? err.message : String(err));
         transfer.update(taskId, {
           status: "error",
           message: err instanceof Error ? err.message : String(err),
@@ -617,12 +674,33 @@ export function useZmodemTransfer(
         sess.abort();
       } else {
         transfer.update(taskId, { status: "cancelled", endedAt: Date.now() });
+        finishMcp(false, "传输被中止");
       }
     } finally {
       if (inactivityTimer) clearTimeout(inactivityTimer);
       progress.value = null;
       await handle.close().catch(() => {});
     }
+
+    if (!mcp) return;
+    // MCP 下载的收尾（句柄已关，Windows 上才能改名 / 删除）：临时文件改名到位，
+    // 或者删掉它。目标位置原有的文件只在整份数据收齐之后才被替换。
+    if (!completed) {
+      await remove(writePath).catch(() => {});
+      return;
+    }
+    try {
+      await rename(writePath, path);
+    } catch (e) {
+      await remove(writePath).catch(() => {});
+      transfer.update(taskId, { status: "error", endedAt: Date.now() });
+      ElMessage.error(`下载失败：无法把文件放到 ${path}（${String(e)}）`);
+      finishMcp(false, `无法把文件放到 ${path}（${String(e)}）`);
+      return;
+    }
+    transfer.update(taskId, { status: "done", endedAt: Date.now() });
+    ElMessage.success(`MCP 下载完成：${name}`);
+    finishMcp(true, "下载成功", received, path);
   }
 
   // ---------------------------------------------------------------------------
@@ -630,8 +708,11 @@ export function useZmodemTransfer(
   // ---------------------------------------------------------------------------
 
   async function runSend(sess: ZmodemSession) {
-    // 对话框命令异常（后端错误）按取消处理，避免走"传输异常"误报路径。
-    const paths = await zmodemPickFiles("选择要上传的文件（ZMODEM）").catch(() => [] as string[]);
+    // MCP 发起的上传：文件由请求指定，不弹选择框。
+    const paths = mcp
+      ? [mcp.localPath]
+      : // 对话框命令异常（后端错误）按取消处理，避免走"传输异常"误报路径。
+        await zmodemPickFiles("选择要上传的文件（ZMODEM）").catch(() => [] as string[]);
     if (!paths || paths.length === 0) {
       // 用户取消：中止会话（发送 5×CAN+5×BS）并补发强化中止序列，确保
       // 远端 rz 退出、终端回到 shell 提示符；进入检测抑制窗口防止远端残留
@@ -656,10 +737,14 @@ export function useZmodemTransfer(
       });
     });
 
+    // MCP 上传的结果依据：文件数据是否完整发完（在 ZFIN 握手之前就已成定论）。
+    let sent = false;
+    let sentBytes = 0;
     try {
       for (const p of list) {
         if (sess.aborted()) return;
-        const name = p.split(/[\\/]/).pop() || "file";
+        // MCP 上传按远端目标文件名报价：后端已先 cd 到目标目录，rz 存到当前目录。
+        const name = mcp?.remoteName || p.split(/[\\/]/).pop() || "file";
         const info = await stat(p);
         progress.value = {
           kind: "upload",
@@ -697,14 +782,25 @@ export function useZmodemTransfer(
             await drainWrites();
           }
           await xfer.end();
+          sent = true;
+          sentBytes = transferred;
         } finally {
           await handle.close().catch(() => {});
         }
       }
       if (!sess.aborted()) {
+        if (mcp) {
+          // 文件数据已发完即成功（ZFIN 握手在下面进行）；一个文件都没发成说明
+          // 远端拒绝了报价，不能报成功。
+          finishMcp(
+            sent,
+            sent ? "上传成功" : "远端拒绝接收文件",
+            sent ? sentBytes : undefined,
+          );
+        }
         // ZFIN 收尾握手，远端无响应时 15s 超时兜底，避免挂起。
         await withTimeout(sess.close(), 15_000);
-        ElMessage.success("上传完成");
+        ElMessage.success(mcp ? "MCP 上传完成" : "上传完成");
         // close 超时/对端未回 ZFIN：与下载路径对称的强制收尾，防止 active
         // 卡 true（键盘被门控）、远端 rz 不退出。
         if (!sendEndedFired && !sess.aborted()) {
@@ -715,11 +811,14 @@ export function useZmodemTransfer(
     } catch (err) {
       if (!sess.aborted()) {
         console.warn("[zmodem] 上传失败", err);
+        finishMcp(false, err instanceof Error ? err.message : String(err));
         ElMessage.error(`上传失败：${err instanceof Error ? err.message : String(err)}`);
         // abort() 二次调用会抛 already_aborted，先判 aborted 状态。
         sess.abort();
       }
     }
+    // MCP 上传走到这里还没报过结果（会话中途被中止、本地文件读不了等）：按未完成报。
+    finishMcp(false, "上传未完成");
   }
 
   // ---------------------------------------------------------------------------
@@ -792,8 +891,26 @@ export function useZmodemTransfer(
     // session_end 在 abort() 里同样会触发，且此时 sess.aborted() 已置位——据此
     // 区分「被中止」与「协议正常收尾」（批量下载的收尾提示需要）。
     sess.on("session_end", () => onSessionEnd(sess.aborted()));
+    // 每个会话重新认领：上一个会话的 MCP 请求不能带进这一个。
+    mcp = null;
+    mcpReported = false;
     void (async () => {
       try {
+        // SSH MCP「终端标签页绑定」发起的传输：向后端认领登记的请求，路径按它来。
+        // 远端 sz（本机接收）是下载，远端 rz（本机发送）是上传。
+        if (getInstanceId()) {
+          mcp = await mcpZmodemTake(
+            getInstanceId(),
+            sess.type === "receive" ? "download" : "upload",
+          ).catch(() => null);
+          // 等待期间会话已被中止（连接断开 / 协议异常）：不再往下走。请求已经认领
+          // 的话必须给出结果，否则后端会一直等到整体超时。
+          if (session !== sess) {
+            finishMcp(false, "会话在开始前已结束");
+            return;
+          }
+          if (mcp) void mcpZmodemReport(mcp.requestId).catch(() => {});
+        }
         if (sess.type === "receive") {
           await runReceive(sess);
         } else {
@@ -963,6 +1080,8 @@ export function useZmodemTransfer(
    *  再清引用。同时终止静默排空窗口——否则窗口内新会话的 attach 快照与
    *  首批 live 事件会被 shouldDiscard 整段吞掉，新会话首屏空白。 */
   function reset() {
+    // MCP 传输随连接一起结束。
+    finishMcp(false, "终端连接已断开");
     // 批量下载状态属于旧会话（可能停在目录对话框上）：须先于 abort 复位——
     // abort 会同步触发 session_end（汇总提示），先复位才不会弹旧批次的收尾提示。
     resetBatchState();

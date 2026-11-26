@@ -16,7 +16,12 @@ import { useSessionsStore, type TreeNode } from "@/stores/sessions";
 import type { Session } from "@/api/types";
 import { useFileAccountsStore } from "@/stores/fileAccounts";
 import { fileTargetKey, useFileTabsStore, type FileTabStatus, type FileTargetKind } from "@/stores/fileTabs";
-import type { FileAccount, FileBackendKind } from "@/api/fileBackend";
+import {
+  fileAccountDetail,
+  fileBackendLabel,
+  type FileAccount,
+  type FileBackendKind,
+} from "@/api/fileBackend";
 import StatusDot from "@/components/StatusDot.vue";
 
 const props = defineProps<{
@@ -57,21 +62,6 @@ interface FileTreeNode {
 
 const CATEGORY_SSH = "cat:ssh";
 const CATEGORY_STORE = "cat:store";
-
-const PROTOCOL_LABELS: Record<FileBackendKind, string> = {
-  s3: "S3",
-  ftp: "FTP",
-  ftps: "FTPS",
-  smb: "SMB",
-  nfs: "NFS",
-};
-
-/** 账号的目标信息（bucket / 共享 / 导出路径，或主机），用于提示与搜索。 */
-function accountDetail(a: FileAccount): string {
-  if (a.kind === "s3") return a.bucket || a.endpoint;
-  if (a.kind === "smb" || a.kind === "nfs") return a.bucket;
-  return a.host;
-}
 
 /** 可作 SFTP 目标的 SSH 会话（Telnet 不支持 SFTP，RDP/VNC 不是终端会话）。 */
 function isSftpSession(s: Session): boolean {
@@ -115,7 +105,7 @@ function storeNodes(): FileTreeNode[] {
     .map((kind) => ({
       type: "group" as const,
       id: `k:${kind}`,
-      label: PROTOCOL_LABELS[kind],
+      label: fileBackendLabel(kind),
       raw: kind,
       children: accountsStore.accounts
         .filter((a) => a.kind === kind)
@@ -155,7 +145,7 @@ function searchable(data: FileTreeNode): string {
     const s = data.raw as Session;
     return `${s.host} ${s.username}`;
   }
-  if (data.type === "account") return accountDetail(data.raw as FileAccount);
+  if (data.type === "account") return fileAccountDetail(data.raw as FileAccount);
   return "";
 }
 
@@ -186,13 +176,30 @@ function highlightParts(label: string): { text: string; hit: boolean }[] {
   return parts;
 }
 
-// 分类与分组一律展开（树只分两层，展开后目标一目了然）。展开统一在这里做，不用
-// el-tree 的 default-expanded-keys：它只在建树那一刻套用，之后才出现的分类 /
-// 协议分组会是收起状态。每个键只展开一次，用户手动收起后不会被数据刷新重新打开。
-const branchKeys = computed(() =>
-  treeData.value.flatMap((node) => [node.id, ...(node.children ?? []).map((g) => g.id)]),
-);
-const expandedOnce = new Set<string>();
+// 分类与分组一律展开（展开后目标一目了然）。el-tree 在数据变化（数组换了实例）
+// 时会整体重建节点：展开状态和搜索过滤都会丢。所以每次数据变化后都重新套用，
+// 只保留用户**手动收起**的分组——重建后它们仍是收起的。
+function collectBranchKeys(nodes: FileTreeNode[], out: string[] = []): string[] {
+  for (const n of nodes) {
+    // 含嵌套的会话子分组。
+    if (n.children?.length) {
+      out.push(n.id);
+      collectBranchKeys(n.children, out);
+    }
+  }
+  return out;
+}
+const branchKeys = computed(() => collectBranchKeys(treeData.value));
+/** 用户手动收起的分组：数据刷新后不重新展开。 */
+const collapsedKeys = new Set<string>();
+
+// el-tree 只在用户点击箭头时发这两个事件；程序化的 expand / collapse 不发。
+function onNodeCollapse(data: FileTreeNode) {
+  collapsedKeys.add(data.id);
+}
+function onNodeExpand(data: FileTreeNode) {
+  collapsedKeys.delete(data.id);
+}
 
 watch(
   [treeData, treeReady],
@@ -201,10 +208,10 @@ watch(
     // 等树挂载（v-if 由 treeReady 控制）后再取节点。
     await nextTick();
     for (const key of branchKeys.value) {
-      if (expandedOnce.has(key)) continue;
-      expandedOnce.add(key);
-      treeRef.value?.getNode(key)?.expand();
+      if (!collapsedKeys.has(key)) treeRef.value?.getNode(key)?.expand();
     }
+    // 重建后搜索过滤也丢了：搜索框里有内容时重新套用。
+    if (filterText.value) treeRef.value?.filter(filterText.value);
   },
   { immediate: true },
 );
@@ -258,7 +265,7 @@ function nodeTitle(data: FileTreeNode): string {
   }
   if (data.type === "account") {
     const a = data.raw as FileAccount;
-    return `${PROTOCOL_LABELS[a.kind]} · ${accountDetail(a)}`;
+    return `${fileBackendLabel(a.kind)} · ${fileAccountDetail(a)}`;
   }
   return data.label;
 }
@@ -273,8 +280,14 @@ function onNodeClick(data: FileTreeNode) {
   // toggleExpand 未在 TreeInstance 类型中导出，用 getNode + expand/collapse 等价实现。
   const node = treeRef.value?.getNode(data.id);
   if (node) {
-    if (node.expanded) node.collapse();
-    else node.expand();
+    // 与点击箭头一致：收起的分组在数据刷新后保持收起。
+    if (node.expanded) {
+      collapsedKeys.add(data.id);
+      node.collapse();
+    } else {
+      collapsedKeys.delete(data.id);
+      node.expand();
+    }
   }
 }
 
@@ -330,6 +343,8 @@ function onCommand(cmd: string, data: FileTreeNode) {
         :expand-on-click-node="false"
         :highlight-current="true"
         @node-click="onNodeClick"
+        @node-collapse="onNodeCollapse"
+        @node-expand="onNodeExpand"
       >
         <template #default="{ data }">
           <div class="tree-node" :class="{ 'is-group': data.type !== 'session' && data.type !== 'account' }">
@@ -355,7 +370,7 @@ function onCommand(cmd: string, data: FileTreeNode) {
                 </template>
               </span>
               <span v-if="data.type === 'account'" class="node-proto">
-                {{ PROTOCOL_LABELS[(data.raw as FileAccount).kind] }}
+                {{ fileBackendLabel((data.raw as FileAccount).kind) }}
               </span>
             </span>
 

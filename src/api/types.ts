@@ -292,6 +292,39 @@ export interface SkillConfig {
   enabled: boolean;
 }
 
+/** 扫描到的一个本地技能（Agent Skills 格式：`<技能>/SKILL.md`）。所有助手域共用。 */
+export interface LocalSkillInfo {
+  /** 技能名（frontmatter 的 name，缺失时为目录名）；load_skill 的 name 用它。 */
+  name: string;
+  /** frontmatter 的 description（已折成单行）。 */
+  description: string;
+  /** 技能目录相对技能根目录的路径（`/` 分隔；根目录本身是技能时为空）。 */
+  relDir: string;
+  /** 主文件名（通常 SKILL.md）。 */
+  entry: string;
+}
+
+/** 本地技能目录的一次扫描结果。 */
+export interface LocalSkillScan {
+  /** 实际扫描的目录；与当前设置不一致说明是过期结果。 */
+  dir: string;
+  skills: LocalSkillInfo[];
+  /** 不影响使用的异常（frontmatter 缺字段、技能重名等）。 */
+  warnings: string[];
+}
+
+/** 读取到的本地技能文件。 */
+export interface LocalSkillContent {
+  /** 正文（SKILL.md 已去掉 frontmatter）。 */
+  content: string;
+  /** 文件过长，只保留了开头部分。 */
+  truncated: boolean;
+  /** 实际加载的文件，相对技能目录。 */
+  path: string;
+  /** 技能目录内的附带文件（仅加载主文件时返回）。 */
+  files: string[];
+}
+
 /** 技能域选项（技能列表 / 编辑弹窗的展示名；顺序即筛选器与下拉的顺序）。 */
 export const SKILL_DOMAINS: { value: SkillDomain; label: string }[] = [
   { value: "ssh", label: "终端助手" },
@@ -310,6 +343,10 @@ export interface AiSettings {
   fileAccess: FileAccessSettings;
   /** 可复用 skill 列表（注入对应 domain 的 system prompt）。 */
   skills?: SkillConfig[];
+  /** 本地技能目录（Agent Skills 格式：`<技能>/SKILL.md`）；空串 = 未配置。 */
+  localSkillsDir?: string;
+  /** 是否把本地技能的名称 + 描述注入智能体提示词（模型据此按需加载）。 */
+  localSkillsCatalog?: boolean;
   /** 旧字段（向后兼容读取，不再写出；store 加载时迁移到 sshAgent）。 */
   commandWhitelist?: string[];
   autoApproveWhitelist?: boolean;

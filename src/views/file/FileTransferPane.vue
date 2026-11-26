@@ -406,7 +406,11 @@ async function confirmRemoteOverwrite(remoteAbs: string, name: string): Promise<
   } catch {
     return true;
   }
-  return confirmOverwrite(`远端已存在同名文件「${name}」，是否覆盖？`);
+  // 多文件上传是逐个进行的：用户可能已经切到别的标签，提示是全局弹窗，得说清
+  // 是哪个连接、哪个目录下的文件。
+  return confirmOverwrite(
+    `「${props.tab.name}」的 ${remotePane.path || "/"} 下已存在同名文件「${name}」，是否覆盖？`,
+  );
 }
 
 /** 本地目标已存在同名文件时弹确认。 */
@@ -614,7 +618,9 @@ async function uploadPaths(paths: string[]) {
   await remotePane.refresh();
 }
 
-defineExpose({ uploadPaths });
+// 模板 ref 拿到的是 expose 代理，只能访问这里暴露的成员（props 不在其中）：父组件
+// 按 tabId 找到激活标签对应的内容组件。
+defineExpose({ uploadPaths, tabId: props.tab.id });
 
 /** 覆盖层的「重新连接」：失败信息写回标签，继续显示在覆盖层上。 */
 async function reconnect() {

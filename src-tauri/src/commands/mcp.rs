@@ -105,6 +105,16 @@ pub struct McpInstanceConfig {
     /// 默认 30。上限见 [`crate::mcp::bastion::MAX_BASE_IDLE_MINUTES`]。
     #[serde(default = "default_base_idle_minutes")]
     pub base_idle_minutes: u32,
+    /// 是否把本地技能库（「设置 › AI › 技能」里配置的技能目录，与 AI 助手共用）开放给
+    /// 连接本实例的外部 MCP 客户端：list_skills / load_skill 工具、技能资源与提示词
+    /// （见 [`crate::mcp::skills`]）。保存后即时生效，无需重启。默认 true。
+    #[serde(default = "default_expose_skills")]
+    pub expose_skills: bool,
+}
+
+/// 默认对外暴露本地技能：技能目录本来就是为了给 AI 用才配置的，不希望的实例单独关。
+fn default_expose_skills() -> bool {
+    true
 }
 
 /// 默认运行模式：全部人工确认（最安全）。
@@ -202,6 +212,7 @@ impl McpInstanceConfig {
             idle_timeout_minutes: default_idle_timeout_minutes(),
             post_login_command: None,
             base_idle_minutes: default_base_idle_minutes(),
+            expose_skills: default_expose_skills(),
         }
     }
 }
@@ -305,6 +316,8 @@ pub async fn mcp_start(
 ) -> AppResult<McpServerStatus> {
     let kind = McpKind::parse(&kind);
     let cfg = instance_config(state.inner(), kind);
+    // 是否对外暴露本地技能：启动时按配置同步一次（与运行模式一样可被保存配置即时改写）。
+    crate::mcp::skills::set_exposes(kind, cfg.expose_skills);
     let resource_mode = normalize_resource_mode(&cfg.resource_mode);
     // 多机模式仅 SSH kind 支持（DB/File 回退 bound 并告警）。
     let resource_mode = if resource_mode == "multi" && kind != McpKind::Ssh {
@@ -407,7 +420,7 @@ pub async fn mcp_start(
                     (McpKind::Ssh, "bastion") => "堡垒机会话配置（即堡垒机服务器的 SSH 会话）",
                     (McpKind::Ssh, _) => "SSH 会话",
                     (McpKind::Db, _) => "数据库连接",
-                    (McpKind::File, _) => "S3 文件账号",
+                    (McpKind::File, _) => "文件账号",
                 }
             ))
         })?)
@@ -517,6 +530,8 @@ pub async fn mcp_save_config(
         let mut config = config;
         config.run_mode = normalize_run_mode(&config.run_mode);
         crate::mcp::server::set_run_mode(kind, &config.run_mode);
+        // 本地技能开关同样立即生效（无需重启服务）。
+        crate::mcp::skills::set_exposes(kind, config.expose_skills);
         let saved = set_instance_config(state.inner(), kind, config);
         // 审计：运行模式（manual / whitelist / auto）决定外部调用是否免确认，监听地址
         // 决定谁能连。token 不进审计。
@@ -591,7 +606,7 @@ pub async fn mcp_rebind(
             match kind {
                 McpKind::Ssh => "SSH 会话",
                 McpKind::Db => "数据库连接",
-                McpKind::File => "S3 文件账号",
+                McpKind::File => "文件账号",
             }
         )));
     }
@@ -690,6 +705,20 @@ pub async fn mcp_generate_token(kind: String, state: State<'_, AppState>) -> App
     .map_err(|e| AppError::Config(format!("生成 MCP token 任务失败: {}", e)))?
 }
 
+/// `mcp.json` 被整体替换（备份导入 / 配置同步拉取）后，让运行中的服务改用文件里的
+/// token。
+///
+/// 与 [`mcp_generate_token`] 的热轮换同理：不换的话，页面显示的是新 token、服务
+/// 校验的还是旧的——客户端用新 token 被 401，用户以为已经作废的旧 token 反而
+/// 继续有效。未运行的 kind 不受影响（下次启动自然读新值）；值没变的服务不动。
+pub(crate) fn rotate_running_tokens(state: &AppState) {
+    for kind in [McpKind::Ssh, McpKind::Db, McpKind::File] {
+        if let Some(token) = instance_config(state, kind).token {
+            crate::mcp::server::rotate_token(kind, &token);
+        }
+    }
+}
+
 /// 前端回确认结果（exec_ssh/exec_sql 的人工确认）。
 ///
 /// `approved=true` 允许执行；`false` 拒绝。返回是否命中 pending 请求。
@@ -701,6 +730,30 @@ pub async fn mcp_respond_approval(
 ) -> AppResult<bool> {
     let hit = state.approval_registry.respond(&request_id, approved).await;
     Ok(hit)
+}
+
+/// 前端在终端上检测到 ZMODEM 会话时调用：认领 MCP 为该终端登记的上传 / 下载请求。
+///
+/// `direction` 为 `"download"`（远端 sz）或 `"upload"`（远端 rz）。只有这次会话
+/// 确实是登记的那条命令拉起来的（终端输出里带有登记时写入的标记）才会被认领；
+/// 没有匹配的请求返回 None，前端照常走交互流程。
+#[tauri::command]
+pub fn mcp_zmodem_take(
+    instance_id: String,
+    direction: String,
+    state: State<'_, AppState>,
+) -> Option<crate::mcp::zmodem::Claim> {
+    crate::mcp::zmodem::take(state.inner(), &instance_id, &direction)
+}
+
+/// 前端回报 MCP 发起的 ZMODEM 传输：`outcome` 为 None 表示已开始传输，否则是
+/// 最终结果。返回是否命中待处理的请求。
+#[tauri::command]
+pub fn mcp_zmodem_report(
+    request_id: String,
+    outcome: Option<crate::mcp::zmodem::Outcome>,
+) -> bool {
+    crate::mcp::zmodem::report(&request_id, outcome)
 }
 
 // ===========================================================================
