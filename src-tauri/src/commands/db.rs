@@ -9,19 +9,31 @@
 //! - [`db_list_tables`] / [`db_list_databases`] / [`db_describe_table`] /
 //!   [`db_show_create_table`]：元数据（按方言生成 SQL，见
 //!   [`crate::database::DbConnHandle`]）。
+//! - [`db_export_sql_file`]：把表 / 查询结果导出为本地 SQL 文件。
+//! - [`db_check_sql_file`] / [`db_source_sql_file`] / [`db_cancel_sql_file`]：预检、
+//!   执行（source）、停止执行本地 SQL 文件；进度经 `db:file_progress` 事件推送。
+//!   引擎见 [`crate::database::sqlfile`]（与 DB MCP 的 export_sql / source_sql 共用）。
 //!
 //! 所有在本模块内访问 SQLite 的命令一律 async + `spawn_blocking`：Tauri 的非
 //! async 命令在**主线程**执行，取连接（池耗尽等待上限 5s）或 SQLite 写锁等待
 //! （`busy_timeout` 5000ms）会直接冻结整个窗口。
 
-use std::time::Instant;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
+use once_cell::sync::Lazy;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
+use tokio_util::sync::CancellationToken;
 
 use crate::database::profiles::{list_db_profiles, upsert_db_profile, DbGroup, DbProfile};
-use crate::database::DbConnHandle;
+use crate::database::script_split::ScriptStatement;
+use crate::database::{sqlfile, DbConnHandle};
 use crate::error::{AppError, AppResult};
-use crate::events::{emit, DbQueryResultEvent, DB_QUERY_RESULT};
+use crate::events::{
+    emit, DbFileProgressEvent, DbQueryResultEvent, DB_FILE_PROGRESS, DB_QUERY_RESULT,
+};
 use crate::state::AppState;
 use crate::storage::sessions_repo::get_session;
 
@@ -412,7 +424,7 @@ pub async fn db_use_database(
 /// [`crate::ai::tools::strict_readonly_side_effect`] 拦截。违反任一即返回错误。
 ///
 /// 副作用检测与控制台 / AI / MCP 共用同一实现（`is_readonly_sql` 内部已含），
-/// 避免"一处修了别处漏了"。
+/// 避免"一处修了别处漏了"。单条语句的判定在 [`sqlfile::readonly_violation`]。
 fn enforce_read_only(sql: &str, kind: &str) -> AppResult<()> {
     // 引号与注释感知切分（方言由 kind 决定）：字符串字面量/注释内的分号不是
     // 语句边界——裸 split(';') 会把 `WHERE c='a;b'` 的残段或注释里的后文切
@@ -422,21 +434,8 @@ fn enforce_read_only(sql: &str, kind: &str) -> AppResult<()> {
         if s.is_empty() {
             continue;
         }
-        // 先给副作用一个具体的错误原因（比"首关键字 SELECT 不允许"有用）。
-        if let Some(reason) = crate::ai::tools::readonly_side_effect(s) {
-            return Err(AppError::Auth(format!("只读模式不允许：{reason}")));
-        }
-        // 严格只读项（数据修改 CTE、nextval、advisory 锁）：主语句关键字是
-        // SELECT 却带写副作用，`is_readonly_sql` 已判 false，这里先给出具体原因。
-        if let Some(reason) = crate::ai::tools::strict_readonly_side_effect(s) {
-            return Err(AppError::Auth(format!("只读模式不允许：{reason}")));
-        }
-        if !crate::ai::tools::is_readonly_sql(s) {
-            let kw = s.split_whitespace().next().unwrap_or("?");
-            return Err(AppError::Auth(format!(
-                "只读模式不允许执行写操作（首关键字 {}）",
-                kw
-            )));
+        if let Some(reason) = sqlfile::readonly_violation(s) {
+            return Err(AppError::Auth(reason));
         }
     }
     Ok(())
@@ -984,6 +983,498 @@ fn preview(sql: &str) -> String {
         p.push('…');
     }
     p
+}
+
+// ===========================================================================
+// SQL 文件导出 / 执行（source）
+// ===========================================================================
+
+/// 进行中的导出 / source：连接 id → (操作名, 取消令牌)。同一连接同时只允许一个——
+/// 两个脚本在同一条连接上交错执行会互相干扰。[`db_cancel_sql_file`] 置位令牌。
+static FILE_OPS: Lazy<Mutex<HashMap<String, (&'static str, CancellationToken)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// 登记一个进行中的文件操作；该连接上已有操作在跑则报错。返回的守卫持有取消令牌，
+/// drop（命令返回 / 被丢弃）时自动注销。
+fn register_file_op(conn_id: &str, op: &'static str) -> AppResult<FileOpGuard> {
+    let mut ops = FILE_OPS.lock();
+    if ops.contains_key(conn_id) {
+        return Err(AppError::InvalidInput(
+            "该连接上已有一个导出 / 执行 SQL 文件的操作在进行，请等它结束或先停止".into(),
+        ));
+    }
+    let token = CancellationToken::new();
+    ops.insert(conn_id.to_string(), (op, token.clone()));
+    Ok(FileOpGuard {
+        conn_id: conn_id.to_string(),
+        token,
+    })
+}
+
+/// 进行中文件操作的守卫：drop 时从 [`FILE_OPS`] 移除。
+struct FileOpGuard {
+    conn_id: String,
+    token: CancellationToken,
+}
+
+impl Drop for FileOpGuard {
+    fn drop(&mut self) {
+        FILE_OPS.lock().remove(&self.conn_id);
+    }
+}
+
+/// 进度事件节流：距上一帧 ≥200ms 才发（结束帧由调用方自己发）。
+struct ProgressEmitter {
+    app: AppHandle,
+    conn_id: String,
+    op: &'static str,
+    last: Instant,
+}
+
+impl ProgressEmitter {
+    fn new(app: AppHandle, conn_id: &str, op: &'static str) -> Self {
+        Self {
+            app,
+            conn_id: conn_id.to_string(),
+            op,
+            last: Instant::now() - Duration::from_secs(1),
+        }
+    }
+
+    fn tick(&mut self, done: u64, total: u64, affected: u64) {
+        if self.last.elapsed() < Duration::from_millis(200) {
+            return;
+        }
+        self.last = Instant::now();
+        emit(
+            &self.app,
+            DB_FILE_PROGRESS,
+            DbFileProgressEvent {
+                conn_id: self.conn_id.clone(),
+                op: self.op.to_string(),
+                done,
+                total,
+                affected,
+            },
+        );
+    }
+}
+
+/// 取连接句柄（enum 克隆，不持锁跨 await）。
+fn conn_of(state: &AppState, conn_id: &str) -> AppResult<DbConnHandle> {
+    state
+        .db_conns
+        .lock()
+        .get(conn_id)
+        .cloned()
+        .ok_or_else(|| AppError::NotFound(format!("DB 连接 {conn_id} 不存在")))
+}
+
+/// 读 SQL 文件并按方言切分（同步 IO，调用方放在阻塞线程池里）。返回
+/// `(文件字节数, 语句列表)`。
+fn load_script(path: &str, kind: &str) -> AppResult<(u64, Vec<ScriptStatement>)> {
+    let file = sqlfile::read_sql_script(path)?;
+    let stmts = sqlfile::split_script(&file.text, kind);
+    Ok((file.size_bytes, stmts))
+}
+
+/// 导出请求（前端表单）。字段语义见 [`sqlfile::ExportSpec`]。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportSqlReq {
+    /// 表模式：表名（可带限定名）。与 `sql` 二选一。
+    pub table: Option<String>,
+    /// 查询模式：一条只读查询。与 `table` 二选一。
+    pub sql: Option<String>,
+    /// 查询模式必填：INSERT 的目标表名。
+    pub insert_into: Option<String>,
+    /// 表模式可选：行过滤条件。
+    pub filter: Option<String>,
+    #[serde(default = "default_true")]
+    pub with_ddl: bool,
+    #[serde(default = "default_true")]
+    pub with_data: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// 导出结果。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportSqlSummary {
+    /// 导出对象描述（如 ``表 `app`.`orders` ``）。
+    pub object: String,
+    pub rows: u64,
+    pub bytes: u64,
+    pub elapsed_ms: u64,
+}
+
+/// 把一张表（结构 + 数据）或一条查询的结果导出为本地 SQL 文件。只读操作（查询 +
+/// 写本地文件），只读模式下同样可用。进度经 `db:file_progress`（`op = "export"`）推送。
+#[tauri::command]
+pub async fn db_export_sql_file(
+    conn_id: String,
+    req: ExportSqlReq,
+    path: String,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> AppResult<ExportSqlSummary> {
+    let conn_obj = conn_of(&state, &conn_id)?;
+    let guard = register_file_op(&conn_id, "export")?;
+    let spec = sqlfile::ExportSpec {
+        table: req.table,
+        sql: req.sql,
+        insert_into: req.insert_into,
+        filter: req.filter,
+        with_ddl: req.with_ddl,
+        with_data: req.with_data,
+    };
+    let source = format!(
+        "{}（{}）",
+        crate::audit::target_or("db", &conn_id),
+        conn_obj.kind()
+    );
+    let mut progress = ProgressEmitter::new(app, &conn_id, "export");
+    let result = sqlfile::export_to_file(&conn_obj, &source, &spec, &path, &guard.token, |rows| {
+        progress.tick(rows, 0, 0)
+    })
+    .await;
+    audit_sql_file_export(&state, &conn_id, &path, &spec, &result);
+    result.map(|s| ExportSqlSummary {
+        object: s.object,
+        rows: s.rows,
+        bytes: s.bytes,
+        elapsed_ms: s.elapsed_ms,
+    })
+}
+
+/// 审计：SQL 控制台导出 SQL 文件（整表 / 查询结果写到了哪个本地路径）。
+fn audit_sql_file_export(
+    state: &AppState,
+    conn_id: &str,
+    path: &str,
+    spec: &sqlfile::ExportSpec,
+    result: &AppResult<sqlfile::ExportSummary>,
+) {
+    use crate::audit::{self, category, Event};
+    let what = match (&spec.table, &spec.sql) {
+        (Some(t), _) => format!("表 {t}"),
+        (_, Some(_)) => "查询结果".to_string(),
+        _ => "（未指定对象）".to_string(),
+    };
+    let summary = match result {
+        Ok(s) => format!(
+            "导出 {what} → {path}（{} 行，{}）",
+            s.rows,
+            sqlfile::human_bytes(s.bytes)
+        ),
+        Err(_) => format!("导出 {what} → {path}"),
+    };
+    audit::record(
+        state,
+        Event {
+            category: category::SQL,
+            source: "sql-console".into(),
+            action: "export_sql_file".into(),
+            target: audit::target_or("db", conn_id),
+            summary,
+            detail: serde_json::json!({
+                "path": path,
+                "table": spec.table,
+                "isQuery": spec.sql.is_some(),
+                "filter": spec.filter,
+                "withDdl": spec.with_ddl,
+                "withData": spec.with_data,
+                "rows": result.as_ref().ok().map(|s| s.rows),
+                "bytes": result.as_ref().ok().map(|s| s.bytes),
+                "error": result.as_ref().err().map(|e| e.to_string()),
+            }),
+            result: if result.is_ok() { "ok" } else { "error" },
+            approval: None,
+            duration_ms: result.as_ref().ok().map(|s| s.elapsed_ms),
+        },
+    );
+}
+
+/// 预检时的一条危险语句（`DROP` / `TRUNCATE` / 无 WHERE 的 `DELETE` 等）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlFileDanger {
+    pub line: u32,
+    pub preview: String,
+    pub reason: String,
+}
+
+/// SQL 文件预检结果。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlFileCheck {
+    pub statement_count: usize,
+    pub size_bytes: u64,
+    /// 只读模式下第一条不被允许的语句（含行号与原因）；`None` = 全部放行。
+    pub read_only_blocked: Option<String>,
+    pub danger_count: usize,
+    /// 危险语句（最多前 50 条，总量见 `danger_count`）。
+    pub dangers: Vec<SqlFileDanger>,
+}
+
+/// 预检本地 SQL 文件：读出、按方言切分、列出语句数 / 危险语句 / 只读模式是否放行。
+/// 只做静态判定，不执行任何语句。文件读取在阻塞线程池。
+#[tauri::command]
+pub async fn db_check_sql_file(
+    conn_id: String,
+    path: String,
+    state: State<'_, AppState>,
+) -> AppResult<SqlFileCheck> {
+    let kind = conn_of(&state, &conn_id)?.kind().to_string();
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<SqlFileCheck> {
+        let (size_bytes, stmts) = load_script(&path, &kind)?;
+        let check = sqlfile::inspect_script(&stmts);
+        Ok(SqlFileCheck {
+            statement_count: check.statement_count,
+            size_bytes,
+            read_only_blocked: check.read_only_blocked,
+            danger_count: check.danger_count,
+            dangers: check
+                .dangers
+                .into_iter()
+                .map(|d| SqlFileDanger {
+                    line: d.line,
+                    preview: d.preview,
+                    reason: d.reason,
+                })
+                .collect(),
+        })
+    })
+    .await
+    .map_err(|e| AppError::Storage(format!("读取 SQL 文件任务失败: {e}")))?
+}
+
+/// 一条语句执行失败的信息。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlFileFailure {
+    /// 语句序号（从 0 起）。
+    pub index: usize,
+    /// 语句在文件中的行号（1-based）。
+    pub line: u32,
+    /// 语句前 200 字符。
+    pub preview: String,
+    pub message: String,
+}
+
+/// source 的结果。**不会回滚**：失败或停止之前执行成功的语句已经生效。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceSqlSummary {
+    pub statement_count: usize,
+    /// 执行成功的语句数。
+    pub executed: usize,
+    /// 执行成功的语句的影响行数合计。
+    pub affected: u64,
+    pub elapsed_ms: u64,
+    pub cancelled: bool,
+    /// 首条失败语句；`None` = 没有失败的语句。
+    pub failure: Option<SqlFileFailure>,
+}
+
+/// 执行（source）本地 SQL 文件：在同一条独占连接上顺序执行、首错即停，可用
+/// [`db_cancel_sql_file`] 停止。进度经 `db:file_progress`（`op = "source"`）推送。
+///
+/// `read_only`：只读模式下先整份复核，任何一条语句不被允许就整体拒绝（不会执行到
+/// 一半才被拦下）。
+#[tauri::command]
+pub async fn db_source_sql_file(
+    conn_id: String,
+    path: String,
+    read_only: bool,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> AppResult<SourceSqlSummary> {
+    let conn_obj = conn_of(&state, &conn_id)?;
+    let kind = conn_obj.kind().to_string();
+    // 读文件 + 切分（可能上百 MB）放阻塞线程池。
+    let path_to_load = path.clone();
+    let (_, stmts) =
+        tauri::async_runtime::spawn_blocking(move || load_script(&path_to_load, &kind))
+            .await
+            .map_err(|e| AppError::Storage(format!("读取 SQL 文件任务失败: {e}")))??;
+    if stmts.is_empty() {
+        return Err(AppError::InvalidInput(format!(
+            "SQL 文件 `{path}` 里没有可执行的语句"
+        )));
+    }
+    let guard = register_file_op(&conn_id, "source")?;
+
+    // 只读模式：整份脚本先复核，一条写操作都不执行。
+    if read_only {
+        if let Some((line, reason)) = stmts
+            .iter()
+            .find_map(|s| sqlfile::readonly_violation(&s.sql).map(|r| (s.line, r)))
+        {
+            let message = format!("第 {line} 行：{reason}");
+            audit_sql_file_source(
+                &state,
+                &conn_id,
+                &path,
+                &stmts,
+                None,
+                read_only,
+                Some(&message),
+                true,
+            );
+            return Err(AppError::Auth(format!(
+                "只读模式下不能执行这个文件：{message}（切换到读写模式后再试）"
+            )));
+        }
+    }
+
+    let started = Instant::now();
+    let mut progress = ProgressEmitter::new(app, &conn_id, "source");
+    let total = stmts.len() as u64;
+    let outcome = sqlfile::source(&conn_obj, &stmts, &guard.token, |done, affected| {
+        progress.tick(done as u64, total, affected)
+    })
+    .await;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    match outcome {
+        Ok(o) => {
+            audit_sql_file_source(
+                &state,
+                &conn_id,
+                &path,
+                &stmts,
+                Some(&o),
+                read_only,
+                None,
+                false,
+            );
+            Ok(SourceSqlSummary {
+                statement_count: o.statement_count,
+                executed: o.executed,
+                affected: o.affected,
+                elapsed_ms,
+                cancelled: o.cancelled,
+                failure: o.failure.map(|f| SqlFileFailure {
+                    index: f.index,
+                    line: f.line,
+                    preview: f.preview,
+                    message: f.message,
+                }),
+            })
+        }
+        Err(e) => {
+            let message = e.to_string();
+            audit_sql_file_source(
+                &state,
+                &conn_id,
+                &path,
+                &stmts,
+                None,
+                read_only,
+                Some(&message),
+                false,
+            );
+            Err(e)
+        }
+    }
+}
+
+/// 审计：SQL 控制台执行了一个 SQL 文件（整份文件记一条；语句预览最多前 20 条）。
+///
+/// 结果三分：被只读模式拦截（rejected / blocked）、有语句执行失败或没跑完
+/// （error）、全部成功（ok）。被用户停止的记录里带 `cancelled`。
+#[allow(clippy::too_many_arguments)]
+fn audit_sql_file_source(
+    state: &AppState,
+    conn_id: &str,
+    path: &str,
+    stmts: &[ScriptStatement],
+    outcome: Option<&sqlfile::SourceOutcome>,
+    read_only: bool,
+    error: Option<&str>,
+    blocked: bool,
+) {
+    use crate::audit::{self, category, Event};
+    let summary = match (outcome, blocked) {
+        (Some(o), _) if o.cancelled => format!(
+            "执行 SQL 文件 {path}（已停止：执行了 {}/{} 条）",
+            o.executed, o.statement_count
+        ),
+        (Some(o), _) if o.failure.is_some() => {
+            let f = o.failure.as_ref().expect("已判定存在失败语句");
+            format!(
+                "执行 SQL 文件 {path}（第 {} 条在第 {} 行失败）",
+                f.index + 1,
+                f.line
+            )
+        }
+        (Some(o), _) => format!(
+            "执行 SQL 文件 {path}（{} 条语句全部成功）",
+            o.statement_count
+        ),
+        (None, true) => format!("执行 SQL 文件 {path}（只读模式拦截）"),
+        (None, false) => format!("执行 SQL 文件 {path}"),
+    };
+    let failed = match outcome {
+        Some(o) => o.failure.is_some() || o.cancelled,
+        None => true,
+    };
+    audit::record(
+        state,
+        Event {
+            category: category::SQL,
+            source: "sql-console".into(),
+            action: "source_sql_file".into(),
+            target: audit::target_or("db", conn_id),
+            summary,
+            detail: serde_json::json!({
+                "path": path,
+                "statementCount": stmts.len(),
+                "readOnly": read_only,
+                "executed": outcome.map(|o| o.executed),
+                "affected": outcome.map(|o| o.affected),
+                "cancelled": outcome.map(|o| o.cancelled),
+                "failure": outcome
+                    .and_then(|o| o.failure.as_ref())
+                    .map(|f| serde_json::json!({ "index": f.index, "line": f.line, "sql": f.preview, "error": f.message })),
+                "error": error,
+                "statements": stmts
+                    .iter()
+                    .take(20)
+                    .map(|s| serde_json::json!({ "line": s.line, "sql": sqlfile::preview(&s.sql) }))
+                    .collect::<Vec<_>>(),
+            }),
+            result: if blocked {
+                "rejected"
+            } else if failed {
+                "error"
+            } else {
+                "ok"
+            },
+            approval: if blocked {
+                Some(audit::approval::BLOCKED)
+            } else {
+                None
+            },
+            duration_ms: None,
+        },
+    );
+}
+
+/// 停止该连接上正在进行的导出 / 执行 SQL 文件（已执行的语句不回滚，导出会删除
+/// 不完整的文件）。返回是否有正在进行的操作。
+#[tauri::command]
+pub fn db_cancel_sql_file(conn_id: String) -> bool {
+    match FILE_OPS.lock().get(&conn_id) {
+        Some((_, token)) => {
+            token.cancel();
+            true
+        }
+        None => false,
+    }
 }
 
 #[cfg(test)]

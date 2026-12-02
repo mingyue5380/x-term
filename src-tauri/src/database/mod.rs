@@ -3,13 +3,16 @@
 //! 注意：与 [`crate::storage::db`]（SQLite，存配置）区分。本模块管理对用户
 //! 数据库服务的运行时连接，供 SQL 控制台和 AI 工具使用。
 //!
-//! - [`mysql`] / [`postgres`]：各方言的连接与执行实现。
+//! - [`mysql`] / [`postgres`] / [`sqlite`]：各方言的连接与执行实现。
 //! - [`DbConnHandle`]：统一句柄——按 profile 的 kind 包装具体连接，
 //!   命令层 / AI 工具 / MCP 通过它无差别地执行 SQL 与元数据查询。
+//! - [`script_split`]：SQL 脚本按语句切分（引号 / 注释 / 方言感知）。
+//! - [`sqlfile`]：SQL 文件导出（dump）与执行（source），控制台与 DB MCP 共用。
 pub mod mysql;
 pub mod postgres;
 pub mod profiles;
 pub mod script_split;
+pub mod sqlfile;
 pub mod sqlite;
 
 use std::sync::Arc;
@@ -18,7 +21,10 @@ use russh::client::Handle;
 use serde::{Deserialize, Serialize};
 use tokio::io::copy_bidirectional;
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
+use crate::database::script_split::ScriptStatement;
 use crate::error::{AppError, AppResult};
 use crate::ssh::client::ClientHandler;
 use crate::ssh::session::ResolvedCredential;
@@ -282,6 +288,38 @@ impl DbConnHandle {
         }
     }
 
+    /// 导出用：流式读取 `sql` 的结果并转成 SQL 字面量，经 `tx` 发给写入端（见
+    /// [`crate::database::sqlfile`]）。`db` 是连接的当前库（只有 MySQL 需要：
+    /// 在独占连接上补一次 `USE`）。
+    pub(crate) async fn dump_rows(
+        &self,
+        sql: &str,
+        db: Option<&str>,
+        tx: mpsc::Sender<sqlfile::DumpMsg>,
+    ) -> AppResult<()> {
+        match self {
+            Self::MySql(c) => c.dump_rows(sql, db, tx).await,
+            Self::Postgres(c) => c.dump_rows(sql, tx).await,
+            Self::Sqlite(c) => c.dump_rows(sql, tx).await,
+        }
+    }
+
+    /// 执行（source）用：在同一条独占连接上顺序执行语句、首错即停（见
+    /// [`crate::database::sqlfile`]）。`on_done(已完成条数, 累计影响行数)` 每执行完
+    /// 一条语句回调。
+    pub(crate) async fn run_script(
+        &self,
+        stmts: &[ScriptStatement],
+        cancel: &CancellationToken,
+        on_done: impl FnMut(usize, u64),
+    ) -> AppResult<sqlfile::ScriptRun> {
+        match self {
+            Self::MySql(c) => c.run_script(stmts, cancel, on_done).await,
+            Self::Postgres(c) => c.run_script(stmts, cancel, on_done).await,
+            Self::Sqlite(c) => c.run_script(stmts, cancel, on_done).await,
+        }
+    }
+
     // -----------------------------------------------------------------------
     // 元数据（命令层与 AI 工具共用，按方言生成 SQL）
     // -----------------------------------------------------------------------
@@ -450,9 +488,17 @@ impl DbConnHandle {
                         .collect();
                     lines.push(format!("  PRIMARY KEY ({})", cols_txt.join(", ")));
                 }
+                // 限定名（schema.table）必须**分段引用**：整体包进一对双引号会被当成
+                // 当前 schema 下一张叫 "schema.table" 的表（控制台的 PG 表节点就是
+                // 限定名形式）。
+                let table_sql = table
+                    .split('.')
+                    .map(quote_pg_ident)
+                    .collect::<Vec<_>>()
+                    .join(".");
                 Ok(format!(
                     "CREATE TABLE {} (\n{}\n);\n-- 由 pg_catalog 生成，不含索引/外键/注释",
-                    quote_pg_ident(table),
+                    table_sql,
                     lines.join(",\n")
                 ))
             }

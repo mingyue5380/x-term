@@ -151,6 +151,111 @@ export function dbExecuteScript(
   return invoke<ScriptStmtResult[]>("db_execute_script", { connId, script, readOnly });
 }
 
+// ---------------------------------------------------------------------------
+// SQL 文件导出 / 执行（source）
+//
+// 后端引擎与 DB MCP 的 export_sql / source_sql 共用（database::sqlfile）。
+// ---------------------------------------------------------------------------
+
+/** 导出请求。`table` 与 `sql` 二选一。 */
+export interface DbExportSqlReq {
+  /** 表模式：表名，可带限定名（MySQL `db.table`、PostgreSQL `schema.table`）。 */
+  table?: string | null;
+  /** 查询模式：一条只读查询，结果行写成 `INSERT INTO insertInto`。 */
+  sql?: string | null;
+  /** 查询模式必填：INSERT 的目标表名（不带库前缀）。 */
+  insertInto?: string | null;
+  /** 表模式可选：行过滤条件（带不带 WHERE 关键字都可以）。 */
+  filter?: string | null;
+  /** 表模式：附带 DROP TABLE IF EXISTS + 建表语句。 */
+  withDdl: boolean;
+  /** 导出数据行（INSERT）；false = 仅结构。 */
+  withData: boolean;
+}
+
+/** 导出结果。 */
+export interface DbExportSqlSummary {
+  /** 导出对象描述（如「表 `app`.`orders`」）。 */
+  object: string;
+  rows: number;
+  bytes: number;
+  elapsedMs: number;
+}
+
+/**
+ * 把表 / 查询结果导出为本地 SQL 文件。只读操作（查询 + 写本地文件），只读模式下
+ * 同样可用。同名文件会被覆盖；中途失败会删除不完整的文件。进度经
+ * `db:file_progress`（op = "export"）事件推送。
+ */
+export function dbExportSqlFile(
+  connId: string,
+  req: DbExportSqlReq,
+  path: string
+): Promise<DbExportSqlSummary> {
+  return invoke<DbExportSqlSummary>("db_export_sql_file", { connId, req, path });
+}
+
+/** 预检时的一条危险语句（DROP / TRUNCATE / 无 WHERE 的 DELETE 等）。 */
+export interface DbSqlFileDanger {
+  line: number;
+  preview: string;
+  reason: string;
+}
+
+/** SQL 文件预检结果（只做静态判定，不执行）。 */
+export interface DbSqlFileCheck {
+  statementCount: number;
+  sizeBytes: number;
+  /** 只读模式下第一条不被允许的语句（含行号与原因）；null = 全部放行。 */
+  readOnlyBlocked: string | null;
+  dangerCount: number;
+  /** 危险语句（最多前 50 条，总量见 dangerCount）。 */
+  dangers: DbSqlFileDanger[];
+}
+
+/** 预检本地 SQL 文件：语句数 / 危险语句 / 只读模式是否放行。 */
+export function dbCheckSqlFile(connId: string, path: string): Promise<DbSqlFileCheck> {
+  return invoke<DbSqlFileCheck>("db_check_sql_file", { connId, path });
+}
+
+/** 一条语句执行失败的信息。 */
+export interface DbSqlFileFailure {
+  /** 语句序号（从 0 起）。 */
+  index: number;
+  /** 语句在文件中的行号（1-based）。 */
+  line: number;
+  preview: string;
+  message: string;
+}
+
+/** source 的结果。不会回滚：失败或停止之前执行成功的语句已经生效。 */
+export interface DbSourceSqlSummary {
+  statementCount: number;
+  executed: number;
+  affected: number;
+  elapsedMs: number;
+  cancelled: boolean;
+  failure: DbSqlFileFailure | null;
+}
+
+/**
+ * 执行（source）本地 SQL 文件：在同一条独占连接上顺序执行、首错即停。
+ * `readOnly`：只读模式下先整份复核，任何一条语句不被允许就整体拒绝。
+ * 进度经 `db:file_progress`（op = "source"）事件推送。
+ */
+export function dbSourceSqlFile(
+  connId: string,
+  path: string,
+  readOnly: boolean
+): Promise<DbSourceSqlSummary> {
+  return invoke<DbSourceSqlSummary>("db_source_sql_file", { connId, path, readOnly });
+}
+
+/** 停止该连接上正在进行的导出 / 执行 SQL 文件。返回是否有正在进行的操作。 */
+export function dbCancelSqlFile(connId: string): Promise<boolean> {
+  return invoke<boolean>("db_cancel_sql_file", { connId });
+}
+
 /** 拖拽数据传输用的表节点载荷类型。 */
 export interface DraggedTable {
   /** 来源连接 id，用于校验是否与 AI 面板当前连接一致。 */

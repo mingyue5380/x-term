@@ -626,6 +626,19 @@ export interface DbQueryResultEvent {
   elapsedMs: number;
 }
 
+/** SQL 文件导出 / 执行（source）的进度事件。对应后端 db:file_progress。 */
+export interface DbFileProgressEvent {
+  connId: string;
+  /** 操作类型：export（导出）| source（执行 SQL 文件）。 */
+  op: "export" | "source";
+  /** 已完成量：导出为已写出的行数，source 为已执行的语句数。 */
+  done: number;
+  /** 总量：导出未知为 0；source 为语句总数。 */
+  total: number;
+  /** source：累计影响行数（导出为 0）。 */
+  affected: number;
+}
+
 // ---------------------------------------------------------------------------
 // 应用自更新
 // ---------------------------------------------------------------------------

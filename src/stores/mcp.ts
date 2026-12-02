@@ -8,7 +8,8 @@ import type { McpKind, McpInstanceConfig, McpServerStatus, McpApprovalRequest } 
  *
  * 三个独立 MCP 实例：
  * - SSH MCP（ssh）：对外暴露 exec_ssh + 文件工具，绑定一个 SSH 会话。
- * - DB MCP（db）：对外暴露 exec_sql，绑定一个 DB profile。
+ * - DB MCP（db）：对外暴露 exec_sql，绑定一个 DB profile；多会话模式下勾选多个
+ *   连接，由外部 AI 按工具参数 target 自选数据库。
  * - File MCP（file）：对外暴露 list_files/upload_file/download_file，绑定一个文件账号
  *   （S3 / FTP / FTPS / SMB / NFS）。
  * 各自独立配置（host/port/token/resourceId）与运行状态。
@@ -55,7 +56,8 @@ export const useMcpStore = defineStore("mcp", () => {
       idleTimeoutMinutes: 15,
       // 堡垒机模式：登录后命令（如 sudo su -）；默认不执行。
       postLoginCommand: undefined,
-      // 堡垒机模式：基础连接（MFA 一次的那条）空闲保持 30 分钟（0 = 不保持）。
+      // 「连接保持」：已认证的连接空闲保持 30 分钟（0 = 不保持）。
+      // 会话配置 / 多机模式（exec 连接缓存）与堡垒机模式（基础连接）共用。
       baseIdleMinutes: 30,
       // 对外开放本地技能库（技能目录在「设置 › AI › 技能」配置）。
       exposeSkills: true,
@@ -114,7 +116,8 @@ export const useMcpStore = defineStore("mcp", () => {
   }
 
   /**
-   * 运行中热切换多机模式的机器集合（仅 ssh + multi）。
+   * 运行中热切换多机 / 多会话模式的授权目标集合（ssh / db + multi）。
+   * resourceIds：SSH 为会话 id，DB 为数据库连接 id。
    * 返回 true = 已即时生效；false = 仅保存（服务未运行或以其它模式运行）。
    */
   async function rebindMulti(kind: McpKind, resourceIds: string[]): Promise<boolean> {

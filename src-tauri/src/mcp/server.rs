@@ -42,6 +42,7 @@ use tokio::task::JoinHandle;
 use crate::error::{AppError, AppResult};
 use crate::mcp::approval::{ApprovalRequest, McpKind, SharedApprovalRegistry};
 use crate::mcp::bastion;
+use crate::mcp::conn;
 use crate::mcp::exec;
 use crate::mcp::skills;
 use crate::mcp::tools;
@@ -135,6 +136,23 @@ fn run_mode_label(mode: &str) -> &'static str {
     }
 }
 
+/// `multi` 资源模式的名称：SSH 叫多机、DB 叫多会话（报错与日志文案用）。
+pub(crate) fn multi_mode_label(kind: McpKind) -> &'static str {
+    match kind {
+        McpKind::Db => "多会话",
+        _ => "多机",
+    }
+}
+
+/// `multi` 模式下「勾选对象」的叫法：SSH 是机器、DB 是数据库连接（报错与日志
+/// 文案用）。
+pub(crate) fn multi_target_noun(kind: McpKind) -> &'static str {
+    match kind {
+        McpKind::Db => "数据库连接",
+        _ => "机器",
+    }
+}
+
 /// 查询指定 kind 的服务端状态（未启动时返回 running=false）。
 pub fn mcp_server_status(kind: McpKind) -> McpServerStatus {
     let guard = SERVERS.lock();
@@ -164,6 +182,33 @@ pub(crate) fn ssh_bastion_mode_running() -> bool {
     }
 }
 
+/// 资源模式按 kind 规范化（启动时固化，纯函数便于单测）。
+///
+/// - `client`：三个 kind 通用；
+/// - `multi`（多机 / 多会话）：仅 SSH（多机）与 DB（多会话）；
+/// - `bastion`：仅 SSH；
+/// - kind 不支持的模式回退 `bound` 并告警，其余未知值一律按 `bound`。
+fn resolve_resource_mode(kind: McpKind, mode: &str) -> &'static str {
+    match mode {
+        "client" => "client",
+        "multi" if matches!(kind, McpKind::Ssh | McpKind::Db) => "multi",
+        "bastion" if kind == McpKind::Ssh => "bastion",
+        "multi" | "bastion" => {
+            log::warn!(
+                "[mcp] {} 不支持{}模式，已回退为单资源绑定",
+                kind.label(),
+                if mode == "multi" {
+                    "多机 / 多会话"
+                } else {
+                    "堡垒机"
+                }
+            );
+            "bound"
+        }
+        _ => "bound",
+    }
+}
+
 /// 启动 MCP 服务端。
 ///
 /// 绑定 `host:port`，用 `token` 做 Bearer 校验。成功后后台 spawn 一个 axum 任务运行，
@@ -175,11 +220,13 @@ pub(crate) fn ssh_bastion_mode_running() -> bool {
 /// `resource_mode == "client"`（客户端直连）时传 `None`，目标与凭据由调用方在
 /// 工具参数中传入。若该 kind 已有实例运行则返回错误。
 ///
-/// `bound_resource_ids` 是多机模式（`resource_mode == "multi"`，仅 SSH）绑定的
-/// 会话 id 集合；其它模式传空 Vec。
+/// `bound_resource_ids` 是多机 / 多会话模式（`resource_mode == "multi"`，SSH 为
+/// 会话 id 集合、DB 为 profile id 集合）绑定的资源 id 集合；其它模式传空 Vec。
 ///
-/// `bastion` 是堡垒机模式的运行参数（登录后命令 / 基础连接保持时长 /
-/// 会话空闲回收），经 [`bastion::configure`] 注入。
+/// `conn_keep_minutes` 是「连接保持」时长（分钟，仅 SSH kind 使用）：会话配置 /
+/// 多机模式的 exec 连接缓存、堡垒机模式的基础连接空闲多久后断开，0 = 不保持。
+///
+/// `bastion` 是堡垒机模式的运行参数（登录后命令 / 会话空闲回收），其它模式忽略。
 #[allow(clippy::too_many_arguments)]
 pub async fn start_mcp_server(
     kind: McpKind,
@@ -195,6 +242,7 @@ pub async fn start_mcp_server(
     resource_mode: String,
     run_mode: String,
     enable_log: bool,
+    conn_keep_minutes: u32,
     bastion: bastion::BastionOptions,
 ) -> AppResult<()> {
     {
@@ -210,31 +258,16 @@ pub async fn start_mcp_server(
     // 启动时设置运行模式。
     set_run_mode(kind, &run_mode);
 
-    // 资源模式规范化：multi / bastion 仅 SSH kind 支持（其它 kind 回退 bound），
-    // 其余按 client / bound 处理。
-    let resource_mode = match resource_mode.as_str() {
-        "client" => "client",
-        "multi" if kind == McpKind::Ssh => "multi",
-        "multi" => {
-            log::warn!("[mcp] {} 不支持多机模式，已回退为单资源绑定", kind.label());
-            "bound"
-        }
-        "bastion" if kind == McpKind::Ssh => "bastion",
-        "bastion" => {
-            log::warn!(
-                "[mcp] {} 不支持堡垒机模式，已回退为单资源绑定",
-                kind.label()
-            );
-            "bound"
-        }
-        _ => "bound",
-    };
+    // 资源模式规范化：见 [`resolve_resource_mode`]。
+    let resource_mode = resolve_resource_mode(kind, &resource_mode).to_string();
     let bound_resource_id = bound_resource_id.unwrap_or_default();
-    // 多机模式：空集合视为配置错误（启动前应已校验，双保险）。
+    // 多机 / 多会话模式：空集合视为配置错误（启动前应已校验，双保险）。
     if resource_mode == "multi" && bound_resource_ids.is_empty() {
-        return Err(AppError::Config(
-            "SSH MCP 多机模式未勾选任何机器：请先在 MCP 页面勾选至少一台".into(),
-        ));
+        return Err(AppError::Config(format!(
+            "{} 未勾选任何{}：请先在 MCP 页面勾选至少一个",
+            kind.label(),
+            multi_target_noun(kind)
+        )));
     }
     // 绑定来源规范化：仅 "terminal" 视为终端标签页绑定，其余一律按 "config"。
     // （commands 层已校验合法性，这里双保险。）
@@ -277,19 +310,33 @@ pub async fn start_mcp_server(
         let bound_desc = if resource_mode == "client" {
             "(客户端直连，未绑定)".to_string()
         } else if resource_mode == "multi" {
-            // 启动时快照机器清单（热切换的变更由逐条执行日志体现）。
-            exec::multi_machines(&state, &bound_resource_ids)
-                .map(|ms| {
-                    format!(
-                        "(多机 {} 台) {}",
-                        ms.len(),
-                        ms.iter()
-                            .map(|m| m.display_name.as_str())
-                            .collect::<Vec<_>>()
-                            .join("、")
-                    )
-                })
-                .unwrap_or_else(|e| format!("(多机) 机器清单解析失败: {}", e))
+            // 启动时快照授权目标清单（热切换的变更由逐条执行日志体现）。
+            match kind {
+                McpKind::Db => exec::multi_databases(&state, &bound_resource_ids)
+                    .map(|ds| {
+                        format!(
+                            "(多会话 {} 个) {}",
+                            ds.len(),
+                            ds.iter()
+                                .map(|d| d.display_name.as_str())
+                                .collect::<Vec<_>>()
+                                .join("、")
+                        )
+                    })
+                    .unwrap_or_else(|e| format!("(多会话) 连接清单解析失败: {}", e)),
+                _ => exec::multi_machines(&state, &bound_resource_ids)
+                    .map(|ms| {
+                        format!(
+                            "(多机 {} 台) {}",
+                            ms.len(),
+                            ms.iter()
+                                .map(|m| m.display_name.as_str())
+                                .collect::<Vec<_>>()
+                                .join("、")
+                        )
+                    })
+                    .unwrap_or_else(|e| format!("(多机) 机器清单解析失败: {}", e)),
+            }
         } else if resource_mode == "bastion" {
             format!(
                 "(堡垒机) {}",
@@ -396,24 +443,30 @@ pub async fn start_mcp_server(
         );
     }
 
-    // 堡垒机模式：注入运行参数并启动后台回收任务（stop_mcp_server 时随 stop_all 终止）。
+    // SSH kind：回收任务与「连接保持」时长对各模式通用——会话配置 / 多机模式的
+    // exec 连接缓存、堡垒机模式的会话与基础连接，都由它按空闲回收（在
+    // stop_mcp_server 的同步段里停止）。
+    if kind == McpKind::Ssh {
+        conn::set_keep_minutes(conn_keep_minutes);
+        bastion::start_reaper();
+    }
+    // 堡垒机模式：注入运行参数。
     if resource_mode == "bastion" {
         let login_cmd = bastion.post_login_command.trim().to_string();
-        let base_idle = bastion.base_idle_minutes;
+        let keep = conn::keep_minutes();
         let session_idle = bastion.session_idle_minutes;
         bastion::configure(bastion);
-        bastion::start_reaper();
         log::info!(
-            "[mcp] SSH MCP 堡垒机模式：登录后命令「{}」｜基础连接保持 {}｜会话空闲回收 {}",
+            "[mcp] SSH MCP 堡垒机模式：登录后命令「{}」｜连接保持 {}｜会话空闲回收 {}",
             if login_cmd.is_empty() {
                 "（未配置）"
             } else {
                 &login_cmd
             },
-            if base_idle == 0 {
+            if keep == 0 {
                 "不保持（用完即断）".to_string()
             } else {
-                format!("{} 分钟", base_idle)
+                format!("{} 分钟", keep)
             },
             if session_idle == 0 {
                 "已关闭".to_string()
@@ -442,14 +495,20 @@ pub fn stop_mcp_server(kind: McpKind) -> AppResult<()> {
             h.sse_shutdown.notify_waiters();
             // 2. 发送 graceful shutdown 信号，让 axum 优雅退出。
             let _ = h.shutdown_tx.send(());
-            // 3. 堡垒机模式：停止空闲回收并断开全部堡垒机会话（与 4 的兜底
-            //    任务一样，本函数是同步的，须经 async_runtime spawn）。
+            // 3. SSH kind：在**同步段**里先收掉「服务停止就该结束」的两样——已认证
+            //    连接缓存（在途调用结束后才真正断开）与回收任务。之后的异步清理
+            //    不能再碰它们：「停止后立即重启」时它可能晚于新实例启动，误伤新
+            //    实例刚建立的连接与回收任务。
+            // 4. 堡垒机模式：断开全部堡垒机会话（与 5 的兜底任务一样，本函数是
+            //    同步的，须经 async_runtime spawn）。
             if kind == McpKind::Ssh {
+                conn::drain();
+                bastion::stop_reaper();
                 tauri::async_runtime::spawn(async move {
                     bastion::stop_all().await;
                 });
             }
-            // 4. 兜底任务：3 秒后仍未退出则 abort（abort 与 join 解耦，join 被
+            // 5. 兜底任务：3 秒后仍未退出则 abort（abort 与 join 解耦，join 被
             //    timeout 消费后仍可 abort）。
             let join = h.join;
             let abort = h.abort;
@@ -481,8 +540,14 @@ pub fn rebind_mcp(kind: McpKind, bound_source: &str, resource_id: &str) -> AppRe
     let guard = SERVERS.lock();
     match guard.get(&kind) {
         Some(h) => {
+            let previous = h.shared.bound_resource_id.lock().clone();
             *h.shared.bound_source.lock() = bound_source.to_string();
             *h.shared.bound_resource_id.lock() = resource_id.to_string();
+            // 换绑后旧资源已不在授权范围内：它的缓存连接立即移出（会话配置 /
+            // 堡垒机模式；在途调用结束后才真正断开，不掐断正在执行的命令）。
+            if previous != resource_id {
+                conn::release(&previous);
+            }
             log::info!(
                 "[mcp] {} 热切换绑定：来源 {}, 资源 {}",
                 kind.label(),
@@ -527,27 +592,37 @@ pub fn rotate_token(kind: McpKind, token: &str) -> bool {
     true
 }
 
-/// 运行中热切换多机模式的机器集合，立即生效无需重启。
+/// 运行中热切换多机 / 多会话模式的授权目标集合，立即生效无需重启。
 ///
-/// 由 `commands::mcp::mcp_rebind_multi` 调用（ids 已做存在性校验）。
-/// 热切换后 tools/list 会按新集合生成 target 枚举；已建立的客户端会话可能
-/// 缓存旧 schema，其旧 target 会执行失败并收到可用目标清单，模型可自行纠正。
-/// 服务未运行或非 multi 模式时返回错误。
+/// 由 `commands::mcp::mcp_rebind_multi` 调用（ids 已做存在性校验）：SSH 传会话
+/// id 集合，DB 传 profile id 集合。热切换后 tools/list 会按新集合生成 target
+/// 枚举；已建立的客户端会话可能缓存旧 schema，其旧 target 会执行失败并收到
+/// 可用目标清单，模型可自行纠正。服务未运行或非 multi 模式时返回错误。
 pub fn rebind_mcp_multi(kind: McpKind, resource_ids: &[String]) -> AppResult<()> {
     let guard = SERVERS.lock();
     match guard.get(&kind) {
         Some(h) => {
             if h.shared.resource_mode != "multi" {
                 return Err(AppError::InvalidInput(format!(
-                    "{} 当前不在多机模式运行（切换模式需重启服务）",
-                    kind.label()
+                    "{} 当前不在{}模式运行（切换模式需重启服务）",
+                    kind.label(),
+                    multi_mode_label(kind)
                 )));
             }
             *h.shared.bound_resource_ids.lock() = resource_ids.to_vec();
+            // 移出授权集合的机器：缓存连接立即移出（在途调用结束后才真正断开，
+            // 不掐断正在执行的命令）。**仅 SSH**：连接缓存按会话配置 id 归属
+            // SSH MCP，DB 的 profile id 与之无关——拿 DB 的 id 集合去 retain 会把
+            // 正在运行的 SSH MCP 的缓存连接全部误清。
+            if kind == McpKind::Ssh {
+                conn::retain_only(resource_ids);
+            }
             log::info!(
-                "[mcp] {} 多机模式热切换：{} 台机器",
+                "[mcp] {} {}模式热切换：{} 个{}",
                 kind.label(),
-                resource_ids.len()
+                multi_mode_label(kind),
+                resource_ids.len(),
+                multi_target_noun(kind)
             );
             Ok(())
         }
@@ -575,8 +650,8 @@ struct SharedState {
     /// 该实例是 SSH MCP 还是 DB MCP（决定对外暴露哪个工具）。
     kind: McpKind,
     /// 资源模式："bound"（绑定本地资源）| "client"（客户端直连，目标/凭据来自参数）
-    /// | "multi"（多机模式，仅 SSH：绑定一组会话，由外部 AI 按 target 参数自选目标）。
-    /// 决定工具定义、目标解析与确认请求的脱敏行为。
+    /// | "multi"（多机 / 多会话：SSH 绑定一组会话、DB 勾选一组连接，由外部 AI 按
+    /// target 参数自选目标）。决定工具定义、目标解析与确认请求的脱敏行为。
     resource_mode: String,
     /// 绑定来源："config"（绑定会话配置，执行时新建短连接，默认）|
     /// "terminal"（绑定已打开的终端标签页，命令写入该终端 PTY 执行，支持
@@ -587,10 +662,12 @@ struct SharedState {
     /// 终端实例 id（bound_source=terminal）。工具执行时按此 id 解析目标，
     /// 外部客户端无需传连接名。client 模式下为空串。
     bound_resource_id: Mutex<String>,
-    /// 多机模式（multi）绑定的 SSH 会话 id 集合（其它模式为空）。用 Mutex 包裹
-    /// 支持运行中热切换（`mcp_rebind_multi`）；执行时按 target 展示名在其中路由。
+    /// multi 模式绑定的授权目标 id 集合（SSH 会话 id / DB profile id；其它模式
+    /// 为空）。用 Mutex 包裹支持运行中热切换（`mcp_rebind_multi`）；执行时按
+    /// target 展示名在其中路由。
     bound_resource_ids: Mutex<Vec<String>>,
-    /// 绑定的具体数据库名（仅 kind=Db 有效）。设置后 exec_sql 只针对该库。
+    /// 绑定的具体数据库名（仅 kind=Db 的 bound 模式有效）。设置后 exec_sql 只
+    /// 针对该库；multi 模式下各连接用自身的默认库（或调用方传的 database 参数）。
     bound_database: Option<String>,
     /// 当前生效的 Bearer token。用 Mutex 包裹支持运行中更换（[`rotate_token`]）。
     token: Mutex<String>,
@@ -1263,15 +1340,27 @@ async fn dispatch_request(
             JsonRpcResponse::success(req.id.clone(), result)
         }
         "tools/list" => {
-            // 多机模式：机器清单现算（热切换后立即反映新集合），驱动 target 枚举。
-            // 宽松解析：个别会话被删除时跳过（其余机器照常暴露）。
-            let machines = if shared.kind == McpKind::Ssh && shared.resource_mode == "multi" {
+            // 多机 / 多会话模式：授权目标清单现算（热切换后立即反映新集合），驱动
+            // target 枚举。宽松解析：个别目标被删除时跳过（其余照常暴露）。
+            let multi_mode = shared.resource_mode == "multi";
+            let machines = if shared.kind == McpKind::Ssh && multi_mode {
                 exec::multi_machines_lenient(
                     &shared.state,
                     &shared.bound_resource_ids.lock(),
                     false,
                 )
                 .map(|(ms, _)| ms)
+                .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let databases = if shared.kind == McpKind::Db && multi_mode {
+                exec::multi_databases_lenient(
+                    &shared.state,
+                    &shared.bound_resource_ids.lock(),
+                    false,
+                )
+                .map(|(ds, _)| ds)
                 .unwrap_or_default()
             } else {
                 Vec::new()
@@ -1288,6 +1377,7 @@ async fn dispatch_request(
                 &shared.bound_source.lock(),
                 shared.bound_database.as_deref(),
                 &machines,
+                &databases,
                 bound_account_kind.as_deref(),
             );
             // 本地技能工具与 kind / 资源模式无关，追加在实例自身的工具后面
@@ -1481,6 +1571,7 @@ where
 ///   连接名——外部客户端只需传 command / sql。
 /// - client 模式：目标与凭据从 arguments 解析（host/port/username/password），
 ///   确认请求中的参数副本会剔除 password（防明文出现在前端浮层/事件）。
+/// - multi 模式：按 arguments 的 target 在授权集合内路由（SSH / DB）。
 ///
 /// 写操作仍经人工确认；`client_name` 用于确认卡片与日志标注来源客户端。
 async fn handle_tool_call(
@@ -1544,7 +1635,8 @@ async fn handle_tool_call(
         ))));
     }
 
-    // 只读工具（list_files / list_machines / bastion_list_*）跳过人工确认，直接执行。
+    // 只读工具（list_files / list_machines / list_databases / bastion_list_*）跳过
+    // 人工确认，直接执行。
     if tools::is_readonly_tool(name) {
         // list_machines（多机模式专用）：无 target 参数、无需解析执行目标，
         // 直接返回授权机器清单（非 multi 模式调用则拒绝，防越权枚举）。
@@ -1565,6 +1657,33 @@ async fn handle_tool_call(
                 crate::audit::approval::AUTO,
                 "多机模式",
                 "[只读] 列出授权机器清单",
+                arguments,
+                &res,
+                0,
+            );
+            return tool_text_result(res);
+        }
+        // list_databases（多会话模式专用）：同理，返回授权数据库连接清单。
+        if name == "list_databases" {
+            if shared.kind != McpKind::Db || shared.resource_mode != "multi" {
+                return tool_text_result(Err(AppError::InvalidInput(
+                    "list_databases 仅在多会话模式下可用".into(),
+                )));
+            }
+            let databases = exec::multi_databases_lenient(
+                &shared.state,
+                &shared.bound_resource_ids.lock(),
+                false,
+            )
+            .map(|(ds, _)| ds);
+            let res = databases.map(|ds| tools::format_databases(&ds));
+            log_execution(
+                shared,
+                client_name,
+                name,
+                crate::audit::approval::AUTO,
+                "多会话模式",
+                "[只读] 列出授权数据库连接清单",
                 arguments,
                 &res,
                 0,
@@ -1618,7 +1737,7 @@ async fn handle_tool_call(
         return tool_text_result(res);
     }
 
-    // 解析本次调用的执行目标（bound：绑定资源；client：参数直连）。
+    // 解析本次调用的执行目标（bound：绑定资源；client：参数直连；multi：按 target 路由）。
     let target = match resolve_target(shared, arguments) {
         Ok(t) => t,
         Err(e) => return tool_text_result(Err(e)),
@@ -1637,14 +1756,21 @@ async fn handle_tool_call(
     // - manual：人工确认（默认）；
     // - auto：全部自动执行；
     // - whitelist：白名单内自动放行（SSH=命令白名单、DB=只读 SQL），其余确认。
-    // 例外：文件传输工具（upload_file / download_file / bastion_upload_file /
+    // 例外：文件工具（upload_file / download_file / bastion_upload_file /
     // bastion_download_file）读写**本机任意路径**（localPath 不设沙箱是功能刚需
     // ——外部客户端要把本机任意文件上传到 S3/SFTP/目标主机），无论何种模式都
     // 必须人工确认；确认卡片会展示完整的本地/远端路径与目标，用户可见可控。
+    // DB 的 SQL 文件工具（export_sql / source_sql）同理：一个写本机文件、一个读
+    // 本机文件并执行其中的全部 SQL，同样强制确认。
     let mode = run_mode_of(shared.kind);
     let is_file_tool = matches!(
         name,
-        "upload_file" | "download_file" | "bastion_upload_file" | "bastion_download_file"
+        "upload_file"
+            | "download_file"
+            | "bastion_upload_file"
+            | "bastion_download_file"
+            | "export_sql"
+            | "source_sql"
     );
     let whitelist_hit = mode == "whitelist"
         && !is_file_tool
@@ -1793,6 +1919,8 @@ impl ResolvedTarget {
 /// - bound 模式：校验绑定资源非空，展示名为资源名（找不到时回退占位）。
 /// - client 模式：从工具参数解析 host/port/username/password（password 必填，
 ///   仅本次调用使用），展示名为 `user@host:port`。
+/// - multi 模式（SSH / DB）：按工具参数 target 在授权集合内路由，越权 / 缺失
+///   target 报错并回显可用清单（模型可自行纠正）。
 fn resolve_target(shared: &SharedState, arguments: &Value) -> Result<ResolvedTarget, AppError> {
     let client_mode = shared.resource_mode == "client";
     match shared.kind {
@@ -1906,6 +2034,37 @@ fn resolve_target(shared: &SharedState, arguments: &Value) -> Result<ResolvedTar
                 password,
             })
         }
+        // 多会话模式：从工具参数 target（展示名）在勾选的连接集合内路由。
+        // 不在集合内 / 缺失 target 都报错并回显可用清单（模型可自行纠正）。
+        // 宽松解析：个别连接被删除时跳过（其余连接照常可用）。
+        McpKind::Db if shared.resource_mode == "multi" => {
+            let ids = shared.bound_resource_ids.lock().clone();
+            if ids.is_empty() {
+                return Err(AppError::Config(
+                    "多会话模式未勾选任何数据库连接：请先在 X-Term 的 MCP 页面勾选".into(),
+                ));
+            }
+            let (databases, _) = exec::multi_databases_lenient(&shared.state, &ids, false)?;
+            let target = arguments
+                .get("target")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if target.is_empty() {
+                return Err(AppError::InvalidInput(format!(
+                    "多会话模式必须传 target 参数指定目标数据库连接。可用目标：{}",
+                    databases
+                        .iter()
+                        .map(|d| d.display_name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("、")
+                )));
+            }
+            let d = exec::multi_resolve_database(&databases, target)?;
+            Ok(ResolvedTarget::Bound {
+                resource_id: d.id.clone(),
+                display: d.display_name.clone(),
+            })
+        }
         McpKind::Db => {
             if shared.bound_resource_id.lock().is_empty() {
                 return Err(AppError::InvalidInput(format!(
@@ -1945,7 +2104,7 @@ fn resolve_target(shared: &SharedState, arguments: &Value) -> Result<ResolvedTar
 ///
 /// - [`run_ssh_tool`]：exec_ssh / 文件三件套（bound/terminal/multi/client 四模式）
 ///   + 堡垒机模式的 7 个 bastion_* 工具；
-/// - [`run_db_tool`]：exec_sql（bound / client）；
+/// - [`run_db_tool`]：exec_sql（bound / multi / client）；
 /// - [`run_file_tool`]：文件三件套，绑定文件账号（S3 / FTP / FTPS / SMB / NFS，仅 bound）。
 async fn run_target(
     shared: &Arc<SharedState>,
@@ -2191,7 +2350,8 @@ async fn run_ssh_tool(
     }
 }
 
-/// DB kind 的工具执行分派（exec_sql；Bound=绑定 profile / Direct=客户端直连）。
+/// DB kind 的工具执行分派（exec_sql / export_sql / source_sql；Bound=绑定 profile 或
+/// 多会话模式按 target 路由到的连接 / Direct=客户端直连）。
 async fn run_db_tool(
     shared: &Arc<SharedState>,
     tool_name: &str,
@@ -2204,12 +2364,14 @@ async fn run_db_tool(
             let limit = exec::arg_limit(arguments);
             match target {
                 ResolvedTarget::Bound { resource_id, .. } => {
+                    // 默认库见 db_default_database。
+                    let database = db_default_database(shared, arguments);
                     exec::exec_sql_by_id(
                         &shared.state,
                         resource_id,
                         &sql,
                         limit,
-                        shared.bound_database.as_deref(),
+                        database.as_deref(),
                     )
                     .await
                 }
@@ -2242,11 +2404,79 @@ async fn run_db_tool(
                 }
             }
         }
+        // SQL 文件导出 / 执行：与文件传输工具一样任何模式都强制确认（见
+        // handle_tool_call 的 is_file_tool），这里只管执行。
+        "export_sql" => {
+            let local_path = exec::arg_local_path(arguments)?;
+            let spec = exec::arg_export_spec(arguments);
+            let source = db_source(shared, target, arguments)?;
+            exec::export_sql(&shared.state, &source, &spec, &local_path).await
+        }
+        "source_sql" => {
+            let local_path = exec::arg_local_path(arguments)?;
+            let limit = exec::arg_source_timeout(arguments);
+            let source = db_source(shared, target, arguments)?;
+            exec::source_sql(&shared.state, &source, &local_path, limit).await
+        }
         other => Err(AppError::InvalidInput(format!(
             "{} 不提供工具 `{}`",
             shared.kind.label(),
             other
         ))),
+    }
+}
+
+/// DB 工具的默认库：client / multi 模式取工具参数 `database`（可选，覆盖连接的
+/// 默认库）；绑定模式用页面绑定的具体库（bound_database）。
+fn db_default_database(shared: &SharedState, arguments: &Value) -> Option<String> {
+    if shared.resource_mode == "client" || shared.resource_mode == "multi" {
+        exec::arg_database(arguments)
+    } else {
+        shared.bound_database.clone()
+    }
+}
+
+/// export_sql / source_sql 的数据库来源：Bound（绑定的 / 多会话按 target 路由到的
+/// profile）或 Direct（客户端直连参数）；标签沿用确认卡片上的展示名，写进导出
+/// 文件头的「来源」。
+fn db_source(
+    shared: &SharedState,
+    target: &ResolvedTarget,
+    arguments: &Value,
+) -> AppResult<exec::DbSource> {
+    let database = db_default_database(shared, arguments);
+    match target {
+        ResolvedTarget::Bound {
+            resource_id,
+            display,
+        } => Ok(exec::DbSource {
+            label: display.clone(),
+            database,
+            how: exec::DbHow::Profile {
+                profile_id: resource_id.clone(),
+            },
+        }),
+        ResolvedTarget::Direct {
+            host,
+            port,
+            username,
+            password,
+            display,
+        } => Ok(exec::DbSource {
+            label: display.clone(),
+            database,
+            how: exec::DbHow::Direct {
+                kind: exec::arg_db_kind(arguments),
+                host: host.clone(),
+                port: *port,
+                username: username.clone(),
+                password: password.clone(),
+            },
+        }),
+        // DB MCP 不会产生 Terminal 目标（resolve_target 已限定），防御性分支。
+        ResolvedTarget::Terminal { .. } => Err(AppError::InvalidInput(
+            "数据库 MCP 不支持终端标签页绑定".into(),
+        )),
     }
 }
 
@@ -2607,5 +2837,21 @@ mod tests {
         let (now, mut sessions) = clock(&[1, 2, 3]);
         assert!(prune_streamable_sessions(&mut sessions, now, STREAMABLE_SESSION_TTL, 3).is_empty());
         assert_eq!(sessions.len(), 3);
+    }
+
+    /// DB MCP 支持多会话模式（multi）。此前 multi 仅 SSH 支持：DB 配成 multi 会被
+    /// 回退成单资源绑定（而启动校验又要求绑定单个连接）。
+    #[test]
+    fn db_kind_supports_multi_mode() {
+        assert_eq!(resolve_resource_mode(McpKind::Db, "multi"), "multi");
+        assert_eq!(resolve_resource_mode(McpKind::Ssh, "multi"), "multi");
+        // File 不支持多机 / 堡垒机；堡垒机仅 SSH。
+        assert_eq!(resolve_resource_mode(McpKind::File, "multi"), "bound");
+        assert_eq!(resolve_resource_mode(McpKind::Db, "bastion"), "bound");
+        assert_eq!(resolve_resource_mode(McpKind::Ssh, "bastion"), "bastion");
+        // 直连各 kind 通用；未知值按绑定模式。
+        assert_eq!(resolve_resource_mode(McpKind::Db, "client"), "client");
+        assert_eq!(resolve_resource_mode(McpKind::Db, "nonsense"), "bound");
+        assert_eq!(resolve_resource_mode(McpKind::Db, "bound"), "bound");
     }
 }

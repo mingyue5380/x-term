@@ -11,12 +11,15 @@
   - "client"（客户端直连）：免绑定实例，调用方在工具参数中传
     host/port/username/password，凭据即用即弃、不存储不落日志。
     （File MCP 不支持 client 模式）
-  - "multi"（多机模式，仅 SSH）：勾选一组 SSH 会话授权给外部 AI，工具调用必传
-    target（授权机器名，重名自动加 #序号 后缀），由 AI 自行决定每次执行的目标
-    机器；越权 target 被拒绝。运行中调整勾选可热切换即时生效。
+  - "multi"（多机 / 多会话模式，SSH 与 DB）：勾选一组资源（SSH 会话 / 数据库连接）
+    授权给外部 AI，工具调用必传 target（授权目标的展示名，重名自动加 #序号 后缀），
+    由 AI 自行决定每次执行的目标；越权 target 被拒绝。DB 另暴露只读 list_databases
+    供 AI 路由（跨库联查、把数据从一个库处理到另一个库）。运行中调整勾选可热切换即时生效。
 
   功能：
   - 资源模式开关（直连模式隐藏绑定 UI 并展示安全提示；File kind 隐藏此开关）。
+  - 连接保持（仅 SSH 的会话配置 / 多机 / 堡垒机模式）：已认证的连接空闲多久后
+    断开，保存即生效；0 = 不保持。
   - 绑定资源下拉（启动前/后均可改；运行中改后提示"需重启生效"，
     multi 模式的勾选集合变更可热切换）。
   - 监听地址（默认 127.0.0.1；可改为 0.0.0.0 / 局域网 IP 对外开放）与端口可编辑。
@@ -39,6 +42,7 @@ import { fileAccountLabel, fileAccountList } from "@/api/fileBackend";
 import type { FileAccount } from "@/api/fileBackend";
 import type { McpBoundSource, McpInstanceConfig, McpKind } from "@/api/mcp";
 import type { DbProfile, Session } from "@/api/types";
+import { normalizeKind } from "@/stores/db";
 
 const props = defineProps<{ kind: McpKind }>();
 
@@ -57,6 +61,7 @@ const loadingDbs = ref(false);
 
 const isSsh = computed(() => props.kind === "ssh");
 const isFile = computed(() => props.kind === "file");
+const isDb = computed(() => props.kind === "db");
 /** kind 中文标题。 */
 const title = computed(() => (isSsh.value ? "SSH MCP" : isFile.value ? "File MCP" : "DB MCP"));
 /** 该 kind 对外暴露的工具说明（按资源模式/绑定来源分支）。 */
@@ -68,7 +73,9 @@ const toolHint = computed(() => {
   if (clientMode.value) {
     return isSsh.value
       ? "对外暴露 exec_ssh(host/port/username/password/command)：目标服务器由调用方在参数中指定，免绑定本地实例。"
-      : "对外暴露 exec_sql(host/port/username/password/database/sql)：目标数据库由调用方在参数中指定，免绑定本地实例。";
+      : "对外暴露 exec_sql(host/port/username/password/database/sql)，以及 export_sql / source_sql\
+（把表或查询结果导出为本地 SQL 文件 / 执行本地 SQL 文件，任何运行模式下都需人工确认）：\
+目标数据库由调用方在参数中指定，免绑定本地实例。";
   }
   if (bastionMode.value) {
     return "对外暴露 bastion_list_hosts（只读，列资产菜单）/ bastion_create_session(host)（进入目标主机，返回 sessionId）\
@@ -79,9 +86,15 @@ AI 经下方绑定的堡垒机（SSH 会话配置）按需进出资产主机：�
 动态口令/MFA 仅在首次建立连接时输入一次；若配置了登录后命令会先执行它。会话空闲自动回收。";
   }
   if (multiMode.value) {
-    return "对外暴露 exec_ssh(target, command) / list_files / upload_file / download_file（均需 target）\
+    return isSsh.value
+      ? "对外暴露 exec_ssh(target, command) / list_files / upload_file / download_file（均需 target）\
 与只读 list_machines()（机器清单）。target 由外部 AI 从下方勾选的机器中自行选择，\
-越权 target 会被拒绝并回显可用清单。";
+越权 target 会被拒绝并回显可用清单。"
+      : "对外暴露 exec_sql(target, sql[, database])、export_sql / source_sql（把表或查询结果导出为本地 SQL 文件 /\
+执行本地 SQL 文件，任何运行模式下都需人工确认）与只读 list_databases()（连接清单）。\
+target 由外部 AI 从下方勾选的连接中自行选择，越权 target 会被拒绝并回显可用清单。\
+跨库联查 / 搬运数据时由 AI 分别对各个 target 调用（单次调用只落在一个连接上）；\
+数据量大时用 export_sql 从源库导出、再用 source_sql 导入目标库。";
   }
   if (terminalBound.value) {
     return "对外暴露 exec_ssh(command)：命令写入下方绑定的终端标签页执行（支持 A→B→C 跳板嵌套，\
@@ -91,7 +104,8 @@ upload_file / download_file：经 ZMODEM（rz / sz）在该终端当前所在的
   }
   return isSsh.value
     ? "对外暴露 exec_ssh(command)，目标服务器即下方绑定的 SSH 会话。"
-    : "对外暴露 exec_sql(sql)，目标数据库即下方绑定的连接。";
+    : "对外暴露 exec_sql(sql) 与 export_sql / source_sql（把表或查询结果导出为本地 SQL 文件 / 执行本地 SQL 文件，\
+任何运行模式下都需人工确认），目标数据库即下方绑定的连接。";
 });
 
 const config = computed(() => {
@@ -109,8 +123,26 @@ const loading = computed(() => mcp.loading[props.kind]);
 /** 客户端直连模式（免绑定实例）：目标与账密由调用方在工具参数中传入。File 不支持。 */
 const clientMode = computed(() => !isFile.value && config.value.resourceMode === "client");
 
-/** 多机模式（仅 SSH）：勾选一组机器授权给外部 AI，由 AI 按工具参数 target 自选目标。 */
-const multiMode = computed(() => isSsh.value && config.value.resourceMode === "multi");
+/**
+ * 多机 / 多会话模式（SSH 与 DB）：勾选一组资源（机器 / 数据库连接）授权给外部 AI，
+ * 由 AI 按工具参数 target 自选目标。File 不支持。
+ */
+const multiMode = computed(() => !isFile.value && config.value.resourceMode === "multi");
+
+/** 多机 / 多会话模式的叫法与勾选对象（界面文案）：SSH 是「多机模式 · 机器」，DB 是「多会话模式 · 数据库连接」。 */
+const multiModeLabel = computed(() => (isSsh.value ? "多机模式" : "多会话模式"));
+const multiTargetNoun = computed(() => (isSsh.value ? "机器" : "数据库连接"));
+const multiTargetUnit = computed(() => (isSsh.value ? "一台机器" : "一个数据库连接"));
+
+/** 多会话模式可勾选的连接：MCP 的 exec_sql 只支持 MySQL / PostgreSQL，SQLite 连接不列出。 */
+const mcpDbProfiles = computed(() =>
+  dbProfiles.value.filter((p) => normalizeKind(p.kind) !== "sqlite"),
+);
+
+/** 多会话模式多选项的展示名：连接名 + 地址 + 默认库（供用户辨认该勾哪个）。 */
+function dbProfileLabel(p: DbProfile): string {
+  return `${p.name} (${p.host}:${p.port}${p.defaultDatabase ? "/" + p.defaultDatabase : ""})`;
+}
 
 /** 堡垒机模式（仅 SSH）：绑定堡垒机 SSH 会话配置，以「会话」为单位按需进出资产主机。 */
 const bastionMode = computed(() => isSsh.value && config.value.resourceMode === "bastion");
@@ -132,7 +164,8 @@ const boundSource = computed<McpBoundSource>(
  * 模式 / 绑定方式（下拉框展示用）：
  * - "config"：会话配置绑定（bound + boundSource=config）
  * - "terminal"：终端标签页绑定（bound + boundSource=terminal）
- * - "multi"：多机模式（resourceMode=multi，仅 SSH：勾选一组机器，AI 按 target 自选）
+ * - "multi"：多机 / 多会话模式（resourceMode=multi，SSH / DB：勾选一组机器 / 数据库
+ *   连接，AI 按 target 自选）
  * - "bastion"：堡垒机模式（resourceMode=bastion，仅 SSH：绑定堡垒机会话配置，
  *   以「会话」为单位按需进出资产主机）
  * - "client"：客户端直连（resourceMode=client，免绑定）
@@ -149,6 +182,20 @@ const terminalBound = computed(
   () => isSsh.value && !clientMode.value && !multiMode.value && !bastionMode.value && boundSource.value === "terminal",
 );
 
+/** 「连接保持」适用的模式（仅 SSH）：会话配置 / 多机（exec 连接缓存）与堡垒机（基础连接）。 */
+const connKeepVisible = computed(
+  () =>
+    isSsh.value &&
+    (mode.value === "config" || multiMode.value || bastionMode.value),
+);
+
+/** 「连接保持」的说明（悬浮帮助）：含义随模式不同。 */
+const connKeepHint = computed(() =>
+  bastionMode.value
+    ? "堡垒机的 SSH 连接会完成一次认证（含动态口令/MFA），之后所有目标主机复用这条连接开新通道，不再要求验证码。这里配置它空闲多久后断开：期间的新请求都免 MFA；0 = 不保持（最后一个会话关闭即断开，下次需要重新验证）。保存即生效。"
+    : "exec_ssh 会复用已认证的连接：首次调用时连接并认证（启用动态口令/MFA 的服务器此时会弹一次验证码窗口），之后的调用直接复用，每条命令各开一个独立通道、不保留 cd / 环境变量等 shell 状态。这里配置连接空闲多久后断开；0 = 不保持（每条命令执行完就断开，下次重新握手认证——连续调用时较慢，启用 MFA 的服务器每次都要输验证码）。保存即生效。",
+);
+
 /** 模式 / 绑定方式的说明（悬浮帮助）。 */
 const modeHint = computed(() => {
   if (bastionMode.value) {
@@ -162,8 +209,17 @@ bastion_close_session 关闭。\n\
 会话空闲超过「会话空闲回收」时长会自动断开；切换到/离开本模式需重启服务。";
   }
   if (multiMode.value) {
+    if (isDb.value) {
+      return "勾选一组数据库连接授权给外部 AI：每次 exec_sql 由 AI 按连接名 / 地址 / 默认库 / 分组\
+自行决定目标（参数 target），另有只读 list_databases 列出连接清单。\
+适合跨库联查，或把数据从一个库处理到另一个库——AI 先在源库查询，再对目标库执行写入。\
+重名连接的目标名自动加 #序号 后缀；确认卡片与日志都会显示目标连接。\
+授权的是连接：AI 可在该连接账号有权限的库上执行 SQL（可用 database 参数指定库）。\
+运行中调整勾选即时生效；切换到/离开本模式需重启服务。";
+    }
     return "勾选一组机器授权给外部 AI：每次工具调用由 AI 按机器名 / 地址 / 标签自行决定目标\
 （参数 target）。重名机器的目标名自动加 #序号 后缀；确认卡片与日志都会显示目标机器。\
+exec_ssh 按机器复用已认证的连接（空闲超过「连接保持」时长后断开），从勾选里移出某台机器时它的连接立即断开。\
 运行中调整勾选即时生效；切换到/离开本模式需重启服务。";
   }
   if (terminalBound.value) {
@@ -174,14 +230,22 @@ bastion_close_session 关闭。\n\
     return "调用方在工具参数中传 host/port/username/password，凭据仅本次调用有效，\
 不存储不落日志。适用于调用方自带账密表的巡检场景。";
   }
-  return "命令通过新建短连接执行，不打扰终端；但只能到达本机直接连到的服务器，\
-无法执行到跳板后的主机（如 A→B→C 中的 C）。需要时切换为「终端标签页」。";
+  return "命令在 X-Term 自己建立的连接上执行，不打扰终端：首次调用时连接并认证，之后的调用\
+复用这条已认证连接，每条命令各开一个独立通道、不保留 cd / 环境变量等 shell 状态；\
+启用动态口令 / MFA 的服务器只在首次连接时验证一次。连接空闲超过「连接保持」时长后断开，\
+设为 0 则每次调用都新建连接。\
+只能到达本机直接连到的服务器，无法执行到跳板后的主机（如 A→B→C 中的 C）。需要时切换为「终端标签页」。";
 });
 
 /** 多机勾选控件的悬浮帮助。 */
 const machinesHint =
   "目标名即会话名（重名自动加 #序号 后缀），会连同地址与标签暴露给外部 AI 做路由决策。\
 AI 只能在勾选的机器里选择目标，越权 target 会被拒绝。";
+
+/** 多会话模式勾选控件的悬浮帮助。 */
+const databasesHint =
+  "目标名即连接名（重名自动加 #序号 后缀），会连同类型 / 地址 / 用户 / 默认库 / 分组暴露给外部 AI 做路由决策。\
+AI 只能在勾选的连接里选择目标，越权 target 会被拒绝；SQLite 连接不被 MCP 支持，不在列表里。";
 
 /** 运行模式选项（与 AI 助手的执行模式语义一致）。 */
 const RUN_MODE_OPTIONS: {
@@ -227,7 +291,8 @@ const runModeHint =
   "与 AI 助手的执行模式语义一致：手动运行 = 所有调用人工确认；\
 白名单运行 = 白名单内自动放行（SSH 为「设置 → AI」的命令白名单、DB 为只读 SQL、\
 文件为读操作），其余人工确认；自动运行 = 全部自动执行。\
-例外：upload_file / download_file 读写本机任意路径，任何模式下都强制人工确认。";
+例外：upload_file / download_file 读写本机任意路径，任何模式下都强制人工确认；\
+DB 的 export_sql / source_sql（写 / 读本机 SQL 文件并执行其中的 SQL）同理。";
 
 /** 记录执行日志开关的说明（悬浮帮助）。 */
 const logHint =
@@ -273,7 +338,8 @@ const hasResources = computed(() => {
       : sshSessions.value.length > 0;
   }
   if (isFile.value) return fileAccounts.value.length > 0;
-  return dbProfiles.value.length > 0;
+  // 多会话模式只能勾 MySQL / PostgreSQL 连接。
+  return (multiMode.value ? mcpDbProfiles.value : dbProfiles.value).length > 0;
 });
 
 /**
@@ -309,12 +375,19 @@ const boundResourceName = computed(() => {
     const ids = config.value.resourceIds ?? [];
     if (ids.length === 0) return "";
     // 按勾选集合计算带后缀的目标名（与确认卡片 / tools/list enum 完全一致）。
+    const pool: { id: string; name: string }[] = isSsh.value
+      ? sshSessions.value
+      : dbProfiles.value;
     const selected = ids
-      .map((id) => sshSessions.value.find((s) => s.id === id))
-      .filter((s): s is Session => !!s);
+      .map((id) => pool.find((r) => r.id === id))
+      .filter((r): r is { id: string; name: string } => !!r);
     const names = displayNamesOf(selected);
-    const labels = ids.map((id) => names.get(id) ?? "(会话已删除)");
-    return `多机模式 · 已授权 ${ids.length} 台：${labels.join("、")}`;
+    const labels = ids.map((id) =>
+      names.get(id) ?? (isSsh.value ? "(会话已删除)" : "(连接已删除)"),
+    );
+    return isSsh.value
+      ? `多机模式 · 已授权 ${ids.length} 台：${labels.join("、")}`
+      : `多会话模式 · 已授权 ${ids.length} 个连接：${labels.join("、")}`;
   }
   const id = config.value.resourceId;
   if (!id) return "";
@@ -422,7 +495,7 @@ async function loadDatabases(profileId: string) {
  * 组合映射：
  * - config  → resourceMode="bound" + boundSource="config"
  * - terminal→ resourceMode="bound" + boundSource="terminal"
- * - multi   → resourceMode="multi"（仅 SSH；勾选集合另选）
+ * - multi   → resourceMode="multi"（SSH / DB；勾选集合另选）
  * - client  → resourceMode="client"（忽略绑定）
  *
  * 规则：
@@ -473,7 +546,7 @@ async function onModeChange(value: string | number | boolean) {
   }
 }
 
-/** 多机模式勾选变更：保存配置；运行中热切换（mcp_rebind_multi）即时生效。 */
+/** 多机 / 多会话模式勾选变更：保存配置；运行中热切换（mcp_rebind_multi）即时生效。 */
 async function onMachinesChange() {
   await saveConfigAndMaybeWarn({ hotRebindMulti: true });
 }
@@ -511,15 +584,16 @@ async function saveConfigAndMaybeWarn(opts?: {
       const ids = config.value.resourceIds ?? [];
       if (ids.length === 0) {
         // 清空勾选：运行中的集合保持旧值，重新勾选后即时生效。
-        ElMessage.info("已保存。请勾选机器，勾选后将即时生效。");
+        ElMessage.info(`已保存。请勾选${multiTargetNoun.value}，勾选后将即时生效。`);
         return true;
       }
       try {
         const applied = await mcp.rebindMulti(props.kind, ids);
         // 区分"已即时生效"与"仅保存"（服务未运行或以其它模式运行），
         // 避免在 bound/client 模式运行中调整勾选时误导用户。
-        if (applied) ElMessage.success("机器集合已即时生效");
-        else ElMessage.info("配置已保存，服务（重）启动后生效");
+        if (applied) {
+          ElMessage.success(`${isSsh.value ? "机器" : "连接"}集合已即时生效`);
+        } else ElMessage.info("配置已保存，服务（重）启动后生效");
       } catch (e) {
         ElMessage.warning("热切换失败，重启服务后生效：" + String(e));
       }
@@ -582,6 +656,22 @@ async function saveRunMode() {
   }
 }
 
+/** 「连接保持」时长：保存配置（后端立即生效，无需重启）。 */
+async function saveConnKeep() {
+  try {
+    await mcp.saveConfig(props.kind);
+    lastSaved = { ...config.value };
+    ElMessage.success(
+      config.value.baseIdleMinutes === 0
+        ? "已设为不保持：连接用完即断（即时生效）"
+        : `连接保持已更新为 ${config.value.baseIdleMinutes} 分钟（即时生效）`,
+    );
+  } catch (e) {
+    rollbackConfig();
+    ElMessage.error("保存失败：" + String(e));
+  }
+}
+
 /** 「暴露本地技能」开关：保存配置（后端立即生效，无需重启）。 */
 async function saveExposeSkills() {
   try {
@@ -597,10 +687,10 @@ async function saveExposeSkills() {
 }
 
 async function start() {
-  // 多机模式：勾选集合非空即可（无单选 resourceId）。
+  // 多机 / 多会话模式：勾选集合非空即可（无单选 resourceId）。
   if (multiMode.value) {
     if ((config.value.resourceIds?.length ?? 0) === 0) {
-      ElMessage.warning("多机模式请先勾选至少一台机器");
+      ElMessage.warning(`${multiModeLabel.value}请先勾选至少${multiTargetUnit.value}`);
       return;
     }
   } else if (!clientMode.value && !config.value.resourceId) {
@@ -682,7 +772,7 @@ onMounted(async () => {
         <HelpTip :content="toolHint" />
       </div>
 
-      <!-- 模式 / 绑定方式（SSH 三选一、DB 二选一；File 仅支持绑定模式，隐藏） -->
+      <!-- 模式 / 绑定方式（SSH 五选一、DB 三选一；File 仅支持绑定模式，隐藏） -->
       <div v-if="!isFile" class="field-row">
         <label class="field-label">
           模式 / 绑定方式
@@ -696,9 +786,10 @@ onMounted(async () => {
           />
           <el-option
             value="config"
-            :label="isSsh ? '会话配置（新建连接执行）' : '会话配置（绑定数据库连接）'"
+            :label="isSsh ? '会话配置（复用连接执行）' : '会话配置（绑定数据库连接）'"
           />
           <el-option v-if="isSsh" value="multi" label="多机模式（勾选多台，AI 自选目标）" />
+          <el-option v-if="isDb" value="multi" label="多会话模式（勾选多个连接，AI 自选数据库）" />
           <el-option v-if="isSsh" value="bastion" label="堡垒机模式（经堡垒机按需进出主机）" />
           <el-option value="client" label="客户端直连（免绑定，调用方传账密）" />
         </el-select>
@@ -709,13 +800,14 @@ onMounted(async () => {
         <span>AI 以「会话」进出资产主机（查资产 → 建会话 → 执行 → 关闭）；所有主机会话复用同一条已认证连接，动态口令/MFA 只需在首次连接时输入一次。</span>
       </div>
 
-      <!-- 多机模式说明（单行细提示，详细规则见「模式 / 绑定方式」旁的帮助） -->
+      <!-- 多机 / 多会话模式说明（单行细提示，详细规则见「模式 / 绑定方式」旁的帮助） -->
       <div v-if="multiMode" class="compact-hint">
-        <span>调用需传 <code>target</code> 指定目标机器（AI 自行路由，越权将被拒绝）；调整勾选即时生效，切换模式需重启。</span>
+        <span v-if="isSsh">调用需传 <code>target</code> 指定目标机器（AI 自行路由，越权将被拒绝）；调整勾选即时生效，切换模式需重启。</span>
+        <span v-else>调用需传 <code>target</code> 指定目标数据库连接（AI 自行路由，越权将被拒绝）；跨库联查 / 搬运数据由 AI 分别对各连接调用。调整勾选即时生效，切换模式需重启。</span>
       </div>
 
       <!-- 多机模式：勾选授权机器集合 -->
-      <div v-if="multiMode" class="field-row">
+      <div v-if="multiMode && isSsh" class="field-row">
         <label class="field-label">
           授权机器（多选）
           <HelpTip :content="machinesHint" />
@@ -735,6 +827,31 @@ onMounted(async () => {
             :key="s.id"
             :label="`${s.name} (${s.host}:${s.port})`"
             :value="s.id"
+          />
+        </el-select>
+      </div>
+
+      <!-- 多会话模式（DB）：勾选授权的数据库连接集合（仅 MySQL / PostgreSQL） -->
+      <div v-if="multiMode && isDb" class="field-row">
+        <label class="field-label">
+          授权数据库连接（多选）
+          <HelpTip :content="databasesHint" />
+          <span class="required">*</span>
+        </label>
+        <el-select
+          v-model="selectedIds"
+          multiple
+          filterable
+          placeholder="勾选授权给外部 AI 的数据库连接（至少一个，仅 MySQL / PostgreSQL）"
+          class="field-control"
+          :disabled="!hasResources"
+          @change="onMachinesChange"
+        >
+          <el-option
+            v-for="p in mcpDbProfiles"
+            :key="p.id"
+            :label="dbProfileLabel(p)"
+            :value="p.id"
           />
         </el-select>
       </div>
@@ -806,7 +923,7 @@ onMounted(async () => {
         </el-select>
       </div>
 
-      <!-- 堡垒机模式：登录后命令 + 连接保持 + 会话回收 -->
+      <!-- 堡垒机模式：登录后命令 + 会话回收（中间的「连接保持」对会话配置 / 多机模式同样适用） -->
       <div v-if="bastionMode" class="field-row">
         <label class="field-label">
           登录后命令
@@ -821,10 +938,11 @@ onMounted(async () => {
         />
       </div>
 
-      <div v-if="bastionMode" class="field-row">
+      <!-- 连接保持（会话配置 / 多机：exec 连接缓存；堡垒机：基础连接）。保存即生效，无需重启 -->
+      <div v-if="connKeepVisible" class="field-row">
         <label class="field-label">
           连接保持（分钟）
-          <HelpTip content="堡垒机的 SSH 连接会完成一次认证（含动态口令/MFA），之后所有目标主机复用这条连接开新通道，不再要求验证码。这里配置它空闲多久后断开：期间的新请求都免 MFA；0 = 不保持（最后一个会话关闭即断开，下次需要重新验证）。改动需重启服务生效。" />
+          <HelpTip :content="connKeepHint" />
         </label>
         <el-input-number
           v-model="config.baseIdleMinutes"
@@ -833,7 +951,7 @@ onMounted(async () => {
           :step="5"
           controls-position="right"
           class="field-control"
-          @change="onFieldChange"
+          @change="saveConnKeep"
         />
       </div>
 
@@ -853,8 +971,8 @@ onMounted(async () => {
         />
       </div>
 
-      <!-- DB MCP：绑定具体数据库（仅 db kind + 绑定模式） -->
-      <div v-if="kind === 'db' && !clientMode" class="field-row">
+      <!-- DB MCP：绑定具体数据库（仅 db kind + 单选绑定模式；多会话模式各连接用自己的默认库） -->
+      <div v-if="isDb && !clientMode && !multiMode" class="field-row">
         <label class="field-label">
           绑定数据库（可选）
           <HelpTip content="选择后，exec_sql 将只在该库上执行（外部 AI 工具描述中会注明库名）。若连接不可达，可手动输入库名。" />
@@ -877,7 +995,9 @@ onMounted(async () => {
         <span>{{
           terminalBound
             ? "暂无已打开的 SSH 终端，请先在终端页打开一个终端（可嵌套登录后绑定该终端）"
-            : `暂无可用${isSsh ? "SSH 会话" : isFile ? "文件账号" : "数据库连接"}，请先在对应页面创建${isFile ? "" : "，或选择「客户端直连」模式"}`
+            : isDb && multiMode
+              ? "暂无可用的数据库连接（多会话模式仅支持 MySQL / PostgreSQL），请先在数据库页创建"
+              : `暂无可用${isSsh ? "SSH 会话" : isFile ? "文件账号" : "数据库连接"}，请先在对应页面创建${isFile ? "" : "，或选择「客户端直连」模式"}`
         }}</span>
       </div>
 
@@ -955,7 +1075,7 @@ onMounted(async () => {
                   : bastionMode
                     ? `堡垒机模式 · ${boundResourceName || "未绑定堡垒机"}`
                     : multiMode
-                      ? boundResourceName || "多机模式 · 未勾选机器"
+                      ? boundResourceName || `${multiModeLabel} · 未勾选${multiTargetNoun}`
                       : `已绑定 · ${boundResourceName || "—"}`
               }}
             </template>

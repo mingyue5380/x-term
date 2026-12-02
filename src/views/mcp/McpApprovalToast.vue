@@ -100,7 +100,11 @@ async function reject(requestId: string) {
 function toolLabel(toolName: string): string {
   if (toolName === "exec_ssh") return "执行 SSH 命令";
   if (toolName === "exec_sql") return "执行 SQL";
+  if (toolName === "export_sql") return "导出 SQL 文件";
+  if (toolName === "source_sql") return "执行 SQL 文件";
   if (toolName === "list_files") return "列目录";
+  if (toolName === "list_machines") return "列出授权机器";
+  if (toolName === "list_databases") return "列出授权数据库连接";
   if (toolName === "upload_file") return "上传文件";
   if (toolName === "download_file") return "下载文件";
   if (toolName === "bastion_create_session") return "堡垒机连接主机";

@@ -189,6 +189,10 @@ pub fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wr
         crate::commands::db::db_capabilities,
         crate::commands::db::db_default_table_query,
         crate::commands::db::db_execute_script,
+        crate::commands::db::db_export_sql_file,
+        crate::commands::db::db_check_sql_file,
+        crate::commands::db::db_source_sql_file,
+        crate::commands::db::db_cancel_sql_file,
         // mcp
         crate::commands::mcp::mcp_start,
         crate::commands::mcp::mcp_stop,

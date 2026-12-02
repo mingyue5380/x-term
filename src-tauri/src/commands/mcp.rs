@@ -2,7 +2,8 @@
 //!
 //! 两个独立 MCP 实例：
 //! - SSH MCP（`kind="ssh"`）：对外暴露 `exec_ssh`，绑定到一个 SSH 会话。
-//! - DB MCP（`kind="db"`）：对外暴露 `exec_sql`，绑定到一个 DB profile。
+//! - DB MCP（`kind="db"`）：对外暴露 `exec_sql`，绑定到一个 DB profile；多会话模式
+//!   （resource_mode="multi"）下勾选多个连接，由外部 AI 按工具参数 target 自选。
 //!
 //! 两者各自独立启停、监听地址/端口/token/绑定资源，配置持久化在 `mcp.json`。
 //!
@@ -51,19 +52,21 @@ pub struct McpInstanceConfig {
     /// 时必填；`"client"` 模式下忽略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_id: Option<String>,
-    /// 多机模式（`resource_mode == "multi"`，仅 SSH）勾选的 SSH 会话 id 集合。
-    /// 其它模式下忽略。
+    /// 多机 / 多会话模式（`resource_mode == "multi"`）勾选的资源 id 集合：SSH 为
+    /// 会话 id，DB 为 profile id。其它模式下忽略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_ids: Option<Vec<String>>,
     /// 资源模式："bound"（绑定本地资源，默认）| "client"（客户端直连，免绑定实例）
-    /// | "multi"（多机模式，仅 SSH：绑定一组会话，由外部 AI 按 target 自选目标）。
+    /// | "multi"（多机 / 多会话：SSH 绑定一组会话、DB 勾选一组连接，由外部 AI 按
+    /// target 自选目标）。
     ///
     /// - bound：启动要求绑定资源（resourceId），工具参数只传 command/sql，目标从绑定解析，
     ///   凭据从本地 vault 解析。
     /// - client：无需绑定资源，工具参数需携带 host/port/username/password 等目标信息，
     ///   凭据即用即弃、不存储不落日志。适合调用方自带账密表的巡检场景。
-    /// - multi：启动要求勾选至少一台机器（resourceIds 非空），工具参数必传 target
-    ///   （授权机器名），AI 自行决定每次调用落在哪台机器。
+    /// - multi：启动要求勾选至少一个目标（resourceIds 非空），工具参数必传 target
+    ///   （授权目标的展示名：SSH 为机器名、DB 为连接名），AI 自行决定每次调用落在
+    ///   哪个目标上（DB 场景如跨库联查、把数据从一个库搬到另一个库）。
     #[serde(default = "default_resource_mode")]
     pub resource_mode: String,
     /// 绑定来源（仅 bound 模式有效）："config"（绑定会话配置，默认；执行时新建
@@ -71,8 +74,9 @@ pub struct McpInstanceConfig {
     /// 支持 A→B→C 跳板嵌套场景）。仅 SSH kind 支持 terminal 来源。
     #[serde(default = "default_bound_source")]
     pub bound_source: String,
-    /// 绑定的具体数据库名（仅 db kind 有效）。设置后 exec_sql 只针对该库操作。
-    /// 为空则使用 profile 的 default_database。
+    /// 绑定的具体数据库名（仅 db kind 的会话配置模式有效）。设置后 exec_sql 只针对
+    /// 该库操作；为空则使用 profile 的 default_database。多会话模式（multi）不适用：
+    /// 各连接用自己的默认库，或由调用方传 database 参数指定。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound_database: Option<String>,
     /// 运行模式（与 AI 助手的执行模式语义一致）：
@@ -99,10 +103,15 @@ pub struct McpInstanceConfig {
     /// 空 / 未配置 = 不执行。要求无需交互输入（提权请配免密 sudo）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_login_command: Option<String>,
-    /// 堡垒机基础连接（完成 MFA 的那条）的空闲保持时长（分钟，仅 SSH + bastion 模式）。
+    /// 「连接保持」时长（分钟，仅 SSH kind）：已认证的连接空闲多久后断开。
     ///
-    /// 期间新请求复用该连接、不再要求 MFA；0 = 不保持（最后一个会话关闭即断开）。
-    /// 默认 30。上限见 [`crate::mcp::bastion::MAX_BASE_IDLE_MINUTES`]。
+    /// - 会话配置 / 多机模式：`exec_ssh` 复用已认证的连接（每条命令各开一个 exec
+    ///   通道），空闲超过该时长后断开。0 = 不保持：每条命令执行完即断开，下次
+    ///   重新握手认证。
+    /// - 堡垒机模式：作用于基础连接（完成 MFA 的那条）。期间新请求复用它、不再
+    ///   要求 MFA；0 = 最后一个目标会话关闭即断开。
+    ///
+    /// 默认 30，保存即生效。上限见 [`crate::mcp::conn::MAX_KEEP_MINUTES`]。
     #[serde(default = "default_base_idle_minutes")]
     pub base_idle_minutes: u32,
     /// 是否把本地技能库（「设置 › AI › 技能」里配置的技能目录，与 AI 助手共用）开放给
@@ -148,7 +157,7 @@ fn default_idle_timeout_minutes() -> u32 {
     15
 }
 
-/// 默认堡垒机基础连接保持时长（分钟）。
+/// 默认「连接保持」时长（分钟）。
 fn default_base_idle_minutes() -> u32 {
     30
 }
@@ -163,7 +172,7 @@ fn default_bound_source() -> String {
     "config".into()
 }
 
-/// 规范化资源模式：仅 `"client"`（直连）、`"multi"`（多机，仅 SSH）与
+/// 规范化资源模式：仅 `"client"`（直连）、`"multi"`（多机 / 多会话，SSH 与 DB）与
 /// `"bastion"`（堡垒机，仅 SSH）为特殊模式，其余一律按 `"bound"` 处理
 /// （防配置文件被手动改坏导致意外直连/越权多机）。
 pub(crate) fn normalize_resource_mode(m: &str) -> String {
@@ -294,6 +303,25 @@ fn set_instance_config(state: &AppState, kind: McpKind, c: McpInstanceConfig) ->
     write_config_file(state, &file)
 }
 
+/// 多机 / 多会话模式在启动、勾选前的授权目标校验：逐个确认存在（严格模式，任何
+/// 一个查不到即报错并列出缺失项）。
+///
+/// DB 另要求至少剩一个可用连接：MCP 的 `exec_sql` 只走 MySQL / PostgreSQL 方言，
+///SQLite 连接会被跳过，勾选里只有 SQLite 时等于没有目标。
+fn validate_multi_targets(state: &AppState, kind: McpKind, ids: &[String]) -> AppResult<()> {
+    match kind {
+        McpKind::Db => {
+            if crate::mcp::exec::multi_databases(state, ids)?.is_empty() {
+                return Err(AppError::InvalidInput(
+                    "没有可用的连接（DB MCP 仅支持 MySQL / PostgreSQL）".into(),
+                ));
+            }
+            Ok(())
+        }
+        _ => crate::mcp::exec::multi_machines(state, ids).map(|_| ()),
+    }
+}
+
 // ===========================================================================
 // 命令
 // ===========================================================================
@@ -319,10 +347,10 @@ pub async fn mcp_start(
     // 是否对外暴露本地技能：启动时按配置同步一次（与运行模式一样可被保存配置即时改写）。
     crate::mcp::skills::set_exposes(kind, cfg.expose_skills);
     let resource_mode = normalize_resource_mode(&cfg.resource_mode);
-    // 多机模式仅 SSH kind 支持（DB/File 回退 bound 并告警）。
-    let resource_mode = if resource_mode == "multi" && kind != McpKind::Ssh {
+    // 多机 / 多会话模式 SSH 与 DB 支持（File 回退 bound 并告警）。
+    let resource_mode = if resource_mode == "multi" && kind == McpKind::File {
         log::warn!(
-            "[mcp] {} 不支持多机模式，已回退为单资源绑定",
+            "[mcp] {} 不支持多机 / 多会话模式，已回退为单资源绑定",
             kind.label()
         );
         "bound".to_string()
@@ -369,13 +397,16 @@ pub async fn mcp_start(
         }
         _ => "config",
     };
-    // 多机模式：勾选集合非空且所有会话存在（启动时校验，执行期 resolve 双保险）。
+    // 多机 / 多会话模式：勾选集合非空且全部存在（启动时校验，执行期 resolve 双保险）。
     let bound_resource_ids = if resource_mode == "multi" {
+        let noun = crate::mcp::server::multi_target_noun(kind);
         let ids = cfg.resource_ids.clone().unwrap_or_default();
         if ids.is_empty() {
-            return Err(AppError::Config(
-                "SSH MCP 多机模式未勾选任何机器：请先在 MCP 页面勾选至少一台".into(),
-            ));
+            return Err(AppError::Config(format!(
+                "{} 未勾选任何{}：请先在 MCP 页面勾选至少一个",
+                kind.label(),
+                noun
+            )));
         }
         // 去重（重复 id 无意义；保留勾选顺序——展示顺序与用户勾选一致，
         // 重名后缀编号在 exec::disambiguate_display_names 内按 id 字典序稳定）。
@@ -385,9 +416,11 @@ pub async fn mcp_start(
                 unique.push(id.clone());
             }
         }
-        if let Err(e) = crate::mcp::exec::multi_machines(state.inner(), &unique) {
+        if let Err(e) = validate_multi_targets(state.inner(), kind, &unique) {
             return Err(AppError::Config(format!(
-                "多机模式机器清单校验失败：{}",
+                "{}模式{}清单校验失败：{}",
+                crate::mcp::server::multi_mode_label(kind),
+                noun,
                 e
             )));
         }
@@ -426,8 +459,12 @@ pub async fn mcp_start(
         })?)
     };
 
-    // 堡垒机运行参数（其它模式忽略）：登录后命令去空白，空的按"不执行"处理；
-    // 保持时长钳制到配置上限，防手动改坏 mcp.json 填入天文数字。
+    // 「连接保持」时长（仅 SSH kind 使用）：钳制到配置上限，防手动改坏 mcp.json
+    // 填入天文数字。
+    let conn_keep_minutes = cfg
+        .base_idle_minutes
+        .min(crate::mcp::conn::MAX_KEEP_MINUTES);
+    // 堡垒机运行参数（其它模式忽略）：登录后命令去空白，空的按"不执行"处理。
     let bastion = crate::mcp::bastion::BastionOptions {
         post_login_command: cfg
             .post_login_command
@@ -436,9 +473,6 @@ pub async fn mcp_start(
             .filter(|s| !s.is_empty())
             .unwrap_or_default()
             .to_string(),
-        base_idle_minutes: cfg
-            .base_idle_minutes
-            .min(crate::mcp::bastion::MAX_BASE_IDLE_MINUTES),
         session_idle_minutes: cfg.idle_timeout_minutes,
     };
 
@@ -456,6 +490,7 @@ pub async fn mcp_start(
         resource_mode,
         cfg.run_mode,
         cfg.enable_log,
+        conn_keep_minutes,
         bastion,
     )
     .await?;
@@ -510,7 +545,8 @@ pub fn mcp_status(kind: String) -> AppResult<McpServerStatus> {
 ///
 /// 前端在用户改了绑定、地址、端口、开关后调用。**不直接重启服务**——若服务在运行，
 /// 前端应先 mcp_stop 再 mcp_start 生效（本命令只持久化配置）。
-/// 例外：`run_mode` 改动**立即生效**（更新运行时模式，无需重启）。
+/// 例外：`run_mode`、`exposeSkills`、`baseIdleMinutes`（连接保持）的改动**立即生效**
+/// （更新运行时取值，无需重启）。
 ///
 /// async + `spawn_blocking`：读 + 原子写 `mcp.json` 属阻塞文件 IO，跑在主线程
 /// 会冻结整个窗口。
@@ -533,6 +569,13 @@ pub async fn mcp_save_config(
         // 本地技能开关同样立即生效（无需重启服务）。
         crate::mcp::skills::set_exposes(kind, config.expose_skills);
         let saved = set_instance_config(state.inner(), kind, config);
+        // 「连接保持」时长同样立即生效（SSH kind）：回收任务每轮都重新读取，调小后
+        // 下一轮扫描即按新值回收。
+        if saved.is_ok() && kind == McpKind::Ssh {
+            crate::mcp::conn::set_keep_minutes(
+                instance_config(state.inner(), kind).base_idle_minutes,
+            );
+        }
         // 审计：运行模式（manual / whitelist / auto）决定外部调用是否免确认，监听地址
         // 决定谁能连。token 不进审计。
         if saved.is_ok() {
@@ -631,9 +674,11 @@ pub async fn mcp_rebind(
     set_instance_config(state.inner(), kind, cfg)
 }
 
-/// 运行中热切换多机模式的机器集合（仅 SSH kind + multi 模式），立即生效无需重启。
+/// 运行中热切换多机 / 多会话模式的授权目标集合（SSH + multi / DB + multi），
+/// 立即生效无需重启。
 ///
-/// - `resource_ids`：勾选的 SSH 会话 id 集合（非空；去重保留顺序；逐个校验存在）。
+/// - `resource_ids`：勾选的资源 id 集合（SSH 会话 id / DB profile id；非空；
+///   去重保留顺序；逐个校验存在）。
 ///
 /// 同时把新集合持久化到 mcp.json。返回值：
 /// - `true`：服务正以 multi 模式运行，新集合已热切换即时生效；
@@ -646,16 +691,18 @@ pub async fn mcp_rebind_multi(
     state: State<'_, AppState>,
 ) -> AppResult<bool> {
     let kind = McpKind::parse(&kind);
-    if kind != McpKind::Ssh {
+    if kind == McpKind::File {
         return Err(AppError::InvalidInput(format!(
-            "{} 不支持多机模式（仅 SSH MCP 支持）",
+            "{} 不支持多机 / 多会话模式（仅 SSH MCP 与 DB MCP 支持）",
             kind.label()
         )));
     }
     if resource_ids.is_empty() {
-        return Err(AppError::InvalidInput(
-            "多机模式至少需要勾选一台机器".into(),
-        ));
+        return Err(AppError::InvalidInput(format!(
+            "{}模式至少需要勾选一个{}",
+            crate::mcp::server::multi_mode_label(kind),
+            crate::mcp::server::multi_target_noun(kind)
+        )));
     }
     // 去重（保留顺序）并校验全部存在。
     let mut unique: Vec<String> = Vec::with_capacity(resource_ids.len());
@@ -664,14 +711,19 @@ pub async fn mcp_rebind_multi(
             unique.push(id.clone());
         }
     }
-    crate::mcp::exec::multi_machines(state.inner(), &unique)?;
+    validate_multi_targets(state.inner(), kind, &unique)?;
 
     // 热切换运行中的实例：区分"已生效"与"未生效（仅保存）"，前端据此给出
     // 准确提示——避免服务以其它模式运行时误导用户"已即时生效"。
     let hot_applied = match crate::mcp::server::rebind_mcp_multi(kind, &unique) {
         Ok(()) => true,
         Err(e) => {
-            log::info!("[mcp] {} 多机热切换跳过：{}", kind.label(), e);
+            log::info!(
+                "[mcp] {} {}热切换跳过：{}",
+                kind.label(),
+                crate::mcp::server::multi_mode_label(kind),
+                e
+            );
             false
         }
     };

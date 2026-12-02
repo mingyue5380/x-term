@@ -85,6 +85,9 @@ pub const AI_SQL_RESULT: &str = "ai:sql_result";
 /// SQL 控制台查询结果。payload: [`DbQueryResultEvent`]。
 pub const DB_QUERY_RESULT: &str = "db:query_result";
 
+/// SQL 文件导出 / 执行（source）的进度。payload: [`DbFileProgressEvent`]。
+pub const DB_FILE_PROGRESS: &str = "db:file_progress";
+
 /// 应用更新下载进度。payload: [`UpdateProgressEvent`]。
 pub const UPDATE_PROGRESS: &str = "update:progress";
 
@@ -390,6 +393,21 @@ pub struct DbQueryResultEvent {
     pub truncated: bool,
     pub error: Option<String>,
     pub elapsed_ms: u64,
+}
+
+/// SQL 文件导出 / 执行（source）的进度（按连接 id 区分）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbFileProgressEvent {
+    pub conn_id: String,
+    /// 操作类型：`export`（导出）| `source`（执行 SQL 文件）。
+    pub op: String,
+    /// 已完成量：导出为已写出的行数，source 为已执行的语句数。
+    pub done: u64,
+    /// 总量：导出未知为 0；source 为语句总数。
+    pub total: u64,
+    /// source：累计影响行数（导出为 0）。
+    pub affected: u64,
 }
 
 /// 应用更新下载进度。

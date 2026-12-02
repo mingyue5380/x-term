@@ -20,8 +20,12 @@ use sqlx::types::chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use sqlx::types::{Decimal, JsonValue, Uuid};
 use sqlx::{Column, Connection, PgPool, Row};
 use std::time::Duration;
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
+use super::script_split::ScriptStatement;
+use super::sqlfile::{self, ColKind, DumpMsg, ScriptRun};
 use crate::error::{AppError, AppResult};
 use crate::ssh::session::ResolvedCredential;
 use crate::state::AppState;
@@ -172,6 +176,81 @@ impl PgConn {
         if let Some(h) = &self._tunnel_handle {
             h.abort();
         }
+    }
+
+    /// 导出用：在一条独占连接上流式执行 `sql`，把每行转成 SQL 字面量发送到 `tx`
+    /// （见 [`crate::database::sqlfile`]）。不带参数的 `query` 走简单查询协议，值
+    /// 恒为服务器渲染的文本格式，直接取原始文本即可。
+    /// 接收端先关闭时静默返回 `Ok`。
+    pub async fn dump_rows(&self, sql: &str, tx: mpsc::Sender<DumpMsg>) -> AppResult<()> {
+        use futures::TryStreamExt;
+        // pool 克隆出来再取连接：读锁只在克隆期间持有，导出期间不挡 `use_database` 换库。
+        let pool = self.pool.read().await.clone();
+        let mut conn = pool.acquire().await?;
+        conn.close_on_drop();
+        let mut stream = sqlx::query(sql).fetch(&mut *conn);
+        let mut kinds: Vec<ColKind> = Vec::new();
+        while let Some(row) = stream.try_next().await? {
+            let columns = row.columns();
+            if kinds.is_empty() {
+                use sqlx::TypeInfo;
+                kinds = columns
+                    .iter()
+                    .map(|c| sqlfile::pg_col_kind(c.type_info().name()))
+                    .collect();
+                let names = columns.iter().map(|c| c.name().to_string()).collect();
+                if tx.send(DumpMsg::Columns(names)).await.is_err() {
+                    return Ok(());
+                }
+            }
+            let mut literals = Vec::with_capacity(row.len());
+            for idx in 0..row.len() {
+                literals.push(sqlfile::pg_literal(kinds[idx], &row, idx));
+            }
+            if tx.send(DumpMsg::Row(literals)).await.is_err() {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// source 用：在同一条独占连接上（简单查询协议）顺序执行语句、首错即停
+    /// （见 [`crate::database::sqlfile`]）。连接用完即关——脚本里的 `SET` / 事务
+    /// 等会话状态不还回连接池；中途出错时未提交的事务随连接关闭由服务器回滚。
+    /// `on_done(已完成条数, 累计影响行数)` 每执行完一条语句回调。
+    pub async fn run_script(
+        &self,
+        stmts: &[ScriptStatement],
+        cancel: &CancellationToken,
+        mut on_done: impl FnMut(usize, u64),
+    ) -> AppResult<ScriptRun> {
+        let pool = self.pool.read().await.clone();
+        let mut conn = pool.acquire().await?;
+        conn.close_on_drop();
+        let mut run = ScriptRun::default();
+        let mut affected_total = 0u64;
+        for (i, stmt) in stmts.iter().enumerate() {
+            if cancel.is_cancelled() {
+                run.cancelled = true;
+                break;
+            }
+            match sqlx::Executor::execute(&mut *conn, sqlx::raw_sql(&stmt.sql))
+                .await
+                .map(|r| r.rows_affected())
+                .map_err(|e| format!("SQL 执行失败: {e}"))
+            {
+                Ok(n) => {
+                    run.affected.push(n);
+                    affected_total += n;
+                    on_done(i + 1, affected_total);
+                }
+                Err(message) => {
+                    run.failure = Some((i, message));
+                    break;
+                }
+            }
+        }
+        Ok(run)
     }
 }
 

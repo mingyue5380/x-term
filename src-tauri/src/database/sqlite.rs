@@ -11,8 +11,12 @@
 use std::sync::Arc;
 
 use rusqlite::Connection;
+use tokio::sync::mpsc;
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
+use super::script_split::ScriptStatement;
+use super::sqlfile::{self, DumpMsg, ScriptRun};
 use crate::error::{AppError, AppResult};
 
 pub use super::QueryResult;
@@ -133,8 +137,113 @@ impl SqliteConn {
 
     }
 
+    /// 导出用：在阻塞线程池里流式执行 `sql`，把每行转成 SQL 字面量发送到 `tx`
+    /// （见 [`crate::database::sqlfile`]）。整个导出期间持有这唯一的连接。
+    /// 接收端先关闭时静默返回 `Ok`。
+    pub async fn dump_rows(&self, sql: &str, tx: mpsc::Sender<DumpMsg>) -> AppResult<()> {
+        let conn = Arc::clone(&self.conn);
+        let sql = sql.to_string();
+        tokio::task::spawn_blocking(move || -> AppResult<()> {
+            let conn = conn.blocking_lock();
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| AppError::Storage(format!("SQL 预处理失败: {e}")))?;
+            let col_count = stmt.column_count();
+            let columns: Vec<String> = (0..col_count)
+                .map(|i| stmt.column_name(i).unwrap_or("?").to_string())
+                .collect();
+            if tx.blocking_send(DumpMsg::Columns(columns)).is_err() {
+                return Ok(());
+            }
+            let mut rows = stmt
+                .query([])
+                .map_err(|e| AppError::Storage(format!("SQL 执行失败: {e}")))?;
+            while let Some(row) = rows.next().map_err(row_err)? {
+                let mut literals = Vec::with_capacity(col_count);
+                for i in 0..col_count {
+                    let value = row.get_ref(i).map_err(row_err)?;
+                    literals.push(sqlfile::sqlite_literal(value));
+                }
+                if tx.blocking_send(DumpMsg::Row(literals)).is_err() {
+                    return Ok(());
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| AppError::Storage(format!("后台任务失败: {e}")))?
+    }
+
+    /// source 用：持着这唯一的连接顺序执行语句、首错即停（见
+    /// [`crate::database::sqlfile`]）。`on_done(已完成条数, 累计影响行数)` 每执行完
+    /// 一条语句回调（经通道从阻塞线程池转回异步侧，回调本身不进阻塞线程）。
+    pub async fn run_script(
+        &self,
+        stmts: &[ScriptStatement],
+        cancel: &CancellationToken,
+        mut on_done: impl FnMut(usize, u64),
+    ) -> AppResult<ScriptRun> {
+        let conn = Arc::clone(&self.conn);
+        let cancel = cancel.clone();
+        let stmts: Vec<ScriptStatement> = stmts.to_vec();
+        let (progress_tx, mut progress_rx) = mpsc::channel::<(usize, u64)>(16);
+        let task = tokio::task::spawn_blocking(move || {
+            let conn = conn.blocking_lock();
+            let mut run = ScriptRun::default();
+            let mut total = 0u64;
+            for (i, stmt) in stmts.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    run.cancelled = true;
+                    break;
+                }
+                match exec_script_stmt(&conn, &stmt.sql) {
+                    Ok(n) => {
+                        run.affected.push(n);
+                        total += n;
+                        // 进度没人收不算错误。
+                        let _ = progress_tx.blocking_send((i + 1, total));
+                    }
+                    Err(message) => {
+                        run.failure = Some((i, message));
+                        break;
+                    }
+                }
+            }
+            run
+        });
+        while let Some((done, affected)) = progress_rx.recv().await {
+            on_done(done, affected);
+        }
+        Ok(task
+            .await
+            .map_err(|e| AppError::Storage(format!("后台任务失败: {e}")))?)
+    }
+
     /// 关闭（丢弃共享句柄；连接随最后一个 Arc 释放）。
     pub async fn close(&self) {}
+}
+
+/// 执行脚本里的一条语句，返回影响行数（返回结果集的语句按读到的行数计）。
+fn exec_script_stmt(conn: &Connection, sql: &str) -> Result<u64, String> {
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|e| format!("SQL 预处理失败: {e}"))?;
+    if stmt.column_count() == 0 {
+        stmt.execute([])
+            .map(|n| n as u64)
+            .map_err(|e| format!("SQL 执行失败: {e}"))
+    } else {
+        let mut rows = stmt.query([]).map_err(|e| format!("SQL 执行失败: {e}"))?;
+        let mut n = 0u64;
+        while rows
+            .next()
+            .map_err(|e| format!("读取行失败: {e}"))?
+            .is_some()
+        {
+            n += 1;
+        }
+        Ok(n)
+    }
 }
 
 /// 在已持有连接上执行（阻塞线程池内）。

@@ -11,6 +11,8 @@
   - SQL 编辑器（CodeMirror，Ctrl+Enter 执行）：执行 / 清空 / AI 优化 / AI 解释。
   - 结果区：动态列 el-table，显示行数、耗时、影响行数；出错显示 error。
   - 每个标签独立订阅 db:query_result 事件，按 queryId 匹配各自等待的查询。
+  - SQL 文件：表节点菜单 / 结果区的「导出 SQL 文件」（ExportSqlDialog）；「更多」
+    菜单的「执行 SQL 文件」（SourceSqlDialog：预检 → 逐条执行 → 可停止）。
 -->
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Ref } from "vue";
@@ -24,20 +26,25 @@ import {
   dbListGroups,
   dbSaveGroup,
   dbDeleteGroup,
+  type DbExportSqlSummary,
+  type DbSourceSqlSummary,
   type DraggedTable,
 } from "@/api/db";
 import type { DbGroup, DbKind, DbProfile, QueryResult, AiSqlResultEvent } from "@/api/types";
 import { listen } from "@tauri-apps/api/event";
 import DbProfileDialog from "@/views/sql/DbProfileDialog.vue";
+import ExportSqlDialog, { type ExportTarget } from "@/views/sql/ExportSqlDialog.vue";
+import SourceSqlDialog from "@/views/sql/SourceSqlDialog.vue";
 import AiPanel from "@/components/ai/AiPanel.vue";
 import { useAiDbStore } from "@/stores/ai";
-import { useDbStore, type DbTab } from "@/stores/db";
+import { normalizeKind, useDbStore, type DbTab } from "@/stores/db";
 import { useSettingsStore } from "@/stores/settings";
 import { useCodeMirror } from "@/views/sql/useCodeMirror";
 import { useMenuKeyboard } from "@/composables/useMenuKeyboard";
 import ResultTableV2 from "@/views/sql/ResultTableV2.vue";
 import StatusDot from "@/components/StatusDot.vue";
-import { useSqlConsole } from "@/views/sql/useSqlConsole";
+import { useSqlConsole, type ConsoleEntry } from "@/views/sql/useSqlConsole";
+import { formatSize } from "@/utils/format";
 
 // KeepAlive 按 name 匹配缓存本组件（保留 DB 助手面板状态）。
 defineOptions({ name: "SqlConsoleView" });
@@ -231,6 +238,8 @@ function onTreeCommand(cmd: string, data: TreeNode) {
         deleteDbGroup(g);
         break;
     }
+  } else if (data.type === "table") {
+    if (cmd === "exportSql") void exportTableFromTree(data);
   }
 }
 
@@ -954,7 +963,7 @@ function onTabMenuCommand(cmd: "close" | "closeOthers" | "closeAll") {
 }
 
 /**
- * 顶部「更多」菜单：清屏 / AI 优化 / AI 解释 / 历史 / 使用指南。
+ * 顶部「更多」菜单：清屏 / AI 优化 / AI 解释 / 执行 SQL 文件 / 历史 / 使用指南。
  * 高频操作（命令行/代码切换、表结构、只读/读写）留在主栏，低频工具收纳。
  */
 function onMoreCommand(cmd: string) {
@@ -967,6 +976,9 @@ function onMoreCommand(cmd: string) {
       break;
     case "ai-explain":
       aiExplain();
+      break;
+    case "source-file":
+      openSourceDialog();
       break;
     case "history":
       historyDrawerModel.value = true;
@@ -1193,6 +1205,110 @@ function exportJson() {
     return o;
   });
   void copyToClipboard(JSON.stringify(objs, null, 2));
+}
+
+// --- SQL 文件导出 / 执行（source） ---------------------------------------------
+
+const exportVisible = ref(false);
+const exportTarget = ref<ExportTarget | null>(null);
+const sourceVisible = ref(false);
+
+/**
+ * 表节点菜单「导出 SQL 文件…」：导出必须落在**表所属库**的连接上——PG 的库在连接
+ * 层确定，同 profile 的其他标签可能连着别的库（MySQL 用限定名不受影响）。
+ * 该库没有已打开的连接时打开它的标签（与点击表节点的行为一致）。
+ */
+async function exportTableFromTree(data: TreeNode) {
+  const profile = profiles.value.find((p) => p.id === data.profileId);
+  if (!profile) return;
+  const dbName = data.database ?? null;
+  let tab = db.tabs.find(
+    (t) => t.profileId === profile.id && t.connId && (t.database ?? null) === dbName,
+  );
+  if (!tab) {
+    // 该库没有已打开的连接：打开它的标签来取连接（连接失败时已弹出提示）。
+    const ok = dbName
+      ? await openTabForDatabase(profile, dbName)
+      : await openTabForProfile(profile);
+    if (!ok) return;
+    tab = db.tabs.find(
+      (t) => t.profileId === profile.id && t.connId && (t.database ?? null) === dbName,
+    );
+  }
+  if (!tab?.connId) return;
+  // MySQL 的表用限定名导出，不依赖连接当前的库；PG 的表名自带 schema，SQLite 单文件。
+  const table =
+    normalizeKind(profile.kind) === "mysql" && dbName ? `${dbName}.${data.value}` : data.value;
+  exportTarget.value = { connId: tab.connId, table, database: dbName };
+  exportVisible.value = true;
+}
+
+/** 最近一次执行成功的语句（输出流里最后一条已完成的 SQL 回显）。 */
+const lastExecutedSql = computed(() => {
+  const entries = activeState.value?.console.entries.value ?? [];
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i];
+    if (e.kind === "sql" && e.status === "done") return e.sql;
+  }
+  return "";
+});
+
+/** 结果区「导出 SQL 文件」：把最近一次查询的结果导出成 INSERT（需填目标表名）。 */
+function exportLastResult() {
+  const connId = db.activeTab?.connId;
+  const sql = lastExecutedSql.value;
+  if (!connId || !sql) return;
+  exportTarget.value = { connId, sql };
+  exportVisible.value = true;
+}
+
+/** 「更多」菜单「执行 SQL 文件…」：落在当前活动标签的连接上。 */
+function openSourceDialog() {
+  if (!db.activeTab?.connId) return;
+  sourceVisible.value = true;
+}
+
+/**
+ * 把导出 / source 的结果留痕到控制台输出流（两行提示：命令 + 结果）。仅命令行模式
+ * 有输出流；代码模式靠对话框与消息提示。命令行不用 `sql` 回显条目——那会被结果区
+ * 的「导出 SQL 文件」误当成最近执行的查询。
+ */
+function pushFileOpEntry(command: string, outcome: { info?: string; error?: string }) {
+  const s = activeState.value;
+  if (!s || s.editorMode.value !== "console") return;
+  const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const entries = s.console.entries.value;
+  const info = (text: string): ConsoleEntry => ({
+    id: `e-${id}-${entries.length}`,
+    kind: "info",
+    text,
+  });
+  entries.push(info(command));
+  if (outcome.error) {
+    entries.push({ id: `e-${id}-r`, kind: "error", sql: command, message: outcome.error } satisfies ConsoleEntry);
+  } else if (outcome.info) {
+    entries.push(info(outcome.info));
+  }
+}
+
+function onExported(summary: DbExportSqlSummary, path: string) {
+  pushFileOpEntry(`source ${path}`, {
+    info: `已导出${summary.object}：${summary.rows} 行，${formatSize(summary.bytes)}`,
+  });
+}
+
+function onSourceFinished(summary: DbSourceSqlSummary, path: string) {
+  const command = `source ${path}`;
+  const count = `${summary.executed}/${summary.statementCount} 条语句，影响 ${summary.affected} 行`;
+  if (summary.failure) {
+    pushFileOpEntry(command, {
+      error: `第 ${summary.failure.index + 1} 条语句（第 ${summary.failure.line} 行）执行失败，已停止：${summary.failure.message}（已执行 ${count}，不会回滚）`,
+    });
+  } else if (summary.cancelled) {
+    pushFileOpEntry(command, { info: `已停止：执行了 ${count}，不会回滚` });
+  } else {
+    pushFileOpEntry(command, { info: `执行完成：${count}` });
+  }
 }
 
 // --- AI 集成 ----------------------------------------------------------------
@@ -1466,6 +1582,13 @@ onBeforeUnmount(() => {
               <el-dropdown-item command="ai-explain" :icon="'View'" :disabled="!activeAiSql">
                 AI 解释
               </el-dropdown-item>
+              <el-dropdown-item
+                command="source-file"
+                :icon="'Upload'"
+                :disabled="!db.activeTab?.connId"
+              >
+                执行 SQL 文件…
+              </el-dropdown-item>
               <el-dropdown-item command="history" :icon="'Clock'" :disabled="!activeState">
                 历史
               </el-dropdown-item>
@@ -1529,26 +1652,30 @@ onBeforeUnmount(() => {
                 <span v-if="data.type === 'instance' && isPostgres(data.kind)" class="node-kind">PG</span>
                 <span class="node-label">{{ data.label }}</span>
 
-                <!-- 实例/分组悬浮操作菜单 -->
+                <!-- 实例/分组/表的悬浮操作菜单 -->
                 <el-dropdown
-                  v-if="data.type === 'instance' || data.type === 'group'"
+                  v-if="data.type === 'instance' || data.type === 'group' || data.type === 'table'"
                   class="node-menu"
                   size="small"
                   trigger="click"
                   placement="bottom-end"
                   @command="(cmd: string) => onTreeCommand(cmd, data)"
                 >
-                  <!-- stop 必须放在触发元素上：放在 el-dropdown 上不会阻止事件冒泡到树节点 -->
-                  <el-icon class="node-menu-icon" @click.stop><MoreFilled /></el-icon>
+                  <!-- stop 必须放在触发元素上：放在 el-dropdown 上不会阻止事件冒泡到树节点；
+                       mousedown.prevent 让表节点（可拖拽给 AI 面板）上的图标点击不会变成拖拽 -->
+                  <el-icon class="node-menu-icon" @mousedown.prevent @click.stop><MoreFilled /></el-icon>
                   <template #dropdown>
                     <el-dropdown-menu v-if="data.type === 'instance'">
                       <el-dropdown-item command="edit" :icon="'EditPen'">编辑</el-dropdown-item>
                       <el-dropdown-item command="delete" :icon="'Delete'" divided>删除</el-dropdown-item>
                     </el-dropdown-menu>
-                    <el-dropdown-menu v-else>
+                    <el-dropdown-menu v-else-if="data.type === 'group'">
                       <el-dropdown-item command="newChild" :icon="'Plus'">新建连接</el-dropdown-item>
                       <el-dropdown-item command="rename" :icon="'EditPen'">重命名</el-dropdown-item>
                       <el-dropdown-item command="delete" :icon="'Delete'" divided>删除</el-dropdown-item>
+                    </el-dropdown-menu>
+                    <el-dropdown-menu v-else>
+                      <el-dropdown-item command="exportSql" :icon="'Download'">导出 SQL 文件…</el-dropdown-item>
                     </el-dropdown-menu>
                   </template>
                 </el-dropdown>
@@ -1641,6 +1768,10 @@ onBeforeUnmount(() => {
               <div v-if="activeLastResult && activeResultIsSelect && !activeLastResult.error" class="result-actions">
                 <el-button size="small" link @click="exportCsv">复制 CSV</el-button>
                 <el-button size="small" link @click="exportJson">复制 JSON</el-button>
+                <!-- 全量导出由后端重新执行查询并流式写出，不受结果区 1000 行上限限制 -->
+                <el-button size="small" link :icon="'Download'" :disabled="!lastExecutedSql" @click="exportLastResult">
+                  导出 SQL 文件
+                </el-button>
               </div>
             </div>
             <div ref="codeResultBodyRef" v-loading="activeExecuting" class="code-result-body">
@@ -1674,6 +1805,21 @@ onBeforeUnmount(() => {
       :profile="editingProfile"
       :default-group-id="defaultGroupId"
       @saved="onProfileSaved"
+    />
+
+    <!-- 导出 SQL 文件（表节点菜单 / 结果区） -->
+    <ExportSqlDialog
+      v-model:visible="exportVisible"
+      :target="exportTarget"
+      @exported="onExported"
+    />
+
+    <!-- 执行 SQL 文件（「更多」菜单）：落在当前活动标签的连接上 -->
+    <SourceSqlDialog
+      v-model:visible="sourceVisible"
+      :conn-id="db.activeTab?.connId ?? null"
+      :read-only="db.activeTab ? !!activeState?.readOnly.value : true"
+      @finished="onSourceFinished"
     />
 
     <!-- 历史抽屉（活动标签） -->
@@ -1732,7 +1878,16 @@ onBeforeUnmount(() => {
           <li><b>↑ / ↓</b> 浏览历史命令（↑ 取上一条，↓ 回最新，可循环翻找）</li>
           <li>顶部<b>标签栏</b>可切换库标签；中键或 × 可关闭标签；<b>+</b> 新建标签</li>
           <li><b>表结构</b>：查看当前选中表的字段定义</li>
-          <li><b>更多菜单</b>：清屏、AI 优化 / AI 解释（当前输入或最近执行的 SQL）、查询历史与使用指南</li>
+          <li>
+            <b>导出 SQL 文件</b>：鼠标移到左侧<b>表名</b>上点 ⋯ 菜单（整表：结构和数据 / 仅结构 / 仅数据），
+            或在代码模式的结果区点<b>导出 SQL 文件</b>（把查询结果导出成 INSERT）。导出的是只读查询，
+            只读模式下也可用；含建表语句时文件开头会先写 DROP TABLE IF EXISTS
+          </li>
+          <li>
+            <b>执行 SQL 文件</b>：<b>更多菜单</b>里选一个本地 .sql 文件，先显示语句数和危险语句，确认后逐条执行，
+            可中途停止。遇到第一条出错的语句即停止，已执行的语句不会回滚
+          </li>
+          <li><b>更多菜单</b>：清屏、AI 优化 / AI 解释（当前输入或最近执行的 SQL）、执行 SQL 文件、查询历史与使用指南</li>
           <li><b>只读模式</b>下写操作（INSERT/UPDATE 等）会被拦截，需切换到读写模式</li>
           <li>DROP / TRUNCATE 及无 WHERE 的 DELETE 需二次确认后才执行</li>
         </ul>

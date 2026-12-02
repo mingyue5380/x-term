@@ -1,8 +1,8 @@
 //! MCP 工具定义与元信息（tools/list 的 inputSchema + 校验/描述/白名单判定）。
 //!
 //! 从 server.rs 迁出的「纯函数」层：不持有连接与状态机，只按
-//! `(kind, resource_mode, bound_source, bound_database, machines)` 生成工具
-//! 定义，或按工具名给出只读性 / 白名单语义 / 日志与确认卡片文案。
+//! `(kind, resource_mode, bound_source, bound_database, machines, databases)` 生成
+//! 工具定义，或按工具名给出只读性 / 白名单语义 / 日志与确认卡片文案。
 //! 以后新增工具只需改本模块（定义 + 元信息）与 server.rs 的执行分派。
 //!
 //! 白名单语义（与 AI 助手的执行模式一致）：
@@ -14,7 +14,7 @@
 use serde_json::{json, Value};
 
 use crate::mcp::approval::McpKind;
-use crate::mcp::exec::{self, MultiMachine};
+use crate::mcp::exec::{self, MultiDatabase, MultiMachine};
 use crate::state::AppState;
 
 // ===========================================================================
@@ -25,7 +25,8 @@ use crate::state::AppState;
 ///
 /// SSH MCP 暴露 exec_ssh + 3 个文件工具（多机模式另含 list_machines；堡垒机
 /// 模式另含 7 个 bastion_* 工具；终端标签页绑定下 upload_file / download_file
-/// 经 ZMODEM 执行、没有 list_files）；DB MCP 仅暴露 exec_sql。三个 kind 另有
+/// 经 ZMODEM 执行、没有 list_files）；DB MCP 暴露 exec_sql + SQL 文件工具
+/// export_sql / source_sql（多会话模式另含 list_databases）。三个 kind 另有
 /// 通用的本地技能工具 list_skills / load_skill（与资源模式无关，是否开放由
 /// [`crate::mcp::skills::exposes`] 决定）。
 pub(crate) fn kind_supports_tool(kind: McpKind, name: &str) -> bool {
@@ -46,6 +47,9 @@ pub(crate) fn kind_supports_tool(kind: McpKind, name: &str) -> bool {
             | (McpKind::Ssh, "list_skills")
             | (McpKind::Ssh, "load_skill")
             | (McpKind::Db, "exec_sql")
+            | (McpKind::Db, "list_databases")
+            | (McpKind::Db, "export_sql")
+            | (McpKind::Db, "source_sql")
             | (McpKind::Db, "list_skills")
             | (McpKind::Db, "load_skill")
             | (McpKind::File, "list_files")
@@ -61,14 +65,15 @@ pub(crate) fn is_skill_tool(name: &str) -> bool {
     matches!(name, "list_skills" | "load_skill")
 }
 
-/// 工具是否为只读（跳过人工确认）。`list_files` / `list_machines`（多机元数据）
-/// 与 `bastion_list_hosts`（读资产菜单）/ `bastion_list_sessions`（会话元数据）
-/// 与本地技能工具只读。
+/// 工具是否为只读（跳过人工确认）。`list_files` / `list_machines`（多机元数据）/
+/// `list_databases`（多会话元数据）与 `bastion_list_hosts`（读资产菜单）/
+/// `bastion_list_sessions`（会话元数据）与本地技能工具只读。
 pub(crate) fn is_readonly_tool(name: &str) -> bool {
     matches!(
         name,
         "list_files"
             | "list_machines"
+            | "list_databases"
             | "bastion_list_hosts"
             | "bastion_list_sessions"
             | "list_skills"
@@ -124,6 +129,7 @@ pub(crate) fn readonly_detail(name: &str, arguments: &Value) -> String {
         }
         "bastion_list_hosts" => "读取堡垒机资产菜单".to_string(),
         "bastion_list_sessions" => "列出堡垒机会话".to_string(),
+        "list_databases" => "列出授权数据库连接清单".to_string(),
         "list_skills" => {
             let query = arguments
                 .get("query")
@@ -171,6 +177,35 @@ pub(crate) fn exec_detail_for(name: &str, arguments: &Value) -> String {
             let sql = arguments.get("sql").and_then(Value::as_str).unwrap_or("");
             format!("sql: {}", sql)
         }
+        // 导出 / source：记导出对象与本地路径（不记查询全文——可能很长且含敏感值）。
+        "export_sql" => {
+            let what = arguments
+                .get("table")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|t| format!("表 {t}"))
+                .or_else(|| {
+                    arguments
+                        .get("sql")
+                        .and_then(Value::as_str)
+                        .map(|s| format!("查询 {}", exec::truncate_log(s.trim(), 80)))
+                })
+                .unwrap_or_else(|| "(未指定对象)".to_string());
+            format!(
+                "{what} → {}",
+                arguments
+                    .get("localPath")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+            )
+        }
+        "source_sql" => format!(
+            "执行 SQL 文件: {}",
+            arguments
+                .get("localPath")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        ),
         "list_files" => {
             let path = arguments.get("path").and_then(Value::as_str).unwrap_or("");
             format!("path: {}", path)
@@ -243,6 +278,41 @@ fn describe_exec_sql(arguments: &Value, resource: &str) -> String {
     format!("[DB MCP · {}] {}", resource, preview)
 }
 
+/// 生成 export_sql 的可读描述（确认弹窗）：导出什么、写到哪个本地路径。
+/// 与文件传输工具一样必须让用户看到完整的本地路径。
+fn describe_export_sql(arguments: &Value, resource: &str) -> String {
+    let text = |key: &str| {
+        arguments
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let what = match (text("table"), text("sql")) {
+        (Some(t), _) => format!("导出表 {t}"),
+        (_, Some(sql)) => format!(
+            "导出查询结果 → 表 {}（查询: {}）",
+            text("insertInto").unwrap_or("?"),
+            sql.chars().take(80).collect::<String>()
+        ),
+        _ => "导出".to_string(),
+    };
+    format!(
+        "[DB MCP · {}] {what} → 本地文件 {}",
+        resource,
+        text("localPath").unwrap_or("?")
+    )
+}
+
+/// 生成 source_sql 的可读描述（确认弹窗）：执行哪个本地文件。
+fn describe_source_sql(arguments: &Value, resource: &str) -> String {
+    let path = arguments
+        .get("localPath")
+        .and_then(Value::as_str)
+        .unwrap_or("?");
+    format!("[DB MCP · {resource}] 执行本地 SQL 文件: {path}（文件里的全部语句）")
+}
+
 /// MCP 实例的中文标签（确认卡片/日志前缀用）。
 fn mcp_label(kind: McpKind) -> &'static str {
     match kind {
@@ -259,6 +329,8 @@ pub(crate) fn describe_tool(kind: McpKind, name: &str, arguments: &Value, resour
     match name {
         "exec_ssh" => describe_exec_ssh(arguments, resource),
         "exec_sql" => describe_exec_sql(arguments, resource),
+        "export_sql" => describe_export_sql(arguments, resource),
+        "source_sql" => describe_source_sql(arguments, resource),
         "bastion_create_session" => {
             let host = arguments.get("host").and_then(Value::as_str).unwrap_or("");
             format!("[{} · 堡垒机 {}] 连接目标主机: {}", label, resource, host)
@@ -381,6 +453,38 @@ pub(crate) fn format_machines(machines: &[MultiMachine]) -> String {
                 .as_deref()
                 .filter(|t| !t.trim().is_empty())
                 .map(|t| format!(" | 标签: {}", t))
+            .unwrap_or_default()
+    ));
+    }
+    out
+}
+
+/// 把数据库清单格式化为给模型看的文本（list_databases 工具输出）。
+///
+/// 每个一行：`目标名 | 类型 user@host:port（默认库） | 分组`。target 必须与
+/// 目标名完全一致。
+pub(crate) fn format_databases(databases: &[MultiDatabase]) -> String {
+    let mut out = format!(
+        "当前授权数据库连接共 {} 个（工具参数 target 必须与「目标名」完全一致）：\n",
+        databases.len()
+    );
+    for d in databases {
+        out.push_str(&format!(
+            "- 目标名: {} | {} {}@{}:{}{}{}\n",
+            d.display_name,
+            d.kind,
+            d.username,
+            d.host,
+            d.port,
+            d.database
+                .as_deref()
+                .filter(|db| !db.trim().is_empty())
+                .map(|db| format!("（默认库: {db}）"))
+                .unwrap_or_default(),
+            d.group
+                .as_deref()
+                .filter(|g| !g.trim().is_empty())
+                .map(|g| format!(" | 分组: {g}"))
                 .unwrap_or_default()
         ));
     }
@@ -399,6 +503,18 @@ fn insert_target(props: &mut Value, target: Option<&Value>) {
     if let (Some(obj), Some(t)) = (props.as_object_mut(), target) {
         obj.insert("target".into(), t.clone());
     }
+}
+
+/// 多机 / 多会话模式的 `target` 参数定义：`type: string`，有可用目标时附 enum
+/// （授权目标的展示名）帮助模型精确路由。
+///
+/// 清单为空（全部被删）时不加 enum——空 enum 是非法 JSON Schema——描述改为
+/// `empty_desc`（告知模型无可用的目标，转告用户重新勾选）。
+fn multi_target_prop(targets: &[String], desc: String, empty_desc: &str) -> Value {
+    if targets.is_empty() {
+        return json!({ "type": "string", "description": empty_desc });
+    }
+    json!({ "type": "string", "description": desc, "enum": targets })
 }
 
 /// exec_ssh / bastion_session_exec 的可选 timeoutSeconds 属性（两种工具共用）。
@@ -427,25 +543,28 @@ fn timeout_prop() -> Value {
 /// - `"bound"`（默认）：目标由绑定资源决定，工具参数只传 command/sql/path 等。
 /// - `"client"`（客户端直连）：目标与凭据由调用方在参数中传入
 ///   （host/port/username/password），工具描述中注明密码不存储不落日志。
-/// - `"multi"`（多机，仅 SSH）：绑定一组会话，工具必传 `target`（授权机器的
-///   展示名，schema 附 enum 约束），另暴露只读 `list_machines` 供模型路由。
+/// - `"multi"`（多机 / 多会话）：SSH 绑定一组会话、DB 勾选一组连接，工具必传
+///   `target`（授权目标的展示名，schema 附 enum 约束），另暴露只读
+///   `list_machines` / `list_databases` 供模型路由。
 /// - `"bastion"`（堡垒机，仅 SSH）：绑定堡垒机会话配置，只暴露 5 个
 ///   `bastion_*` 会话式工具。
 ///
-/// `machines` 是 multi 模式当前的授权机器清单（其它模式忽略；由调用方现算，
-/// 热切换后立即反映新集合）。`bound_account_kind` 是 File MCP 绑定账号的协议
-/// （其它 kind 忽略）；None 表示账号取不到，工具描述退回通用写法。
+/// `machines` / `databases` 是 multi 模式当前的授权目标清单（其它 kind / 模式
+/// 忽略；由调用方现算，热切换后立即反映新集合）。`bound_account_kind` 是
+/// File MCP 绑定账号的协议（其它 kind 忽略）；None 表示账号取不到，工具描述
+/// 退回通用写法。
 pub(crate) fn tool_defs(
     kind: McpKind,
     resource_mode: &str,
     bound_source: &str,
     bound_database: Option<&str>,
     machines: &[MultiMachine],
+    databases: &[MultiDatabase],
     bound_account_kind: Option<&str>,
 ) -> Vec<Value> {
     match kind {
         McpKind::Ssh => tool_defs_ssh(resource_mode, bound_source, machines),
-        McpKind::Db => tool_defs_db(resource_mode, bound_database),
+        McpKind::Db => tool_defs_db(resource_mode, bound_database, databases),
         McpKind::File => tool_defs_file(bound_account_kind),
     }
 }
@@ -586,28 +705,23 @@ fn tool_defs_ssh(resource_mode: &str, bound_source: &str, machines: &[MultiMachi
     // 机器清单为空（全部会话被删）时不加 enum——空 enum 是非法 JSON Schema，
     // 描述改为告知无可机器，模型会转告用户重新勾选。
     let (target_prop, has_target): (Option<Value>, bool) = if multi_mode {
-        let desc = if machines.is_empty() {
-            "目标机器名。当前无可用的授权机器（会话可能已被删除），请告知用户到 X-Term 的 MCP 页面重新勾选，不要调用任何工具。".to_string()
-        } else {
-            format!(
-                "目标机器名（必须是用户授权的机器之一，当前可用：{}）。可用 list_machines 查看各机器的地址与标签",
-                machines
-                    .iter()
-                    .map(|m| format!("{} ({}@{})", m.display_name, m.username, m.host))
-                    .collect::<Vec<_>>()
-                    .join("、")
-            )
-        };
-        let mut prop = json!({ "type": "string", "description": desc });
-        if !machines.is_empty() {
-            prop["enum"] = Value::Array(
-                machines
-                    .iter()
-                    .map(|m| Value::String(m.display_name.clone()))
-                    .collect(),
-            );
-        }
-        (Some(prop), true)
+        let names: Vec<String> = machines.iter().map(|m| m.display_name.clone()).collect();
+        let desc = format!(
+            "目标机器名（必须是用户授权的机器之一，当前可用：{}）。可用 list_machines 查看各机器的地址与标签",
+            machines
+                .iter()
+                .map(|m| format!("{} ({}@{})", m.display_name, m.username, m.host))
+                .collect::<Vec<_>>()
+                .join("、")
+        );
+        (
+            Some(multi_target_prop(
+                &names,
+                desc,
+                "目标机器名。当前无可用的授权机器（会话可能已被删除），请告知用户到 X-Term 的 MCP 页面重新勾选，不要调用任何工具。",
+            )),
+            true,
+        )
     } else {
         (None, false)
     };
@@ -885,10 +999,101 @@ target 必须从用户授权的机器中选择（可用 list_machines 查看地�
     tools
 }
 
-/// DB kind 的工具定义（bound / client 两分支）。
-fn tool_defs_db(resource_mode: &str, bound_database: Option<&str>) -> Vec<Value> {
-    if resource_mode == "client" {
-        vec![json!({
+/// DB kind 的工具定义（bound / client / multi 三分支）。
+///
+/// 三种模式都提供 `export_sql` / `source_sql`（SQL 文件导出 / 执行，见
+/// [`crate::mcp::exec`]）；多会话模式另含只读 `list_databases`。
+fn tool_defs_db(
+    resource_mode: &str,
+    bound_database: Option<&str>,
+    databases: &[MultiDatabase],
+) -> Vec<Value> {
+    let client_mode = resource_mode == "client";
+    let multi_mode = resource_mode == "multi";
+    // 多会话模式：授权连接的目标名（target 枚举）与清单摘要（描述用）。
+    let names: Vec<String> = databases.iter().map(|d| d.display_name.clone()).collect();
+    let summary: String = databases
+        .iter()
+        .map(|d| {
+            format!(
+                "{} ({} {}@{}:{})",
+                d.display_name, d.kind, d.username, d.host, d.port
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("、");
+    let mut tools = Vec::new();
+    // 多会话模式：勾选一组连接授权给外部 AI，exec_sql 按 target 路由到其中之一；
+    // 另暴露只读 list_databases（连接清单）供模型路由决策。
+    if resource_mode == "multi" {
+        let target = multi_target_prop(
+            &names,
+            format!(
+                "目标数据库连接名（必须是用户授权的连接之一，当前可用：{summary}）。可用 list_databases 查看各连接的类型、地址与默认库"
+            ),
+            "目标数据库连接名。当前无可用的授权连接（可能已被删除），请告知用户到 X-Term 的 MCP 页面重新勾选，不要调用任何工具。",
+        );
+        tools.push(json!({
+                "name": "exec_sql",
+                "description": "\
+            在 target 指定的数据库上执行 SQL（MySQL / PostgreSQL，按该连接的类型），返回结果表格文本。\
+            target 必须从用户授权的连接中选择（可用 list_databases 查看类型 / 地址 / 默认库再决定）。\
+            单次调用只落在一个 target 上：跨库联查时分别查询各个 target、由你在中间做关联；\
+            把数据从一个库搬到另一个库时，先在源库查询，再对目标库执行 INSERT。\
+            database 可选，传则覆盖该连接的默认库。执行前需要 X-Term 用户人工确认。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "target": target,
+                        "database": {
+                            "type": "string",
+                            "description": "默认数据库（可选）。传则覆盖该连接的默认库；省略则用连接自身的默认库，SQL 也可直接带限定名"
+                        },
+                        "sql": { "type": "string", "description": "要执行的 SQL 语句" },
+                        "limit": {
+                            "type": "integer",
+                            "description": "返回行数上限，默认 100（最大 1000，超出按 1000 处理）",
+                            "minimum": 1,
+                            "maximum": 1000
+                        }
+                    },
+                    "required": ["target", "sql"]
+                }
+            }));
+        tools.push(json!({
+                "name": "list_databases",
+                "description": format!(
+                    "列出用户授权的全部数据库连接（目标名 / 类型 / 地址 / 用户 / 默认库 / 分组）。当前共 {} 个：{summary}。\
+        其余工具的 target 参数必须使用这里列出的「目标名」（完全一致）。只读操作，无需人工确认。",
+                    databases.len(),
+                ),
+                "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        }));
+    }
+    if client_mode {
+        // client 模式的连接参数（与 export_sql / source_sql 共用同一份定义）。
+        let mut props = client_db_conn_props();
+        props.insert(
+            "database".into(),
+            json!({
+                "type": "string",
+                "description": "默认数据库（可选，省略则 SQL 需带限定名）"
+            }),
+        );
+        props.insert(
+            "sql".into(),
+            json!({ "type": "string", "description": "要执行的 SQL 语句" }),
+        );
+        props.insert(
+            "limit".into(),
+            json!({
+                "type": "integer",
+                "description": "返回行数上限，默认 100（最大 1000，超出按 1000 处理）",
+                "minimum": 1,
+                "maximum": 1000
+            }),
+        );
+        tools.push(json!({
             "name": "exec_sql",
             "description": "在调用方指定的数据库服务器（MySQL / PostgreSQL）上执行 SQL，返回结果表格文本。\
         目标数据库由参数 host/port/username 指定，password 为连接密码（敏感字段，仅本次调用有效，\
@@ -897,51 +1102,16 @@ fn tool_defs_db(resource_mode: &str, bound_database: Option<&str>) -> Vec<Value>
         执行前需要 X-Term 用户人工确认。",
             "inputSchema": {
                 "type": "object",
-                "properties": {
-                    "host": {
-                        "type": "string",
-                        "description": "目标数据库服务器 IP 或域名"
-                    },
-                    "port": {
-                        "type": "integer",
-                        "description": "数据库端口（MySQL 默认 3306，PostgreSQL 默认 5432）",
-                        "minimum": 1,
-                        "maximum": 65535
-                    },
-                    "username": {
-                        "type": "string",
-                        "description": "连接用户名"
-                    },
-                    "password": {
-                        "type": "string",
-                        "description": "连接密码（敏感字段，仅本次调用有效）"
-                    },
-                    "dbKind": {
-                        "type": "string",
-                        "enum": ["mysql", "postgres"],
-                        "description": "数据库类型，默认 mysql"
-                    },
-                    "database": {
-                        "type": "string",
-                        "description": "默认数据库（可选，省略则 SQL 需带限定名）"
-                    },
-                    "sql": { "type": "string", "description": "要执行的 SQL 语句" },
-                    "limit": {
-                        "type": "integer",
-                        "description": "返回行数上限，默认 100（最大 1000，超出按 1000 处理）",
-                        "minimum": 1,
-                        "maximum": 1000
-                    }
-                },
+                "properties": props,
                 "required": ["host", "username", "password", "sql"]
             }
-        })]
+        }));
     } else {
         let db_hint = match bound_database {
             Some(db) => format!("当前绑定的数据库为「{}」，SQL 将在此库上执行。", db),
             None => "目标数据库由 X-Term 用户在页面绑定（无需传连接名）。".to_string(),
         };
-        vec![json!({
+        tools.push(json!({
             "name": "exec_sql",
             "description": format!(
                 "在当前 DB MCP 绑定的数据库（MySQL / PostgreSQL，按绑定连接的类型）上执行 SQL，返回结果表格文本。{}\
@@ -961,8 +1131,219 @@ fn tool_defs_db(resource_mode: &str, bound_database: Option<&str>) -> Vec<Value>
                 },
                 "required": ["sql"]
             }
-        })]
+        }));
     }
+
+    // SQL 文件导出 / 执行：三种模式都提供（目标参数与 exec_sql 同构）。
+    let target = DbFileTarget::new(client_mode, multi_mode, &names, &summary);
+    tools.push(export_sql_tool(&target));
+    tools.push(source_sql_tool(&target));
+    tools
+}
+
+/// client 模式的连接参数：host / port / username / password / dbKind
+/// （exec_sql / export_sql / source_sql 共用同一份定义）。
+fn client_db_conn_props() -> serde_json::Map<String, Value> {
+    let mut props = serde_json::Map::new();
+    props.insert(
+        "host".into(),
+        json!({
+            "type": "string",
+            "description": "目标数据库服务器 IP 或域名"
+        }),
+    );
+    props.insert(
+        "port".into(),
+        json!({
+            "type": "integer",
+            "description": "数据库端口（MySQL 默认 3306，PostgreSQL 默认 5432）",
+            "minimum": 1,
+            "maximum": 65535
+        }),
+    );
+    props.insert(
+        "username".into(),
+        json!({ "type": "string", "description": "连接用户名" }),
+    );
+    props.insert(
+        "password".into(),
+        json!({
+            "type": "string",
+            "description": "连接密码（敏感字段，仅本次调用有效）"
+        }),
+    );
+    props.insert(
+        "dbKind".into(),
+        json!({
+            "type": "string",
+            "enum": ["mysql", "postgres"],
+            "description": "数据库类型，默认 mysql"
+        }),
+    );
+    props
+}
+
+/// export_sql / source_sql 共用的「连到哪个库」参数，与 exec_sql 同构：multi 模式
+/// 必传 `target`（授权连接的展示名）+ 可选 `database`；client 模式传连接参数 +
+/// 可选 `database`；bound 模式不需要（目标由绑定决定）。
+struct DbFileTarget {
+    /// 目标 / 连接参数（直接并入工具的 `properties`）。
+    props: serde_json::Map<String, Value>,
+    /// 对应的必填项。
+    required: Vec<&'static str>,
+    /// 工具描述里「哪个库」的说法。
+    where_desc: &'static str,
+}
+
+impl DbFileTarget {
+    fn new(client_mode: bool, multi_mode: bool, names: &[String], summary: &str) -> Self {
+        let database_prop = json!({
+            "type": "string",
+            "description": "默认数据库（可选）。传则覆盖连接的默认库；省略则用连接自身的默认库"
+        });
+        if multi_mode {
+            let mut props = serde_json::Map::new();
+            props.insert(
+                "target".into(),
+                multi_target_prop(
+                    names,
+                    format!(
+                        "目标数据库连接名（必须是用户授权的连接之一，当前可用：{summary}）。可用 list_databases 查看各连接的类型、地址与默认库"
+                    ),
+                    "目标数据库连接名。当前无可用的授权连接（可能已被删除），请告知用户到 X-Term 的 MCP 页面重新勾选，不要调用任何工具。",
+                ),
+            );
+            props.insert("database".into(), database_prop);
+            Self {
+                props,
+                required: vec!["target"],
+                where_desc: "target 指定的连接",
+            }
+        } else if client_mode {
+            let mut props = client_db_conn_props();
+            props.insert("database".into(), database_prop);
+            Self {
+                props,
+                required: vec!["host", "username", "password"],
+                where_desc: "调用方指定的数据库服务器",
+            }
+        } else {
+            Self {
+                props: serde_json::Map::new(),
+                required: Vec::new(),
+                where_desc: "当前 DB MCP 绑定的数据库",
+            }
+        }
+    }
+
+    /// 把工具自己的参数与目标参数合成 `inputSchema`。
+    fn schema(&self, mut own: serde_json::Map<String, Value>, own_required: &[&str]) -> Value {
+        let mut required: Vec<Value> = own_required.iter().map(|r| json!(r)).collect();
+        required.extend(self.required.iter().map(|r| json!(r)));
+        own.extend(self.props.iter().map(|(k, v)| (k.clone(), v.clone())));
+        json!({ "type": "object", "properties": own, "required": required })
+    }
+}
+
+/// 本地路径参数（两个文件工具共用）。
+fn local_path_prop(description: &str) -> Value {
+    json!({ "type": "string", "description": description })
+}
+
+/// `export_sql` 的工具定义。
+fn export_sql_tool(target: &DbFileTarget) -> Value {
+    let mut props = serde_json::Map::new();
+    props.insert(
+        "table".into(),
+        json!({
+            "type": "string",
+            "description": "要导出的表（与 sql 二选一）。可带限定名：MySQL `db.table`、PostgreSQL `schema.table`"
+        }),
+    );
+    props.insert(
+        "sql".into(),
+        json!({
+            "type": "string",
+            "description": "与 table 二选一：导出一条只读查询的结果，结果行写成 INSERT INTO insertInto"
+        }),
+    );
+    props.insert(
+        "insertInto".into(),
+        json!({
+            "type": "string",
+            "description": "sql 模式必填：INSERT 的目标表名（不带库前缀，导入时落在目标库的当前库）"
+        }),
+    );
+    props.insert(
+        "where".into(),
+        json!({
+            "type": "string",
+            "description": "可选（table 模式）：行过滤条件，如 \"status = 1 AND created_at >= '2026-01-01'\"（带不带 WHERE 关键字都可以）。大表请用它分批导出"
+        }),
+    );
+    props.insert(
+        "withDdl".into(),
+        json!({
+            "type": "boolean",
+            "description": "table 模式：附带 DROP TABLE IF EXISTS + 建表语句，默认 true"
+        }),
+    );
+    props.insert(
+        "withData".into(),
+        json!({
+            "type": "boolean",
+            "description": "导出数据行（INSERT），默认 true；false = 仅导出结构"
+        }),
+    );
+    props.insert(
+        "localPath".into(),
+        local_path_prop(
+            "X-Term 所在主机上的本地文件路径（.sql）。父目录必须存在；同名文件会被覆盖",
+        ),
+    );
+    json!({
+        "name": "export_sql",
+        "description": format!(
+            "把{}的一张表（建表语句 + 数据）或一条查询的结果导出为 X-Term 所在主机上的本地 SQL 文件，\
+            可再用 source_sql 导入另一个库。table 与 sql 二选一：table 导出整张表（where 可选，用来过滤或分批）；\
+            sql 导出任意只读查询的结果（需要 insertInto 指定 INSERT 的目标表名），适合把加工后的数据搬到另一个库。\
+            流式写出，不受 exec_sql 的 1000 行限制；文件方言与来源库一致，跨方言时建表语句需要你改写。\
+            导出本身是只读操作，但会写本机文件：任何运行模式下都需要 X-Term 用户人工确认（卡片显示完整本地路径）。最长 10 分钟。",
+            target.where_desc
+        ),
+        "inputSchema": target.schema(props, &["localPath"])
+    })
+}
+
+/// `source_sql` 的工具定义。
+fn source_sql_tool(target: &DbFileTarget) -> Value {
+    let mut props = serde_json::Map::new();
+    props.insert(
+        "localPath".into(),
+        local_path_prop(
+            "X-Term 所在主机上的本地 SQL 文件路径（如 export_sql 导出的文件）。必须是 UTF-8 编码，最大 512 MB",
+        ),
+    );
+    props.insert(
+        "timeoutSeconds".into(),
+        json!({
+            "type": "integer",
+            "description": "整体超时（秒），默认 600，最大 3600",
+            "minimum": 1,
+            "maximum": exec::MAX_SOURCE_TIMEOUT_SECS
+        }),
+    );
+    json!({
+        "name": "source_sql",
+        "description": format!(
+            "执行 X-Term 所在主机上的一个本地 SQL 文件（source）：按{}的方言切分语句，\
+            在同一条连接上顺序执行（文件里的 SET / 事务在语句之间保持），首条出错的语句即停止并报告行号，\
+            之前执行的语句不会回滚。用于导入 export_sql 导出的文件。\
+            文件里的全部 SQL 都会被执行，且读取的是本机任意路径：任何运行模式下都需要 X-Term 用户人工确认（卡片显示完整本地路径）。",
+            target.where_desc
+        ),
+        "inputSchema": target.schema(props, &["localPath"])
+    })
 }
 
 /// 绑定账号协议对应的说明（工具描述用）。各协议的路径写法不同：S3 是对象 key，
@@ -1185,6 +1566,189 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("文件存储")
+        );
+    }
+
+    /// 多会话模式（DB + multi）用的两个连接：一个 MySQL 带默认库，一个 PostgreSQL
+    /// 无默认库、有分组。
+    fn sample_databases() -> Vec<MultiDatabase> {
+        vec![
+            MultiDatabase {
+                display_name: "订单库".into(),
+                id: "p-a".into(),
+                name: "订单库".into(),
+                kind: "mysql".into(),
+                host: "10.0.0.1".into(),
+                port: 3306,
+                username: "app".into(),
+                database: Some("order".into()),
+                group: None,
+            },
+            MultiDatabase {
+                display_name: "用户库".into(),
+                id: "p-b".into(),
+                name: "用户库".into(),
+                kind: "postgres".into(),
+                host: "10.0.0.2".into(),
+                port: 5432,
+                username: "app".into(),
+                database: None,
+                group: Some("生产".into()),
+            },
+        ]
+    }
+
+    /// 多会话模式：exec_sql 必传 target（enum 约束为勾选连接的展示名），另暴露
+    /// 只读 list_databases；绑定 / 直连模式既没有 target 也不暴露 list_databases。
+    #[test]
+    fn db_multi_tool_defs_require_target_and_list_databases() {
+        let databases = sample_databases();
+        let tool = |mode: &str, dbs: &[MultiDatabase], name: &str| {
+            tool_defs_db(mode, None, dbs)
+                .into_iter()
+                .find(|t| t["name"] == json!(name))
+        };
+
+        let exec = tool("multi", &databases, "exec_sql").expect("多会话模式应有 exec_sql");
+        let schema = &exec["inputSchema"];
+        assert_eq!(schema["required"], json!(["target", "sql"]));
+        assert_eq!(
+            schema["properties"]["target"]["enum"],
+            json!(["订单库", "用户库"])
+        );
+        // database 为可选参数（覆盖连接的默认库），不在 required 里。
+        assert!(schema["properties"]["database"].is_object());
+
+        let list =
+            tool("multi", &databases, "list_databases").expect("多会话模式应有 list_databases");
+        assert!(list["description"]
+            .as_str()
+            .unwrap()
+            .contains("当前共 2 个"));
+        assert!(kind_supports_tool(McpKind::Db, "list_databases"));
+        assert!(is_readonly_tool("list_databases"));
+
+        for mode in ["bound", "client"] {
+            assert!(tool(mode, &[], "list_databases").is_none());
+            let exec = tool(mode, &[], "exec_sql").unwrap();
+            assert!(exec["inputSchema"]["properties"].get("target").is_none());
+        }
+
+        // 勾选的连接全部被删：target 不带 enum（空 enum 是非法 JSON Schema），
+        // 描述改为提示模型转告用户重新勾选。
+        let exec = tool("multi", &[], "exec_sql").unwrap();
+        let target = &exec["inputSchema"]["properties"]["target"];
+        assert!(target.get("enum").is_none());
+        assert!(target["description"].as_str().unwrap().contains("重新勾选"));
+    }
+
+    /// list_databases 的输出：每个连接一行，带类型 / 地址 / 默认库 / 分组，供模型路由。
+    #[test]
+    fn format_databases_lists_kind_address_db_and_group() {
+        let out = format_databases(&sample_databases());
+        assert!(out.contains("当前授权数据库连接共 2 个"));
+        assert!(out.contains("目标名: 订单库 | mysql app@10.0.0.1:3306（默认库: order）"));
+        assert!(out.contains("目标名: 用户库 | postgres app@10.0.0.2:5432"));
+        assert!(out.contains("| 分组: 生产"));
+    }
+
+    /// SQL 文件工具（export_sql / source_sql）三种模式都提供；「连到哪个库」的参数
+    /// 与 exec_sql 同构（multi 必传 target、client 传连接参数、bound 不需要），且都
+    /// 必填 localPath。
+    #[test]
+    fn db_file_tools_follow_mode() {
+        let find = |mode: &str, name: &str| {
+            tool_defs_db(mode, None, &sample_databases())
+                .into_iter()
+                .find(|t| t["name"] == json!(name))
+        };
+        for name in ["export_sql", "source_sql"] {
+            assert!(kind_supports_tool(McpKind::Db, name));
+            for mode in ["bound", "client", "multi"] {
+                let tool = find(mode, name).unwrap_or_else(|| panic!("{mode} 应有 {name}"));
+                let schema = &tool["inputSchema"];
+                assert!(
+                    schema["required"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("localPath")),
+                    "{mode}/{name}: {}",
+                    schema["required"]
+                );
+                assert!(schema["properties"]["localPath"].is_object());
+                assert!(
+                    tool["description"]
+                        .as_str()
+                        .unwrap()
+                        .contains("任何运行模式下都需要 X-Term 用户人工确认"),
+                    "{mode}/{name} 的描述要说明强制确认"
+                );
+            }
+        }
+
+        // multi：必传 target（enum = 勾选连接的展示名）。
+        let export = find("multi", "export_sql").unwrap();
+        assert_eq!(
+            export["inputSchema"]["properties"]["target"]["enum"],
+            json!(["订单库", "用户库"])
+        );
+        assert_eq!(
+            export["inputSchema"]["required"],
+            json!(["localPath", "target"])
+        );
+        // client：连接参数必填。
+        let source = find("client", "source_sql").unwrap();
+        assert_eq!(
+            source["inputSchema"]["required"],
+            json!(["localPath", "host", "username", "password"])
+        );
+        assert_eq!(
+            source["inputSchema"]["properties"]["port"]["maximum"],
+            65535
+        );
+        assert_eq!(
+            source["inputSchema"]["properties"]["timeoutSeconds"]["maximum"],
+            3600
+        );
+        // bound：只有 localPath。
+        assert_eq!(
+            find("bound", "source_sql").unwrap()["inputSchema"]["required"],
+            json!(["localPath"])
+        );
+        // exec_sql 在 client 模式下的连接参数与文件工具同构（共用同一份定义）。
+        let exec = find("client", "exec_sql").unwrap();
+        assert_eq!(
+            exec["inputSchema"]["required"],
+            json!(["host", "username", "password", "sql"])
+        );
+        assert_eq!(
+            exec["inputSchema"]["properties"]["port"]["description"],
+            source["inputSchema"]["properties"]["port"]["description"]
+        );
+
+        // 确认卡片与日志文案带完整的本地路径。
+        let args = json!({ "table": "orders", "localPath": "D:\\tmp\\orders.sql" });
+        assert_eq!(
+            describe_tool(McpKind::Db, "export_sql", &args, "db1"),
+            "[DB MCP · db1] 导出表 orders → 本地文件 D:\\tmp\\orders.sql"
+        );
+        assert_eq!(
+            describe_tool(McpKind::Db, "source_sql", &args, "db1"),
+            "[DB MCP · db1] 执行本地 SQL 文件: D:\\tmp\\orders.sql（文件里的全部语句）"
+        );
+        assert_eq!(
+            exec_detail_for("export_sql", &args),
+            "表 orders → D:\\tmp\\orders.sql"
+        );
+        assert_eq!(
+            exec_detail_for("source_sql", &args),
+            "执行 SQL 文件: D:\\tmp\\orders.sql"
+        );
+        let query =
+            json!({ "sql": "SELECT id FROM t", "insertInto": "t2", "localPath": "/tmp/q.sql" });
+        assert_eq!(
+            describe_tool(McpKind::Db, "export_sql", &query, "db1"),
+            "[DB MCP · db1] 导出查询结果 → 表 t2（查询: SELECT id FROM t） → 本地文件 /tmp/q.sql"
         );
     }
 }

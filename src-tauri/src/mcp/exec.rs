@@ -3,9 +3,15 @@
 //! 外部 MCP 客户端不知道 X-Term 内部的 instanceId / connId，只传"连接名"。本模块
 //! 负责：按名查 Session/DbProfile → 解析凭据 → 建立短连接 → 执行 → 返回输出。
 //!
-//! - [`exec_ssh_by_name`]：SSH exec（参考 `ai::tools::exec_ssh` 的"独立连接"分支）。
+//! - [`exec_ssh_by_name`]：SSH exec（参考 `ai::tools::exec_ssh` 的"独立连接"分支，
+//!   逐次新建连接）。
+//! - [`exec_ssh_by_id`]：SSH exec（会话配置 / 多机模式）。已认证的连接经
+//!   [`crate::mcp::conn`] 缓存复用，每条命令仍各开一个 exec 通道。
 //! - [`exec_sql_by_name`]：数据库执行（MySQL / PostgreSQL，按 profile.kind 分发；
 //!   解析密码 → 直连或 SSH 隧道）。
+//! - [`multi_machines_lenient`] / [`multi_resolve`]：多机模式（SSH）的机器清单与
+//!   target 路由；[`multi_databases_lenient`] / [`multi_resolve_database`]：多会话
+//!   模式（DB）的连接清单与 target 路由，两者同构。
 //! - [`list_ssh_sessions_view`] / [`list_db_profiles_view`]：只读元数据视图。
 //! - [`list_files_by_id`] / [`upload_file_by_id`] / [`download_file_by_id`]：基于
 //!   SFTP 的文件级运维工具（MCP 绑定模式）；`*_direct` 为客户端直连模式。
@@ -18,8 +24,10 @@
 //! 注意 `resolve_credential` / `fetch_db_password` 都是同步的且需要短生命 DB
 //! 连接，本模块在调用前集中获取连接、解析凭据后立即释放，不在 `.await` 间持有。
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,7 +38,9 @@ use tokio::time::timeout;
 use crate::commands::file_backend::create_backend;
 use crate::database::mysql;
 use crate::database::postgres;
-use crate::database::profiles::{list_db_profiles, DbProfile};
+use crate::database::profiles::{list_db_groups, list_db_profiles, DbProfile};
+use crate::database::script_split::ScriptStatement;
+use crate::database::sqlfile;
 use crate::database::DbConnHandle;
 use crate::error::{AppError, AppResult};
 use crate::file_backend::FileBackend;
@@ -289,20 +299,143 @@ pub fn multi_machines(state: &AppState, ids: &[String]) -> AppResult<Vec<MultiMa
 /// 按 target（展示名）在机器清单中定位会话 id。
 ///
 /// 找不到时返回包含全部可用目标名的错误（回填给模型，它会自行改用正确值）。
-pub fn multi_resolve<'a>(machines: &'a [MultiMachine], target: &str) -> AppResult<&'a MultiMachine> {
-    machines
+pub fn multi_resolve<'a>(
+    machines: &'a [MultiMachine],
+    target: &str,
+) -> AppResult<&'a MultiMachine> {
+    resolve_by_display_name(machines, target, |m| &m.display_name, "机器")
+}
+
+/// 按 target（展示名）在清单内定位条目（多机 / 多会话模式共用）。
+///
+/// 找不到时返回包含全部可用目标名的错误（回填给模型，它会自行改用正确值）；
+/// `what` 是目标的叫法（「机器」/「数据库连接」），只用于错误文案。
+fn resolve_by_display_name<'a, T>(
+    items: &'a [T],
+    target: &str,
+    display: impl Fn(&T) -> &str,
+    what: &str,
+) -> AppResult<&'a T> {
+    items.iter().find(|m| display(m) == target).ok_or_else(|| {
+        AppError::InvalidInput(format!(
+            "target `{target}` 不在已授权的{what}列表中。可用目标：{}",
+            items
+                .iter()
+                .map(|m| display(m))
+                .collect::<Vec<_>>()
+                .join("、")
+        ))
+    })
+}
+
+// ===========================================================================
+// 多会话模式（multi，DB kind）：勾选一组数据库连接，由外部 AI 按 target 参数自选目标
+// ===========================================================================
+
+/// 多会话模式下的一个数据库目标（不含敏感字段）。
+///
+/// `display_name` 是对外（工具参数 target / 确认卡片 / 日志）使用的目标名：
+/// 唯一连接名直接用；勾选集合内重名的连接加 `#序号` 后缀（规则同多机模式）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultiDatabase {
+    /// 对外目标名（target 参数用它匹配）。
+    pub display_name: String,
+    /// DB profile id（执行时按它解析凭据建连）。
+    pub id: String,
+    /// 原始连接名（可能重名）。
+    pub name: String,
+    /// 方言（归一化后的 mysql / postgres）。
+    pub kind: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    /// 连接的默认库（未设置则为 None：SQL 需带限定名，或调用时传 database 参数）。
+    pub database: Option<String>,
+    /// 所属分组名（供 AI 语义路由，如「生产」「测试」）。
+    pub group: Option<String>,
+}
+
+/// 解析多会话模式的数据库清单（按勾选的 profile id 集合）。
+///
+/// 与 [`multi_machines_lenient`] 同一套宽松 / 严格语义：
+/// - MCP 的 `exec_sql` 只走 MySQL / PostgreSQL 方言，SQLite 连接（本地文件）跳过；
+/// - `strict = true`（启动 / 主动勾选校验）：任何一个 id 查不到（连接已删除）都
+///   报错并列出缺失项；
+/// - `strict = false`（执行期 / tools/list / 日志）：**降级**跳过缺失的 id，全部
+///   缺失才报错（此时该 MCP 已无可用目标，需要用户重新勾选）；
+/// - 顺序与传入 ids 一致（前端勾选顺序），展示名重名去重见
+///   [`disambiguate_display_names`]。
+///
+/// 返回 `(数据库清单, 缺失的 id 列表)`——宽松模式下调用方可把缺失项写进日志。
+pub fn multi_databases_lenient(
+    state: &AppState,
+    ids: &[String],
+    strict: bool,
+) -> AppResult<(Vec<MultiDatabase>, Vec<String>)> {
+    let conn = state.conn()?;
+    let mut profiles: Vec<DbProfile> = Vec::new();
+    let mut missing = Vec::new();
+    for id in ids {
+        match crate::database::profiles::get_db_profile(&conn, id)? {
+            Some(p) if crate::database::normalize_kind(&p.kind) != "sqlite" => profiles.push(p),
+            Some(_) => {} // SQLite 连接：跳过（MCP 的 exec_sql 不支持）
+            None => missing.push(id.clone()),
+        }
+    }
+    if (strict || profiles.is_empty()) && !missing.is_empty() {
+        return Err(AppError::NotFound(format!(
+            "以下数据库连接已不存在，请重新勾选：{}",
+            missing.join("、")
+        )));
+    }
+    if !missing.is_empty() {
+        log::warn!(
+            "[mcp] 多会话模式部分数据库连接已不存在（已跳过，其余照常可用）：{}",
+            missing.join("、")
+        );
+    }
+    // 分组 id → 名称：连同地址一起暴露给模型做语义路由。
+    let group_names: HashMap<String, String> = list_db_groups(&conn)?
+        .into_iter()
+        .map(|g| (g.id, g.name))
+        .collect();
+    let entries: Vec<(String, String)> = profiles
         .iter()
-        .find(|m| m.display_name == target)
-        .ok_or_else(|| {
-            AppError::InvalidInput(format!(
-                "target `{target}` 不在已授权的机器列表中。可用目标：{}",
-                machines
-                    .iter()
-                    .map(|m| m.display_name.as_str())
-                    .collect::<Vec<_>>()
-                    .join("、")
-            ))
-        })
+        .map(|p| (p.id.clone(), p.name.clone()))
+        .collect();
+    let display_names = disambiguate_display_names(&entries);
+    Ok((
+        profiles
+            .into_iter()
+            .zip(display_names)
+            .map(|(p, display_name)| MultiDatabase {
+                display_name,
+                kind: crate::database::normalize_kind(&p.kind).to_string(),
+                id: p.id,
+                name: p.name,
+                host: p.host,
+                port: p.port,
+                username: p.username,
+                database: p.default_database,
+                group: p.group_id.and_then(|id| group_names.get(&id).cloned()),
+            })
+            .collect(),
+        missing,
+    ))
+}
+
+/// [`multi_databases_lenient`] 的严格便捷封装（只要有缺失即报错）。
+pub fn multi_databases(state: &AppState, ids: &[String]) -> AppResult<Vec<MultiDatabase>> {
+    multi_databases_lenient(state, ids, true).map(|(databases, _)| databases)
+}
+
+/// 按 target（展示名）在数据库清单中定位连接（多会话模式）。
+pub fn multi_resolve_database<'a>(
+    databases: &'a [MultiDatabase],
+    target: &str,
+) -> AppResult<&'a MultiDatabase> {
+    resolve_by_display_name(databases, target, |d| &d.display_name, "数据库连接")
 }
 
 // ===========================================================================
@@ -329,9 +462,34 @@ pub async fn exec_ssh_by_name(
     exec_ssh_with_config(state, session_config, command, timeout).await
 }
 
-/// 在指定（按 id 查到的）SSH 会话对应的服务器上执行一条命令（MCP 绑定模式）。
+/// 解析会话配置当前的凭据，并给出凭据指纹（见
+/// [`crate::mcp::conn::credential_tag`]）。
 ///
-/// 与 [`exec_ssh_by_name`] 完全一致，仅查找方式由 name 改为 id。
+/// 同步块：保险库读锁与 DB 连接都只在这一个函数里短暂持有，不跨 await。
+fn resolve_auth(state: &AppState, session_config: &Session) -> AppResult<(AuthMethod, String)> {
+    let auth = {
+        let vault = {
+            let guard = state.vault_read()?;
+            guard
+                .as_ref()
+                .ok_or_else(|| AppError::Auth("保险库未解锁".into()))?
+                .clone()
+        };
+        let conn = state.conn()?;
+        crate::ssh::session::resolve_credential(session_config, &vault, &conn)?.auth_method
+    };
+    let tag = crate::mcp::conn::credential_tag(&auth)?;
+    Ok((auth, tag))
+}
+
+/// 在指定（按 id 查到的）SSH 会话对应的服务器上执行一条命令（MCP 会话配置 /
+/// 多机模式）。
+///
+/// 与 [`exec_ssh_by_name`] 的区别在于连接**缓存复用**：首次调用建立连接并认证，
+/// 之后的调用复用它（见 [`crate::mcp::conn`]），每条命令仍各开一个 exec 通道。
+///
+/// 每次调用照旧解析凭据——保险库上锁时不能执行、改了密码 / 密钥后按新凭据
+/// 重新认证，这两个前提与逐次新建连接时一致。
 pub async fn exec_ssh_by_id(
     state: &AppState,
     session_id: &str,
@@ -339,7 +497,24 @@ pub async fn exec_ssh_by_id(
     timeout: Duration,
 ) -> AppResult<String> {
     let session_config = find_session_by_id(state, session_id)?;
-    exec_ssh_with_config(state, session_config, command, timeout).await
+    if command.trim().is_empty() {
+        return Err(AppError::InvalidInput("command 不能为空".into()));
+    }
+    log::info!(
+        "[mcp] exec_ssh 开始：{}@{}:{}, 命令：{}",
+        session_config.username,
+        session_config.host,
+        session_config.port,
+        command
+    );
+    crate::mcp::conn::exec(
+        state,
+        &session_config,
+        || resolve_auth(state, &session_config),
+        command,
+        timeout,
+    )
+    .await
 }
 
 // ===========================================================================
@@ -670,7 +845,8 @@ pub async fn exec_ssh_direct(
     .await
 }
 
-/// 共用的"解析凭据 → 建连 → exec → 收集输出"实现（by_name / by_id 都委托到此）。
+/// 共用的"解析凭据 → 建连 → exec → 收集输出"实现（by_name 委托到此；by_id 走
+/// 连接缓存复用，见 [`exec_ssh_by_id`]）。
 ///
 /// 流程参考 `ai::tools::exec_ssh` 的独立连接分支：
 /// 1. resolve_credential（同步，短生命 DB 连接）。
@@ -806,7 +982,8 @@ pub async fn exec_sql_by_name(
 
 /// 在指定（按 id 查到的）DB profile 对应的数据库上执行 SQL（MCP 绑定模式）。
 ///
-/// `database`：若为 Some，覆盖 profile 的 default_database（MCP 绑定到具体库时使用）。
+/// `database`：若为 Some，覆盖 profile 的 default_database（绑定模式为绑定的具体库；
+/// 多会话模式为调用方传的 database 参数，缺省用连接自身的默认库）。
 pub async fn exec_sql_by_id(
     state: &AppState,
     profile_id: &str,
@@ -835,22 +1012,6 @@ async fn exec_sql_with_profile(
     // 确定实际使用的数据库：override 优先，否则用 profile 的 default_database。
     let effective_db: Option<&str> = database_override.or(profile.default_database.as_deref());
 
-    // 取数据库密码（同步块）。
-    let db_pass = {
-        let cred_id = profile.credential_id.as_ref().ok_or_else(|| {
-            AppError::Auth(format!("DB profile `{}` 缺少 credential_id", profile.name))
-        })?;
-        let vault = {
-            let guard = state.vault_read()?;
-            guard
-                .as_ref()
-                .ok_or_else(|| AppError::Auth("保险库未解锁".into()))?
-                .clone()
-        };
-        let conn = state.conn()?;
-        crate::database::fetch_db_password(&conn, cred_id, &vault)?
-    };
-
     // SQL 全文可能含敏感数据（INSERT/UPDATE 的明文值），日志只记前 200 字符。
     log::info!(
         "[mcp] exec_sql 开始：{}@{}:{}/{}, SQL: {}",
@@ -861,61 +1022,8 @@ async fn exec_sql_with_profile(
         truncate_log(&sql, 200)
     );
 
-    // 建立连接（按 kind 分发方言；SSH 隧道流程共用）。
-    let conn_obj: DbConnHandle = match crate::database::normalize_kind(&profile.kind) {
-        "postgres" => {
-            let c = if let Some(ssh_id) = &profile.ssh_session_config_id {
-                let (ssh_config, resolved) = resolve_ssh_tunnel(state, ssh_id)?;
-                postgres::connect_via_ssh(
-                    &ssh_config,
-                    resolved,
-                    &profile.host,
-                    profile.port,
-                    &profile.username,
-                    &db_pass,
-                    effective_db,
-                    state.clone(),
-                )
-                .await?
-            } else {
-                postgres::connect_direct(
-                    &profile.host,
-                    profile.port,
-                    &profile.username,
-                    &db_pass,
-                    effective_db,
-                )
-                .await?
-            };
-            DbConnHandle::Postgres(Arc::new(c))
-        }
-        _ => {
-            let c = if let Some(ssh_id) = &profile.ssh_session_config_id {
-                let (ssh_config, resolved) = resolve_ssh_tunnel(state, ssh_id)?;
-                mysql::connect_via_ssh(
-                    &ssh_config,
-                    resolved,
-                    &profile.host,
-                    profile.port,
-                    &profile.username,
-                    &db_pass,
-                    effective_db,
-                    state.clone(),
-                )
-                .await?
-            } else {
-                mysql::connect_direct(
-                    &profile.host,
-                    profile.port,
-                    &profile.username,
-                    &db_pass,
-                    effective_db,
-                )
-                .await?
-            };
-            DbConnHandle::MySql(Arc::new(c))
-        }
-    };
+    // 建立连接（按 kind 分发方言；SSH 隧道流程共用，见 connect_profile）。
+    let conn_obj = connect_profile(state, &profile, effective_db).await?;
 
     // USE 语句拦截：MySQL prepared 协议不支持 USE（1295）、PG 无 USE 语句；
     // MCP 是一次性连接、无跨语句状态，切换成功后连接立即关闭，直接返回
@@ -947,7 +1055,111 @@ async fn exec_sql_with_profile(
     Ok(format_query_result(&qr))
 }
 
-/// 解析 SSH 隧道所需的会话配置与凭据（exec_sql_with_profile 用）。
+/// 按 profile 建立连接：解析密码（vault 解密）→ 直连或 SSH 隧道，按 kind 分发
+/// 方言。`database` 为 `None` 时用 profile 的默认库。
+///
+/// exec_sql / export_sql / source_sql 共用；每次调用新建连接、用完即关（MCP 模式
+/// 不缓存连接）。
+pub async fn connect_profile(
+    state: &AppState,
+    profile: &DbProfile,
+    database: Option<&str>,
+) -> AppResult<DbConnHandle> {
+    let database = database.or(profile.default_database.as_deref());
+
+    // 取数据库密码（同步块）。
+    let db_pass = {
+        let cred_id = profile.credential_id.as_ref().ok_or_else(|| {
+            AppError::Auth(format!("DB profile `{}` 缺少 credential_id", profile.name))
+        })?;
+        let vault = {
+            let guard = state.vault_read()?;
+            guard
+                .as_ref()
+                .ok_or_else(|| AppError::Auth("保险库未解锁".into()))?
+                .clone()
+        };
+        let conn = state.conn()?;
+        crate::database::fetch_db_password(&conn, cred_id, &vault)?
+    };
+
+    match crate::database::normalize_kind(&profile.kind) {
+        "postgres" => {
+            let c = if let Some(ssh_id) = &profile.ssh_session_config_id {
+                let (ssh_config, resolved) = resolve_ssh_tunnel(state, ssh_id)?;
+                postgres::connect_via_ssh(
+                    &ssh_config,
+                    resolved,
+                    &profile.host,
+                    profile.port,
+                    &profile.username,
+                    &db_pass,
+                    database,
+                    state.clone(),
+                )
+                .await?
+            } else {
+                postgres::connect_direct(
+                    &profile.host,
+                    profile.port,
+                    &profile.username,
+                    &db_pass,
+                    database,
+                )
+                .await?
+            };
+            Ok(DbConnHandle::Postgres(Arc::new(c)))
+        }
+        _ => {
+            let c = if let Some(ssh_id) = &profile.ssh_session_config_id {
+                let (ssh_config, resolved) = resolve_ssh_tunnel(state, ssh_id)?;
+                mysql::connect_via_ssh(
+                    &ssh_config,
+                    resolved,
+                    &profile.host,
+                    profile.port,
+                    &profile.username,
+                    &db_pass,
+                    database,
+                    state.clone(),
+                )
+                .await?
+            } else {
+                mysql::connect_direct(
+                    &profile.host,
+                    profile.port,
+                    &profile.username,
+                    &db_pass,
+                    database,
+                )
+                .await?
+            };
+            Ok(DbConnHandle::MySql(Arc::new(c)))
+        }
+    }
+}
+
+/// 客户端直连：目标与凭据来自工具参数，不经过 profile 与 vault（密码不落盘），
+/// 不支持 SSH 隧道。exec_sql / export_sql / source_sql 的 client 模式共用。
+pub async fn connect_direct(
+    kind: &str,
+    host: &str,
+    port: u16,
+    username: &str,
+    password: &str,
+    database: Option<&str>,
+) -> AppResult<DbConnHandle> {
+    match crate::database::normalize_kind(kind) {
+        "postgres" => Ok(DbConnHandle::Postgres(Arc::new(
+            postgres::connect_direct(host, port, username, password, database).await?,
+        ))),
+        _ => Ok(DbConnHandle::MySql(Arc::new(
+            mysql::connect_direct(host, port, username, password, database).await?,
+        ))),
+    }
+}
+
+/// 解析 SSH 隧道所需的会话配置与凭据（connect_profile 用）。
 fn resolve_ssh_tunnel(
     state: &AppState,
     ssh_id: &str,
@@ -1006,15 +1218,8 @@ pub async fn exec_sql_direct(
         truncate_log(sql, 200)
     );
 
-    // 直连（不走 SSH 隧道）。
-    let conn_obj: DbConnHandle = match crate::database::normalize_kind(kind) {
-        "postgres" => DbConnHandle::Postgres(Arc::new(
-            postgres::connect_direct(host, port, username, password, database).await?,
-        )),
-        _ => DbConnHandle::MySql(Arc::new(
-            mysql::connect_direct(host, port, username, password, database).await?,
-        )),
-    };
+    // 直连（不走 SSH 隧道，见 connect_direct）。
+    let conn_obj = connect_direct(kind, host, port, username, password, database).await?;
 
     // USE 语句拦截（同 exec_sql_with_profile）。
     if let Some(use_db) = crate::database::mysql::parse_use_statement(sql) {
@@ -1041,6 +1246,218 @@ pub async fn exec_sql_direct(
 
     let qr = res?;
     Ok(format_query_result(&qr))
+}
+
+// ===========================================================================
+// SQL 文件导出（export_sql）/ 执行（source_sql）
+// ===========================================================================
+
+/// export_sql 的最长耗时。
+pub const EXPORT_TIMEOUT: Duration = Duration::from_secs(600);
+/// source_sql 的默认 / 最长耗时（秒；工具参数 timeoutSeconds 可调）。
+pub const DEFAULT_SOURCE_TIMEOUT_SECS: u64 = 600;
+pub const MAX_SOURCE_TIMEOUT_SECS: u64 = 3600;
+
+/// 本次工具调用的数据库来源（export_sql / source_sql 用）：bound / multi 模式解析出的
+/// 本地 profile，或 client 模式的直连参数。
+pub struct DbSource {
+    /// 展示标签（确认卡片 / 文件头的「来源」）。
+    pub label: String,
+    /// 默认库（覆盖 profile 的默认库；client 模式即工具参数 database）。
+    pub database: Option<String>,
+    pub how: DbHow,
+}
+
+/// 连接方式。
+pub enum DbHow {
+    /// 本地 DB profile（bound / multi 模式）。
+    Profile { profile_id: String },
+    /// 客户端直连参数（client 模式）。
+    Direct {
+        kind: String,
+        host: String,
+        port: u16,
+        username: String,
+        password: String,
+    },
+}
+
+impl DbSource {
+    /// 建立连接（见 [`connect_profile`] / [`connect_direct`]）。
+    pub async fn connect(&self, state: &AppState) -> AppResult<DbConnHandle> {
+        match &self.how {
+            DbHow::Profile { profile_id } => {
+                let profile = find_profile_by_id(state, profile_id)?;
+                connect_profile(state, &profile, self.database.as_deref()).await
+            }
+            DbHow::Direct {
+                kind,
+                host,
+                port,
+                username,
+                password,
+            } => {
+                connect_direct(
+                    kind,
+                    host,
+                    *port,
+                    username,
+                    password,
+                    self.database.as_deref(),
+                )
+                .await
+            }
+        }
+    }
+}
+
+/// export_sql：把表 / 查询结果导出为 X-Term 所在主机的本地 SQL 文件，返回给模型看的
+/// 摘要。引擎见 [`sqlfile::export_to_file`]。
+///
+/// 超时后不直接丢弃 future：先取消再等它自己收尾（删除不完整的文件、读库任务
+/// 停止），避免留下半截文件。
+pub async fn export_sql(
+    state: &AppState,
+    source: &DbSource,
+    spec: &sqlfile::ExportSpec,
+    local_path: &str,
+) -> AppResult<String> {
+    let conn = source.connect(state).await?;
+    let cancel = sqlfile::CancelOnDrop::default();
+    let export = sqlfile::export_to_file(&conn, &source.label, spec, local_path, &cancel.0, |_| {});
+    tokio::pin!(export);
+    let summary = match tokio::time::timeout(EXPORT_TIMEOUT, &mut export).await {
+        Ok(r) => r?,
+        Err(_) => {
+            cancel.0.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(10), &mut export).await;
+            conn.close().await;
+            return Err(AppError::Storage(format!(
+                "导出超过 {} 秒已停止，不完整的文件已删除：请用 where 分批导出，或改用 SQL 控制台",
+                EXPORT_TIMEOUT.as_secs()
+            )));
+        }
+    };
+    conn.close().await;
+    Ok(format!(
+        "已导出{}到 {local_path}：{} 行，{}，耗时 {}。{}",
+        summary.object,
+        thousands(summary.rows),
+        sqlfile::human_bytes(summary.bytes),
+        elapsed_text(summary.elapsed_ms),
+        "可用 source_sql 把它导入另一个连接（跨方言时建表语句需要你改写）。"
+    ))
+}
+
+/// source_sql：执行 X-Term 所在主机上的本地 SQL 文件，返回给模型看的摘要。引擎见
+/// [`sqlfile::source`]（同一条独占连接、首错即停、不回滚）。
+pub async fn source_sql(
+    state: &AppState,
+    source: &DbSource,
+    local_path: &str,
+    limit: Duration,
+) -> AppResult<String> {
+    let conn = source.connect(state).await?;
+    let kind = conn.kind().to_string();
+    let path = local_path.to_string();
+    // 读文件 + 切分（可能上百 MB）放阻塞线程池。
+    let stmts = tokio::task::spawn_blocking(move || -> AppResult<Vec<ScriptStatement>> {
+        let file = sqlfile::read_sql_script(&path)?;
+        Ok(sqlfile::split_script(&file.text, &kind))
+    })
+    .await
+    .map_err(|e| AppError::Storage(format!("读取 SQL 文件任务失败: {e}")))??;
+    if stmts.is_empty() {
+        conn.close().await;
+        return Err(AppError::InvalidInput(format!(
+            "SQL 文件 `{local_path}` 里没有可执行的语句"
+        )));
+    }
+
+    let started = std::time::Instant::now();
+    let total = stmts.len();
+    let done = Arc::new(AtomicUsize::new(0));
+    let affected = Arc::new(AtomicU64::new(0));
+    let cancel = sqlfile::CancelOnDrop::default();
+    let (d, a) = (Arc::clone(&done), Arc::clone(&affected));
+    let run = sqlfile::source(&conn, &stmts, &cancel.0, move |x, y| {
+        d.store(x, Ordering::Relaxed);
+        a.store(y, Ordering::Relaxed);
+    });
+    tokio::pin!(run);
+    let outcome = match tokio::time::timeout(limit, &mut run).await {
+        Ok(r) => r?,
+        Err(_) => {
+            // 不直接丢弃：取消后等在途的那条语句结束（后续语句不再执行）。
+            cancel.0.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(30), &mut run).await;
+            conn.close().await;
+            return Err(AppError::Storage(format!(
+                "执行 SQL 文件超过 {} 秒已停止：已执行 {}/{} 条语句，影响 {} 行（未回滚）。\
+                 可调大 timeoutSeconds；大文件请改用 SQL 控制台执行",
+                limit.as_secs(),
+                done.load(Ordering::Relaxed),
+                total,
+                thousands(affected.load(Ordering::Relaxed))
+            )));
+        }
+    };
+    conn.close().await;
+    Ok(render_source_outcome(
+        &outcome,
+        local_path,
+        started.elapsed().as_millis() as u64,
+    ))
+}
+
+/// source 的结果摘要（给模型看）。
+fn render_source_outcome(o: &sqlfile::SourceOutcome, local_path: &str, elapsed_ms: u64) -> String {
+    let head = format!("已执行 {local_path}：共 {} 条语句，", o.statement_count);
+    let tail = format!("耗时 {}。", elapsed_text(elapsed_ms));
+    if o.success() {
+        format!("{head}全部成功，影响 {} 行。{tail}", thousands(o.affected))
+    } else if let Some(f) = &o.failure {
+        format!(
+            "{head}第 {} 条（第 {} 行）执行失败，已停止：{}\n\
+             此前 {} 条已执行（影响 {} 行），**不会回滚**。\n\
+             失败的语句：{}",
+            f.index + 1,
+            f.line,
+            f.message,
+            f.index,
+            thousands(o.affected),
+            f.preview
+        )
+    } else {
+        format!(
+            "{head}已停止：执行了 {} 条，影响 {} 行，未回滚。",
+            o.executed,
+            thousands(o.affected)
+        )
+    }
+}
+
+/// 千分位分隔（`1234567` → `1,234,567`）。
+fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(*b as char);
+    }
+    out
+}
+
+/// 耗时的人读形式（`320 ms` / `12.4 s`）。
+fn elapsed_text(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms} ms")
+    } else {
+        format!("{:.1} s", ms as f64 / 1000.0)
+    }
 }
 
 // ===========================================================================
@@ -1100,6 +1517,46 @@ pub fn arg_sql(args: &Value) -> AppResult<String> {
 /// 无上限时一次调用就能把进程 abort 掉（见 `database::MAX_QUERY_ROWS`）。
 pub fn arg_limit(args: &Value) -> u32 {
     crate::database::clamp_limit(args.get("limit").and_then(Value::as_u64))
+}
+
+/// 解析 export_sql 的参数（table / sql / insertInto / where / withDdl / withData）。
+/// 语义校验（二选一、只读、标识符）交给 `sqlfile::ExportSpec` 的计划阶段。
+pub fn arg_export_spec(args: &Value) -> sqlfile::ExportSpec {
+    let text = |key: &str| {
+        args.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    sqlfile::ExportSpec {
+        table: text("table"),
+        sql: text("sql"),
+        insert_into: text("insertInto"),
+        filter: text("where"),
+        with_ddl: arg_bool(args, "withDdl", true),
+        with_data: arg_bool(args, "withData", true),
+    }
+}
+
+/// 可选布尔参数：缺省取 `default`；兼容模型把布尔写成字符串（`"true"` / `"false"`）。
+pub fn arg_bool(args: &Value, key: &str, default: bool) -> bool {
+    match args.get(key) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("true") => true,
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("false") => false,
+        _ => default,
+    }
+}
+
+/// source_sql 的 `timeoutSeconds`（默认 600，钳制到 1..=3600）。
+pub fn arg_source_timeout(args: &Value) -> Duration {
+    let secs = args
+        .get("timeoutSeconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_SOURCE_TIMEOUT_SECS)
+        .clamp(1, MAX_SOURCE_TIMEOUT_SECS);
+    Duration::from_secs(secs)
 }
 
 // --- 客户端直连模式参数解析（host/port/username/password/database） ---
@@ -1872,6 +2329,52 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("old-web"), "错误应包含非法 target：{msg}");
         assert!(msg.contains("web") && msg.contains("db"), "错误应列出可用目标：{msg}");
+    }
+
+    /// 多会话模式 target 路由：命中返回对应连接；未命中报错列出可用目标（文案按
+    /// 「数据库连接」措辞，与多机模式的「机器」区分）。
+    #[test]
+    fn multi_resolve_database_matches_and_reports_available() {
+        let databases = vec![
+            MultiDatabase {
+                display_name: "订单库#1".into(),
+                id: "p-a".into(),
+                name: "订单库".into(),
+                kind: "mysql".into(),
+                host: "10.0.0.1".into(),
+                port: 3306,
+                username: "app".into(),
+                database: Some("order".into()),
+                group: Some("生产".into()),
+            },
+            MultiDatabase {
+                display_name: "订单库#2".into(),
+                id: "p-b".into(),
+                name: "订单库".into(),
+                kind: "postgres".into(),
+                host: "10.0.0.2".into(),
+                port: 5432,
+                username: "app".into(),
+                database: None,
+                group: None,
+            },
+        ];
+        assert_eq!(
+            multi_resolve_database(&databases, "订单库#2").unwrap().id,
+            "p-b"
+        );
+        let msg = multi_resolve_database(&databases, "日志库")
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("日志库"), "错误应包含非法 target：{msg}");
+        assert!(
+            msg.contains("订单库#1") && msg.contains("订单库#2"),
+            "错误应列出可用目标：{msg}"
+        );
+        assert!(
+            msg.contains("数据库连接列表"),
+            "错误应按数据库连接措辞：{msg}"
+        );
     }
 
     /// 常规场景：回显行 + echo 输出行都存在，去掉回显、哨兵行与提示符只留输出。

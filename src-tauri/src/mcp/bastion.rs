@@ -24,13 +24,13 @@
 //! MFA（keyboard-interactive 二次认证）属于**连接级认证**，与 channel 无关。
 //! 因此本模块把「连接」与「目标主机会话」拆开：
 //!
-//! - **基础连接**（[`BaseConn`]）：一条完成认证的传输层，**不打开任何 channel**。
-//!   首次使用时建立（此时才可能弹一次验证码），之后缓存复用；
+//! - **基础连接**：一条完成认证的传输层，**不打开任何 channel**。首次使用时建立
+//!   （此时才可能弹一次验证码），之后存放在 [`crate::mcp::conn`] 的连接缓存里复用；
 //! - **目标主机会话**：在基础连接上用 [`SshSession::open_channel_on`] 开新
 //!   channel（复用已认证 Handle，**不重新认证、不再弹 MFA**），走菜单进资产。
 //!
 //! 于是：整个服务生命周期内用户只需输入一次动态口令。基础连接在
-//! 「无目标会话且超过 `base_idle_minutes`」或服务停止时释放（引用计数与
+//! 「无目标会话且超过「连接保持」时长」或服务停止时移出缓存（引用计数与
 //! `SshSession::close` 一致：仍有会话复用时不真正断开）。
 //!
 //! # 会话生命周期
@@ -53,17 +53,16 @@
 //! 配置来源 IP 免验。
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use once_cell::sync::Lazy;
-use russh::Disconnect;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::error::{AppError, AppResult};
+use crate::mcp::conn;
 use crate::ssh::client::AuthMethod;
-use crate::ssh::session::{SharedTransport, SshSession};
+use crate::ssh::session::SshSession;
 use crate::state::AppState;
 use crate::storage::sessions_repo::{get_session, Session};
 // 输出截断与 exec_ssh、AI 工具共用同一实现（按字节、在字符边界上截断）。
@@ -87,8 +86,6 @@ const SHELL_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const POST_LOGIN_TIMEOUT: Duration = Duration::from_secs(25);
 /// 写入 PTY 的确认等待上限。
 const WRITE_ACK_TIMEOUT: Duration = Duration::from_secs(15);
-/// 释放基础连接时等待 disconnect 完成的上限（与 ssh::session 一致）。
-const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// 在基础连接上开 channel 的等待上限。
 ///
 /// 连接半开（对端静默掉线、无 FIN）时 `channel_open_session` 会一直等回复，
@@ -116,14 +113,15 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const MAX_SESSIONS: usize = 16;
 /// 空闲回收任务的扫描间隔。
 const REAPER_INTERVAL: Duration = Duration::from_secs(60);
-/// 基础连接保持时长的配置上限（分钟），防止误配成天文数字。
-pub const MAX_BASE_IDLE_MINUTES: u32 = 24 * 60;
 
 // ===========================================================================
 // 运行参数
 // ===========================================================================
 
 /// 堡垒机模式的运行参数（`start_mcp_server` 启动时经 [`configure`] 注入）。
+///
+/// 基础连接的「连接保持」时长不在这里：它是 SSH MCP 各模式通用的设置，见
+/// [`conn::keep_minutes`]。
 #[derive(Debug, Clone, Default)]
 pub struct BastionOptions {
     /// 进入目标主机后自动执行的命令（如 `sudo su -`）。空 = 不执行。
@@ -132,10 +130,6 @@ pub struct BastionOptions {
     /// （如 root 登录 shell）中执行。要求无需交互输入——如提权请给账号配
     /// 免密 sudo（NOPASSWD），否则会因等待输入而超时并报错。
     pub post_login_command: String,
-    /// 基础连接（完成 MFA 的那条）的空闲保持时长（分钟）。
-    ///
-    /// 0 = 不保持：最后一个目标会话关闭后即释放，下次请求需重新认证（MFA）。
-    pub base_idle_minutes: u32,
     /// 目标主机会话的空闲回收时长（分钟）。0 = 不回收。
     pub session_idle_minutes: u32,
 }
@@ -155,51 +149,8 @@ fn options() -> BastionOptions {
 }
 
 // ===========================================================================
-// 基础连接（完成 MFA 的那一条）
+// 目标主机会话与回收任务
 // ===========================================================================
-
-/// 基础连接：一条**已完成认证**（含 MFA）的到堡垒机的 SSH 连接。
-///
-/// 只持有已认证的传输层，**不打开任何 channel**。MFA 属于连接级认证，因此
-/// 之后每个目标主机都用 [`SshSession::open_channel_on`] 在它上面开新 channel
-/// （走一遍菜单进资产即可），**不会再次弹验证码**。
-struct BaseConn {
-    transport: SharedTransport,
-    /// 绑定的堡垒机会话配置 id（配置换了要重建）。
-    config_id: String,
-    /// 建连时的目标地址与账号。
-    ///
-    /// 与 `config_id` 一同参与匹配：用户改了绑定会话的 host/port/username 后
-    /// id 不变，若只比对 id 会继续复用旧连接、改动被静默忽略。
-    host: String,
-    port: u16,
-    username: String,
-    /// 最近一次被使用（开 channel）的时间，空闲保持时长据此判定。
-    last_used: Instant,
-}
-
-/// 基础连接缓存（只保留一条；`None` = 尚未建立或已失效）。
-static BASE: Lazy<parking_lot::Mutex<Option<BaseConn>>> =
-    Lazy::new(|| parking_lot::Mutex::new(None));
-
-/// 基础连接的建连串行锁。
-///
-/// 建连可能等待用户在弹窗里输入动态口令（最长 120 秒），必须串行化：否则
-/// 并发的 create_session 会各自发起认证、弹出多个验证码窗口。锁只护「建连」
-/// 这一段，不护状态读写（状态走 [`BASE`] 的同步锁），避免慢建连拖住回收任务。
-static BASE_CONNECT_LOCK: Lazy<AsyncMutex<()>> = Lazy::new(|| AsyncMutex::new(()));
-
-/// 克隆共享部件（字段全是 Arc / String，克隆廉价）。
-fn transport_clone(t: &SharedTransport) -> SharedTransport {
-    SharedTransport {
-        handle: t.handle.clone(),
-        session_config_id: t.session_config_id.clone(),
-        app: t.app.clone(),
-        disconnect_key: t.disconnect_key.clone(),
-        disconnect_reasons: t.disconnect_reasons.clone(),
-        conn_refs: t.conn_refs.clone(),
-    }
-}
 
 /// 一个堡垒机会话：在基础连接上开出的一个 channel（PTY 内已进入目标主机）。
 struct BastionSession {
@@ -251,139 +202,42 @@ fn resolve_auth(state: &AppState, config: &Session) -> AppResult<AuthMethod> {
     Ok(crate::ssh::session::resolve_credential(config, &vault, &conn)?.auth_method)
 }
 
-/// 建立基础连接（完成认证，**不打开 channel**）。
-///
-/// 这是整个堡垒机模式唯一会触发认证（含 MFA 弹窗）的地方。
-async fn create_base(state: &AppState, config: &Session) -> AppResult<SharedTransport> {
-    let auth = resolve_auth(state, config)?;
-    // 断开原因注册表：本模块没有终端 reader 那样的消费点（disconnect_key
-    // 对应条目随 terminal:closed 透出仅终端会话有），传空串 = 不记录——
-    // 否则每次基础连接断开（空闲回收/停止服务）都写入一条永不被 remove
-    // 的条目，随重连次数累积泄漏。
-    let handle = crate::ssh::client::connect_direct_terminal(
-        &config.host,
-        config.port,
-        &config.username,
-        &config.id,
-        auth,
-        state.clone(),
-        String::new(),
-    )
-    .await?;
-    Ok(SharedTransport {
-        handle: Arc::new(handle),
-        session_config_id: config.id.clone(),
-        app: state.app.clone(),
-        disconnect_key: String::new(),
-        disconnect_reasons: state.ssh_disconnect_reasons.clone(),
-        // 基础连接自身占 1 个引用：目标会话关闭递减计数时不会把传输层断掉，
-        // 只有本模块显式释放（空闲超时 / 停止服务）才会归零并 disconnect。
-        conn_refs: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
-    })
-}
-
-/// 读缓存：配置匹配且连接未关闭时返回传输层克隆，并刷新使用时间。
-fn base_if_usable(config: &Session) -> Option<SharedTransport> {
-    let mut guard = BASE.lock();
-    let base = guard.as_mut()?;
-    if base.config_id != config.id
-        || base.host != config.host
-        || base.port != config.port
-        || base.username != config.username
-    {
-        return None;
-    }
-    if base.transport.handle.is_closed() {
-        log::info!("[mcp] 堡垒机基础连接已被关闭，将重建");
-        return None;
-    }
-    base.last_used = Instant::now();
-    Some(transport_clone(&base.transport))
-}
-
-/// 取可用的基础连接：优先复用已认证连接；不存在 / 失效 / 配置变更时建连。
+/// 取可用的基础连接：优先复用缓存的已认证连接；不存在 / 失效 / 配置变更时建连。
 ///
 /// 复用路径不触发认证，因此不会弹 MFA；只有首次（或连接被堡垒机回收后重建）
 /// 才需要用户在弹窗里输入动态口令一次。
-async fn get_base(state: &AppState, config: &Session) -> AppResult<SharedTransport> {
-    if let Some(t) = base_if_usable(config) {
-        return Ok(t);
-    }
-    // 串行建连：并发请求在这里排队，只弹一次验证码。
-    let _guard = BASE_CONNECT_LOCK.lock().await;
-    if let Some(t) = base_if_usable(config) {
-        return Ok(t);
-    }
-    // 配置变更或连接已死：先释放旧的，再建新的。
-    release_base().await;
-    let transport = create_base(state, config).await?;
-    log::info!(
-        "[mcp] 堡垒机基础连接已建立（{}@{}:{}）：后续目标主机复用该连接，不再重复认证",
-        config.username,
-        config.host,
-        config.port
-    );
-    *BASE.lock() = Some(BaseConn {
-        transport: transport_clone(&transport),
-        config_id: config.id.clone(),
-        host: config.host.clone(),
-        port: config.port,
-        username: config.username.clone(),
-        last_used: Instant::now(),
-    });
-    Ok(transport)
+///
+/// 基础连接存放在 [`crate::mcp::conn`] 的连接缓存里（与会话配置 / 多机模式的
+/// exec 连接同一套）：并发的首次请求在那里按会话配置串行建连，只弹一次验证码；
+/// 用户改了绑定会话的地址或账号后，旧连接不再匹配、自动重建。
+///
+/// 返回的是使用凭证：开出的目标会话自行持有连接计数，凭证 drop 后基础连接
+/// 仍由缓存持有，供后续请求复用。
+async fn get_base(state: &AppState, config: &Session) -> AppResult<conn::SharedConnUse> {
+    conn::acquire_bastion(state, config, || resolve_auth(state, config)).await
 }
 
-/// 释放基础连接：递减自身引用计数，无目标会话复用时断开传输层。
+/// 释放基础连接：把它移出连接缓存。
 ///
-/// 与 [`SshSession::close`] 的引用计数语义一致——仍有目标会话在用这条连接时
-/// 只递减不断开，否则会把这些会话一起断掉。
-async fn release_base() {
-    let Some(base) = BASE.lock().take() else {
-        return;
-    };
-    if base.transport.conn_refs.fetch_sub(1, Ordering::AcqRel) != 1 {
-        // 仍有目标会话复用这条连接：只摘掉基础连接引用，传输层留给它们。
-        return;
-    }
-    match tokio::time::timeout(
-        DISCONNECT_TIMEOUT,
-        base.transport
-            .handle
-            .disconnect(Disconnect::ByApplication, "bye", "en"),
-    )
-    .await
-    {
-        Ok(Err(e)) => log::warn!("[mcp] 断开堡垒机基础连接失败（忽略）: {}", e),
-        Err(_) => log::warn!("[mcp] 断开堡垒机基础连接超时，放弃等待"),
-        Ok(Ok(())) => {}
-    }
-    log::info!("[mcp] 堡垒机基础连接已释放（下次请求需重新认证）");
+/// 仍有目标会话复用这条连接时只摘掉缓存这一份引用，传输层留给它们（引用计数
+/// 语义与 [`SshSession::close`] 一致）；再无使用方时才真正断开。
+fn release_base(config_id: &str) {
+    conn::release(config_id);
 }
 
-/// 无目标会话且达到保持时长（或配置为不保持）时，释放基础连接。
+/// 无目标会话且达到「连接保持」时长（或配置为不保持）时，释放基础连接。
 ///
-/// 在会话移除后调用，使 `base_idle_minutes == 0`（不保持）能即时断开，
-/// 不必等回收任务下一轮扫描。
+/// 在会话移除后调用，使「连接保持」为 0 能即时断开，不必等回收任务下一轮扫描。
+///
+/// 必须先看会话表、不能只按空闲时长释放：目标会话可以长时间只在同一个 channel
+/// 里执行命令（期间不再开新通道），但下一次 `bastion_create_session` 仍要靠这条
+/// 已认证连接免 MFA——按空闲回收掉它，等于长会话之后又要重新输验证码。
 async fn release_base_if_unused() {
     if !SESSIONS.lock().await.is_empty() {
         return;
     }
-    let opts = options();
-    let expired = {
-        let guard = BASE.lock();
-        match guard.as_ref() {
-            Some(b) => {
-                opts.base_idle_minutes == 0
-                    || b.last_used.elapsed()
-                        >= Duration::from_secs(opts.base_idle_minutes as u64 * 60)
-            }
-            None => false,
-        }
-    };
-    if expired {
-        release_base().await;
-    }
+    // 「连接保持」为 0 时任何连接都算空闲（用完即放）。
+    conn::release_idle(conn::keep_duration(), conn::Owner::Bastion);
 }
 
 /// 在基础连接上开一个新 channel（复用已认证连接 → **不重新认证、不弹 MFA**）。
@@ -395,7 +249,10 @@ async fn open_bastion_channel(state: &AppState, config: &Session) -> AppResult<S
     for attempt in 0..2 {
         let base = get_base(state, config).await?;
         // 开通道加超时：半开连接上这个 await 可能永不返回（见 CHANNEL_OPEN_TIMEOUT）。
-        match tokio::time::timeout(CHANNEL_OPEN_TIMEOUT, SshSession::open_channel_on(base)).await {
+        let transport = base.transport();
+        match tokio::time::timeout(CHANNEL_OPEN_TIMEOUT, SshSession::open_channel_on(transport))
+            .await
+        {
             Ok(Ok(mut session)) => {
                 session.spawn_reader()?;
                 return Ok(session);
@@ -421,7 +278,7 @@ async fn open_bastion_channel(state: &AppState, config: &Session) -> AppResult<S
             }
         }
         // 连接大概率已被堡垒机回收：标记失效，下一轮重建后重试。
-        release_base().await;
+        release_base(&config.id);
     }
     Err(last_err
         .unwrap_or_else(|| AppError::Ssh("无法在堡垒机连接上打开会话通道".into())))
@@ -767,9 +624,7 @@ async fn remove_session(session_id: &str) -> Option<String> {
     // 时间运行的会话（last_used 停留在它创建时）一关闭就会被判为已超时，
     // 配置的保持时长形同虚设。
     if SESSIONS.lock().await.is_empty() {
-        if let Some(base) = BASE.lock().as_mut() {
-            base.last_used = Instant::now();
-        }
+        conn::touch(&s.session.lock().await.session_config_id);
     }
     release_base_if_unused().await;
     Some(host)
@@ -1639,9 +1494,10 @@ fn human_duration(d: Duration) -> String {
 // 生命周期：空闲回收 / 停止服务全量断开
 // ===========================================================================
 
-/// 一轮扫描回收：
-/// 1. 空闲超时的目标主机会话（`session_idle_minutes`）；
-/// 2. 无目标会话且超过保持时长的基础连接（`base_idle_minutes`）。
+/// 一轮扫描回收（SSH MCP 各模式通用）：
+/// 1. 堡垒机：空闲超时的目标主机会话（`session_idle_minutes`）；
+/// 2. 堡垒机：无目标会话且超过「连接保持」时长的基础连接；
+/// 3. 会话配置 / 多机模式：空闲超过「连接保持」时长的 exec 连接。
 async fn sweep() {
     let opts = options();
 
@@ -1668,13 +1524,17 @@ async fn sweep() {
 
     // 2. 基础连接保持时长到期（无会话在用时才释放）。
     release_base_if_unused().await;
+
+    // 3. exec 连接缓存：空闲超过「连接保持」时长的连接移出（在途调用结束后断开）。
+    conn::release_idle(conn::keep_duration(), conn::Owner::Exec);
 }
 
-/// 启动后台回收任务（无目标会话 / 基础连接的空闲回收）。
+/// 启动后台回收任务（见 [`sweep`]：堡垒机会话与基础连接、exec 连接缓存）。
 ///
-/// 由 `start_mcp_server` 在 SSH MCP 以堡垒机模式启动时调用；重复调用会先停掉
-/// 旧任务（服务重启场景）。参数经 [`configure`] 注入，每轮扫描都重新读取，
-/// 因此任务本身总是启动（两项时长都为 0 时扫描为空操作，代价可忽略）。
+/// 由 `start_mcp_server` 在 SSH MCP 启动时调用（各模式通用——会话配置 / 多机
+/// 模式也有 exec 连接缓存要按空闲回收）；重复调用会先停掉旧任务（服务重启
+/// 场景）。各项时长每轮扫描都重新读取，因此任务总是启动（时长都为 0 时只需
+/// 扫一遍缓存，代价可忽略）。
 pub fn start_reaper() {
     let mut reaper = REAPER.lock();
     if let Some(old) = reaper.take() {
@@ -1689,22 +1549,31 @@ pub fn start_reaper() {
     *reaper = Some(join.abort_handle());
 }
 
-/// 停止回收任务并断开全部堡垒机会话（stop_mcp_server 时调用）。
+/// 停止回收任务（`stop_mcp_server` 的同步段调用）。
 ///
-/// 本函数经 `tauri::async_runtime::spawn` 异步执行，与紧随其后的
-/// `mcp_start`（停止后立即重启）存在竞态：若 SSH MCP 已重新以堡垒机模式
-/// 运行则**直接返回**——既不回收会话，也不动 reaper。
-///
-/// 注意「先判断、后 abort」的顺序很关键：新实例启动时会用自己的
-/// [`start_reaper`] 覆盖 REAPER 句柄，若这里先无条件 abort 再判断，会把
-/// **新实例的**回收任务掐掉，导致新实例的堡垒机会话再也不会空闲回收。
-pub async fn stop_all() {
-    if crate::mcp::server::ssh_bastion_mode_running() {
-        log::info!("[mcp] SSH MCP 已以堡垒机模式重启，跳过会话回收与回收任务清理（新实例自管）");
-        return;
-    }
+/// 与会话回收（[`stop_all`]）分开、且必须先于它：`stop_all` 是异步执行的，
+/// 「停止后立即重启」时它可能晚于新实例的 [`start_reaper`] 运行——那时再 abort
+/// 摘掉的就是新实例的回收任务。在停止的同步段里先摘掉旧句柄，新实例启动时
+/// 登记的就是它自己的句柄，不存在竞态。
+pub fn stop_reaper() {
     if let Some(handle) = REAPER.lock().take() {
         handle.abort();
+    }
+}
+
+/// 断开全部堡垒机会话（`stop_mcp_server` 时异步执行）。
+///
+/// 与紧随其后的 `mcp_start`（停止后立即重启）存在竞态：若 SSH MCP 已重新以
+/// 堡垒机模式运行则**直接返回**——不回收会话，旧会话仍可用，新实例的回收任务
+/// 照常兜底。
+///
+/// 基础连接不在这里处理：`stop_mcp_server` 已在同步段里把连接缓存整个移出
+/// （[`conn::drain`]）。仍被这些会话使用的传输层靠引用计数保留，随最后一个会话
+/// 关闭才断开。
+pub async fn stop_all() {
+    if crate::mcp::server::ssh_bastion_mode_running() {
+        log::info!("[mcp] SSH MCP 已以堡垒机模式重启，跳过会话回收（新实例自管）");
+        return;
     }
     let taken: Vec<(String, BastionSession)> = SESSIONS.lock().await.drain().collect();
     if !taken.is_empty() {
@@ -1718,8 +1587,6 @@ pub async fn stop_all() {
             s.host_label
         );
     }
-    // 目标会话都已关闭，基础连接不会再被复用：显式释放（含断开传输层）。
-    release_base().await;
 }
 
 #[cfg(test)]

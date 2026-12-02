@@ -15,7 +15,7 @@ export type McpKind = "ssh" | "db" | "file";
 
 /**
  * MCP 绑定来源（仅 bound 模式有效）。
- * - "config"（默认）：绑定会话配置，执行时新建短连接。
+ * - "config"（默认）：绑定会话配置，在其上执行（SSH 的 exec_ssh 复用缓存的已认证连接）。
  * - "terminal"：绑定已打开的终端标签页，命令写入该终端 PTY 执行
  *   （支持 A→B→C 跳板嵌套场景）。仅 SSH kind 支持。
  */
@@ -37,12 +37,14 @@ export interface McpInstanceConfig {
    */
   resourceId?: string;
   /**
-   * 多机模式（resourceMode="multi"，仅 SSH）勾选的 SSH 会话 id 集合。
+   * 多机 / 多会话模式（resourceMode="multi"）勾选的资源 id 集合：
+   * SSH 为会话 id，DB 为数据库连接（profile）id。
    */
   resourceIds?: string[];
   /**
    * 资源模式："bound"（绑定本地资源，默认）| "client"（客户端直连，免绑定实例）
-   * | "multi"（多机模式，仅 SSH：勾选一组机器，由外部 AI 按工具参数 target 自选目标）
+   * | "multi"（多机 / 多会话：SSH 勾选一组机器、DB 勾选一组数据库连接，由外部 AI 按
+   * 工具参数 target 自选目标；DB 另有只读 list_databases 供 AI 路由）
    * | "bastion"（堡垒机模式，仅 SSH：绑定堡垒机会话配置，以「会话」为单位按需
    *   进出资产主机——bastion_list_hosts / bastion_create_session / bastion_session_exec
    *   / bastion_upload_file / bastion_download_file / bastion_close_session
@@ -76,8 +78,11 @@ export interface McpInstanceConfig {
    */
   postLoginCommand?: string;
   /**
-   * 堡垒机基础连接（完成 MFA 的那条）空闲保持时长（分钟，仅 ssh + bastion 模式）。
-   * 期间新请求复用该连接、不重复要求 MFA；0 = 不保持（最后一个会话关闭即断开）。默认 30。
+   * 「连接保持」时长（分钟，仅 ssh）：已认证的连接空闲多久后断开，保存后即时生效。
+   * - 会话配置 / 多机模式：exec_ssh 复用已认证连接，每条命令各开一个 exec 通道；
+   *   0 = 不保持（每条命令执行完即断开，下次重新握手认证）。
+   * - 堡垒机模式：作用于基础连接（完成 MFA 的那条）。期间新请求复用它、不重复
+   *   要求 MFA；0 = 最后一个目标会话关闭即断开。默认 30。
    */
   baseIdleMinutes: number;
   /**
@@ -142,7 +147,8 @@ export function mcpRebind(
 }
 
 /**
- * 运行中热切换多机模式的机器集合（仅 ssh kind + multi 模式）。
+ * 运行中热切换多机 / 多会话模式的授权目标集合（ssh / db kind + multi 模式）。
+ * resourceIds：SSH 为会话 id，DB 为数据库连接 id。
  * 返回 true = 已热切换即时生效；false = 未热切换（服务未运行或以其它模式
  * 运行），配置已保存、（重）启动时生效。同时持久化到 mcp.json。
  */

@@ -20,7 +20,11 @@ use sqlx::types::chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use sqlx::types::{Decimal, JsonValue};
 use sqlx::{Column, Connection, MySqlPool, Row};
 use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
+use super::script_split::ScriptStatement;
+use super::sqlfile::{self, ColKind, DumpMsg, ScriptRun};
 use crate::error::{AppError, AppResult};
 use crate::ssh::session::ResolvedCredential;
 use crate::state::AppState;
@@ -273,6 +277,119 @@ impl MySqlConn {
             h.abort();
         }
     }
+
+    /// 导出用：在一条独占连接上以**文本协议**流式执行 `sql`，把每行转成 SQL 字面量
+    /// 发送到 `tx`（见 [`crate::database::sqlfile`]）。
+    ///
+    /// 必须走文本协议：`raw_sql` 不带参数即 COM_QUERY，每个值都是服务器渲染的文本；
+    /// 预编译协议（`sqlx::query`）的结果是二进制格式，日期 / 数值拿不到字面量文本。
+    /// 连接用完即关——流中途放弃时，不把带残留结果集的连接还回池里。
+    /// 接收端先关闭时静默返回 `Ok`。
+    pub async fn dump_rows(
+        &self,
+        sql: &str,
+        db: Option<&str>,
+        tx: mpsc::Sender<DumpMsg>,
+    ) -> AppResult<()> {
+        use futures::TryStreamExt;
+        let mut conn = self.pool.acquire().await?;
+        conn.close_on_drop();
+        if let Some(db) = db {
+            use_database_on(&mut conn, db).await?;
+        }
+        let mut stream = sqlx::Executor::fetch(&mut *conn, sqlx::raw_sql(sql));
+        let mut kinds: Vec<ColKind> = Vec::new();
+        while let Some(row) = stream.try_next().await? {
+            let columns = row.columns();
+            if kinds.is_empty() {
+                use sqlx::TypeInfo;
+                kinds = columns
+                    .iter()
+                    .map(|c| sqlfile::mysql_col_kind(c.type_info().name()))
+                    .collect();
+                let names = columns.iter().map(|c| c.name().to_string()).collect();
+                if tx.send(DumpMsg::Columns(names)).await.is_err() {
+                    return Ok(());
+                }
+            }
+            let mut literals = Vec::with_capacity(row.len());
+            for idx in 0..row.len() {
+                literals.push(sqlfile::mysql_literal(kinds[idx], &row, idx));
+            }
+            if tx.send(DumpMsg::Row(literals)).await.is_err() {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// source 用：在同一条独占连接上以文本协议顺序执行语句、首错即停（见
+    /// [`crate::database::sqlfile`]）。连接用完即关——脚本改过的会话变量不还回
+    /// 连接池。`on_done(已完成条数, 累计影响行数)` 每执行完一条语句回调。
+    ///
+    /// 脚本里的 `USE` 直接在这条连接上执行，并同步到 [`MySqlConn::set_current_db`]：
+    /// 之后的控制台查询跟着切到新库（与 mysql 客户端 `source` 的语义一致）。
+    pub async fn run_script(
+        &self,
+        stmts: &[ScriptStatement],
+        cancel: &CancellationToken,
+        mut on_done: impl FnMut(usize, u64),
+    ) -> AppResult<ScriptRun> {
+        let mut conn = self.pool.acquire().await?;
+        conn.close_on_drop();
+        let before = self.current_db();
+        let mut current_db = before.clone();
+        if let Some(db) = &current_db {
+            use_database_on(&mut conn, db).await?;
+        }
+        let mut run = ScriptRun::default();
+        let mut affected_total = 0u64;
+        for (i, stmt) in stmts.iter().enumerate() {
+            if cancel.is_cancelled() {
+                run.cancelled = true;
+                break;
+            }
+            let outcome = match parse_use_statement(&stmt.sql) {
+                Some(Some(db)) => match use_database_on(&mut conn, &db).await {
+                    Ok(()) => {
+                        current_db = Some(db);
+                        Ok(0)
+                    }
+                    Err(e) => Err(e.to_string()),
+                },
+                Some(None) => Err("USE 语句缺少库名".to_string()),
+                None => sqlx::Executor::execute(&mut *conn, sqlx::raw_sql(&stmt.sql))
+                    .await
+                    .map(|r| r.rows_affected())
+                    .map_err(|e| format!("SQL 执行失败: {e}")),
+            };
+            match outcome {
+                Ok(n) => {
+                    run.affected.push(n);
+                    affected_total += n;
+                    on_done(i + 1, affected_total);
+                }
+                Err(message) => {
+                    run.failure = Some((i, message));
+                    break;
+                }
+            }
+        }
+        if current_db != before {
+            self.set_current_db(current_db);
+        }
+        Ok(run)
+    }
+}
+
+/// 在给定连接上切换当前库（文本协议：`USE` 不支持预编译协议，见 [`MySqlConn::execute`]）。
+async fn use_database_on(conn: &mut sqlx::MySqlConnection, db: &str) -> AppResult<()> {
+    validate_database_identifier(db)?;
+    let use_sql = format!("USE `{db}`");
+    sqlx::Executor::execute(&mut *conn, sqlx::raw_sql(&use_sql))
+        .await
+        .map_err(|e| AppError::Storage(format!("切换到库 `{db}` 失败: {e}")))?;
+    Ok(())
 }
 
 // ===========================================================================
