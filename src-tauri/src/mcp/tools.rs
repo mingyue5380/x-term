@@ -179,18 +179,46 @@ pub(crate) fn exec_detail_for(name: &str, arguments: &Value) -> String {
         }
         // 导出 / source：记导出对象与本地路径（不记查询全文——可能很长且含敏感值）。
         "export_sql" => {
-            let what = arguments
-                .get("table")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(|t| format!("表 {t}"))
-                .or_else(|| {
-                    arguments
-                        .get("sql")
-                        .and_then(Value::as_str)
-                        .map(|s| format!("查询 {}", exec::truncate_log(s.trim(), 80)))
-                })
-                .unwrap_or_else(|| "(未指定对象)".to_string());
+            let what = if exec::arg_all_tables(arguments) {
+                match arguments
+                    .get("database")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(db) => format!("整库 {db} 全部表"),
+                    None => "整库全部表".to_string(),
+                }
+            } else if let Some(arr) = arguments.get("tables").and_then(Value::as_array) {
+                let names: Vec<&str> = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if names.len() == 1 {
+                    format!("表 {}", names[0])
+                } else if !names.is_empty() {
+                    let preview = names.iter().take(3).copied().collect::<Vec<_>>().join("、");
+                    let suffix = if names.len() > 3 { " 等" } else { "" };
+                    format!("{} 张表（{preview}{suffix}）", names.len())
+                } else {
+                    "(空表列表)".to_string()
+                }
+            } else {
+                arguments
+                    .get("table")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|t| format!("表 {t}"))
+                    .or_else(|| {
+                        arguments
+                            .get("sql")
+                            .and_then(Value::as_str)
+                            .map(|s| format!("查询 {}", exec::truncate_log(s.trim(), 80)))
+                    })
+                    .unwrap_or_else(|| "(未指定对象)".to_string())
+            };
             format!(
                 "{what} → {}",
                 arguments
@@ -288,14 +316,48 @@ fn describe_export_sql(arguments: &Value, resource: &str) -> String {
             .map(str::trim)
             .filter(|s| !s.is_empty())
     };
-    let what = match (text("table"), text("sql")) {
-        (Some(t), _) => format!("导出表 {t}"),
-        (_, Some(sql)) => format!(
-            "导出查询结果 → 表 {}（查询: {}）",
-            text("insertInto").unwrap_or("?"),
-            sql.chars().take(80).collect::<String>()
-        ),
-        _ => "导出".to_string(),
+    let tables: Vec<&str> = arguments
+        .get("tables")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let what = if exec::arg_all_tables(arguments) {
+        match text("database") {
+            Some(db) => format!("导出库 {db} 的全部表"),
+            None => "导出整库全部表".to_string(),
+        }
+    } else if !tables.is_empty() {
+        if tables.len() == 1 {
+            format!("导出表 {}", tables[0])
+        } else {
+            let preview = tables
+                .iter()
+                .take(3)
+                .copied()
+                .collect::<Vec<_>>()
+                .join("、");
+            let suffix = if tables.len() > 3 { " 等" } else { "" };
+            format!("导出 {} 张表（{preview}{suffix}）", tables.len())
+        }
+    } else {
+        match (text("table"), text("sql")) {
+            (Some(t), _) => match text("where") {
+                Some(w) => format!("导出表 {t}（过滤: {}）", exec::truncate_log(w, 60)),
+                None => format!("导出表 {t}"),
+            },
+            (_, Some(sql)) => format!(
+                "导出查询结果 → 表 {}（查询: {}）",
+                text("insertInto").unwrap_or("?"),
+                sql.chars().take(80).collect::<String>()
+            ),
+            _ => "导出".to_string(),
+        }
     };
     format!(
         "[DB MCP · {}] {what} → 本地文件 {}",
@@ -311,6 +373,144 @@ fn describe_source_sql(arguments: &Value, resource: &str) -> String {
         .and_then(Value::as_str)
         .unwrap_or("?");
     format!("[DB MCP · {resource}] 执行本地 SQL 文件: {path}（文件里的全部语句）")
+}
+
+/// 审批弹窗前快速扫描 `source_sql` 文件的体积上限（64 MiB）：超过则只显示大小，
+/// 避免大文件把确认弹窗卡住（执行时仍按 [`crate::database::sqlfile::MAX_SQL_FILE_BYTES`] 完整校验）。
+const SOURCE_PRECHECK_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// 确认卡片上最多列出的高危语句条数。
+const SOURCE_PRECHECK_MAX_DANGERS: usize = 3;
+
+/// `source_sql` 审批卡片的本地文件预检结果（**只展示给本机用户看，绝不在审批前返回给外部 AI**）。
+#[derive(Debug, Clone)]
+pub(crate) struct SourcePrecheck {
+    /// 拼在确认卡片描述下方的多行摘要。
+    pub summary: String,
+    /// 文件包含高危语句（DROP / TRUNCATE / 无 WHERE DELETE 等）：卡片红色高亮。
+    pub dangerous: bool,
+    /// 高危提示文案（供确认卡片红色提示条显示）。
+    pub danger_hint: Option<String>,
+}
+
+/// 预检本地 SQL 文件（同步 IO，调用方放阻塞线程池）：读取文件大小、按方言切分并
+/// 复用 [`crate::database::sqlfile::inspect_script`] 找出高危语句，供 MCP 审批弹窗展示。
+///
+/// 任何读取 / 校验错误都只转成卡片上的提示文本而不提前报错返回 AI，避免外部 AI
+/// 在未经用户批准前借报错信息探测本机文件系统。
+pub(crate) fn precheck_source_sql(path: &str, kind: &str) -> SourcePrecheck {
+    use crate::database::sqlfile;
+
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return SourcePrecheck {
+            summary: "⚠ 预检提示：未提供本地文件路径".into(),
+            dangerous: false,
+            danger_hint: None,
+        };
+    }
+    let meta = match std::fs::metadata(trimmed) {
+        Ok(m) => m,
+        Err(e) => {
+            return SourcePrecheck {
+                summary: format!("⚠ 预检提示：无法读取该文件（{e}），确认后执行也会失败"),
+                dangerous: false,
+                danger_hint: None,
+            };
+        }
+    };
+    if !meta.is_file() {
+        return SourcePrecheck {
+            summary: "⚠ 预检提示：该路径不是普通文件，确认后执行也会失败".into(),
+            dangerous: false,
+            danger_hint: None,
+        };
+    }
+    let size = meta.len();
+    if size > sqlfile::MAX_SQL_FILE_BYTES {
+        return SourcePrecheck {
+            summary: format!(
+                "⚠ 预检提示：文件大小 {} 超过上限 {} MB，确认后执行也会失败",
+                sqlfile::human_bytes(size),
+                sqlfile::MAX_SQL_FILE_BYTES / (1024 * 1024)
+            ),
+            dangerous: false,
+            danger_hint: None,
+        };
+    }
+    if size > SOURCE_PRECHECK_MAX_BYTES {
+        return SourcePrecheck {
+            summary: format!(
+                "文件预检：{}（文件较大，跳过审批前全文扫描，确认后仍会完整校验并顺序执行）",
+                sqlfile::human_bytes(size)
+            ),
+            dangerous: false,
+            danger_hint: None,
+        };
+    }
+    let file = match sqlfile::read_sql_script(trimmed) {
+        Ok(f) => f,
+        Err(e) => {
+            return SourcePrecheck {
+                summary: format!("⚠ 预检提示：{e}（确认后执行也会失败）"),
+                dangerous: false,
+                danger_hint: None,
+            };
+        }
+    };
+    let stmts = sqlfile::split_script(&file.text, kind);
+    let check = sqlfile::inspect_script(&stmts);
+    let size_text = sqlfile::human_bytes(file.size_bytes);
+    if check.statement_count == 0 {
+        return SourcePrecheck {
+            summary: format!("⚠ 预检提示：文件大小 {size_text}，未检测到可执行的 SQL 语句"),
+            dangerous: false,
+            danger_hint: None,
+        };
+    }
+    if check.danger_count == 0 {
+        return SourcePrecheck {
+            summary: format!(
+                "文件预检：{size_text}，共 {} 条语句；未检测到 DROP / TRUNCATE / 无条件 DELETE 等高危语句",
+                check.statement_count
+            ),
+            dangerous: false,
+            danger_hint: None,
+        };
+    }
+
+    let mut summary = format!(
+        "文件预检：{size_text}，共 {} 条语句\n⚠ 检测到 {} 条高危语句：",
+        check.statement_count, check.danger_count
+    );
+    for d in check.dangers.iter().take(SOURCE_PRECHECK_MAX_DANGERS) {
+        let one_line = d
+            .preview
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let short = exec::truncate_log(&one_line, 72);
+        summary.push_str(&format!("\n  · 第 {} 行（{}）：{short}", d.line, d.reason));
+    }
+    if check.danger_count > SOURCE_PRECHECK_MAX_DANGERS {
+        summary.push_str(&format!(
+            "\n  · 另有 {} 条高危语句未列出",
+            check.danger_count - SOURCE_PRECHECK_MAX_DANGERS
+        ));
+    }
+    let first_reason = check
+        .dangers
+        .first()
+        .map(|d| d.reason.as_str())
+        .unwrap_or("DROP / TRUNCATE 等");
+    let suffix = if check.danger_count > 1 { " 等" } else { "" };
+    SourcePrecheck {
+        summary,
+        dangerous: true,
+        danger_hint: Some(format!(
+            "文件含 {} 条高危语句（{first_reason}{suffix}），执行后无法恢复且已执行部分不会回滚，请仔细确认。",
+            check.danger_count
+        )),
+    }
 }
 
 /// MCP 实例的中文标签（确认卡片/日志前缀用）。
@@ -461,16 +661,22 @@ pub(crate) fn format_machines(machines: &[MultiMachine]) -> String {
 
 /// 把数据库清单格式化为给模型看的文本（list_databases 工具输出）。
 ///
-/// 每个一行：`目标名 | 类型 user@host:port（默认库） | 分组`。target 必须与
+/// 每个一行：`目标名 | 类型 user@host:port（默认库） | 分组 | [只读]`。target 必须与
 /// 目标名完全一致。
 pub(crate) fn format_databases(databases: &[MultiDatabase]) -> String {
+    let has_ro = databases.iter().any(|d| d.read_only);
+    let ro_note = if has_ro {
+        "；标记「只读」的连接仅允许只读查询与 export_sql，写操作与 source_sql 会被拒绝"
+    } else {
+        ""
+    };
     let mut out = format!(
-        "当前授权数据库连接共 {} 个（工具参数 target 必须与「目标名」完全一致）：\n",
+        "当前授权数据库连接共 {} 个（工具参数 target 必须与「目标名」完全一致{ro_note}）：\n",
         databases.len()
     );
     for d in databases {
         out.push_str(&format!(
-            "- 目标名: {} | {} {}@{}:{}{}{}\n",
+            "- 目标名: {} | {} {}@{}:{}{}{}{}\n",
             d.display_name,
             d.kind,
             d.username,
@@ -479,13 +685,14 @@ pub(crate) fn format_databases(databases: &[MultiDatabase]) -> String {
             d.database
                 .as_deref()
                 .filter(|db| !db.trim().is_empty())
-                .map(|db| format!("（默认库: {db}）"))
+                .map(|db| format!("（默认库: {}）", db))
                 .unwrap_or_default(),
             d.group
                 .as_deref()
                 .filter(|g| !g.trim().is_empty())
-                .map(|g| format!(" | 分组: {g}"))
-                .unwrap_or_default()
+                .map(|g| format!(" | 分组: {}", g))
+                .unwrap_or_default(),
+            if d.read_only { " | [只读]" } else { "" }
         ));
     }
     out
@@ -643,7 +850,7 @@ fn tool_defs_ssh(resource_mode: &str, bound_source: &str, machines: &[MultiMachi
             依赖目标机的 base64（coreutils / busybox 自带）。单文件上限 32 MiB，整体超时 15 分钟\
             （受会话通道往返限制，比 SFTP 慢，适合配置、脚本、几 MiB 的二进制）。\
             传输期间该会话不能执行其它命令。\
-            执行前需要 X-Term 用户人工确认（会展示完整的本地与远端路径）。",
+            执行前需要 X-Term 用户人工确认（会展示完整的本地与远端路径；「完全访问」运行模式除外）。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -663,7 +870,7 @@ fn tool_defs_ssh(resource_mode: &str, bound_source: &str, machines: &[MultiMachi
             remotePath 必须是目标主机上的普通文件（不支持目录）。单文件上限 32 MiB，整体超时 15 分钟\
             （受会话通道往返限制，比 SFTP 慢，适合配置、日志、几 MiB 的二进制）。\
             传输期间该会话不能执行其它命令。\
-            执行前需要 X-Term 用户人工确认（会展示完整的远端与本地路径）。",
+            执行前需要 X-Term 用户人工确认（会展示完整的远端与本地路径；「完全访问」运行模式除外）。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -787,7 +994,7 @@ target 必须从用户授权的机器中选择（可用 list_machines 查看地�
         （含 A→B→C 跳板嵌套），下载的就是哪个主机上的文件。\
         要求该主机安装了 lrzsz 的 sz。终端标签页必须保持打开；用户能在终端里看到进度并可取消。\
         会**覆盖** localPath 上已存在的同名文件，本地父目录必须已存在。\
-        执行前需要 X-Term 用户人工确认（会展示完整的远端与本地路径）。",
+        执行前需要 X-Term 用户人工确认（会展示完整的远端与本地路径；「完全访问」运行模式除外）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -810,7 +1017,7 @@ target 必须从用户授权的机器中选择（可用 list_machines 查看地�
         （含 A→B→C 跳板嵌套），文件就传到哪个主机上。\
         要求该主机安装了 lrzsz 的 rz。终端标签页必须保持打开；用户能在终端里看到进度并可取消。\
         remotePath 的父目录必须已存在，会**覆盖**同名文件。\
-        执行前需要 X-Term 用户人工确认（会展示完整的本地与远端路径）。",
+        执行前需要 X-Term 用户人工确认（会展示完整的本地与远端路径；「完全访问」运行模式除外）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -896,15 +1103,15 @@ target 必须从用户授权的机器中选择（可用 list_machines 查看地�
     let up_desc = if client_mode {
         "把 X-Term 所在主机的一个本地文件上传到调用方指定服务器的远端路径（基于 SFTP）。\
 目标服务器由 host/port/username 指定，password 为登录密码（敏感字段，仅本次调用有效）。\
-单文件超时 5 分钟。执行前需要 X-Term 用户人工确认。\
+单文件超时 5 分钟。执行前需要 X-Term 用户人工确认（「完全访问」运行模式除外）。\
 提示：可先用 exec_ssh 配合 shell 命令把内容写入本地文件（如 heredoc），再调用本工具上传。"
     } else if multi_mode {
         "把 X-Term 所在主机的一个本地文件上传到 target 指定机器的远端路径（基于 SFTP）。\
-单文件超时 5 分钟。执行前需要 X-Term 用户人工确认。\
+单文件超时 5 分钟。执行前需要 X-Term 用户人工确认（「完全访问」运行模式除外）。\
 提示：可先用 exec_ssh 配合 shell 命令把内容写入本地文件（如 heredoc），再调用本工具上传。"
     } else {
         "把 X-Term 所在主机的一个本地文件上传到当前 SSH MCP 绑定服务器的远端路径（基于 SFTP）。\
-单文件超时 5 分钟。执行前需要 X-Term 用户人工确认。\
+单文件超时 5 分钟。执行前需要 X-Term 用户人工确认（「完全访问」运行模式除外）。\
 提示：可先用 exec_ssh 配合 shell 命令把内容写入本地文件（如 heredoc），再调用本工具上传。"
     };
     tools.push(json!({
@@ -945,13 +1152,13 @@ target 必须从用户授权的机器中选择（可用 list_machines 查看地�
     let dl_desc = if client_mode {
         "从调用方指定服务器下载一个远端文件到 X-Term 所在主机的本地路径（基于 SFTP），\
 成功后返回本地路径。目标服务器由 host/port/username 指定，password 为登录密码\
-（敏感字段，仅本次调用有效）。单文件超时 5 分钟。执行前需要 X-Term 用户人工确认。"
+（敏感字段，仅本次调用有效）。单文件超时 5 分钟。执行前需要 X-Term 用户人工确认（「完全访问」运行模式除外）。"
     } else if multi_mode {
         "从 target 指定机器下载一个远端文件到 X-Term 所在主机的本地路径（基于 SFTP），\
-成功后返回本地路径。单文件超时 5 分钟。执行前需要 X-Term 用户人工确认。"
+成功后返回本地路径。单文件超时 5 分钟。执行前需要 X-Term 用户人工确认（「完全访问」运行模式除外）。"
     } else {
         "从当前 SSH MCP 绑定服务器下载一个远端文件到 X-Term 所在主机的本地路径\
-（基于 SFTP），成功后返回本地路径。单文件超时 5 分钟。执行前需要 X-Term 用户人工确认。"
+（基于 SFTP），成功后返回本地路径。单文件超时 5 分钟。执行前需要 X-Term 用户人工确认（「完全访问」运行模式除外）。"
     };
     tools.push(json!({
         "name": "download_file",
@@ -1016,8 +1223,13 @@ fn tool_defs_db(
         .iter()
         .map(|d| {
             format!(
-                "{} ({} {}@{}:{})",
-                d.display_name, d.kind, d.username, d.host, d.port
+                "{} ({} {}@{}:{}{})",
+                d.display_name,
+                d.kind,
+                d.username,
+                d.host,
+                d.port,
+                if d.read_only { ", 只读" } else { "" }
             )
         })
         .collect::<Vec<_>>()
@@ -1029,7 +1241,7 @@ fn tool_defs_db(
         let target = multi_target_prop(
             &names,
             format!(
-                "目标数据库连接名（必须是用户授权的连接之一，当前可用：{summary}）。可用 list_databases 查看各连接的类型、地址与默认库"
+                "目标数据库连接名（必须是用户授权的连接之一，当前可用：{summary}）。可用 list_databases 查看各连接的类型、地址、默认库与只读标记"
             ),
             "目标数据库连接名。当前无可用的授权连接（可能已被删除），请告知用户到 X-Term 的 MCP 页面重新勾选，不要调用任何工具。",
         );
@@ -1037,9 +1249,10 @@ fn tool_defs_db(
                 "name": "exec_sql",
                 "description": "\
             在 target 指定的数据库上执行 SQL（MySQL / PostgreSQL，按该连接的类型），返回结果表格文本。\
-            target 必须从用户授权的连接中选择（可用 list_databases 查看类型 / 地址 / 默认库再决定）。\
+            target 必须从用户授权的连接中选择（可用 list_databases 查看类型 / 地址 / 默认库 / 只读状态再决定）。\
+            被标记为「只读」的连接只允许只读查询，任何写操作都会被直接拒绝。\
             单次调用只落在一个 target 上：跨库联查时分别查询各个 target、由你在中间做关联；\
-            把数据从一个库搬到另一个库时，先在源库查询，再对目标库执行 INSERT。\
+            把数据从一个库搬到另一个库时，先在源库查询或 export_sql，再对目标库写入。\
             database 可选，传则覆盖该连接的默认库。执行前需要 X-Term 用户人工确认。",
                 "inputSchema": {
                     "type": "object",
@@ -1257,14 +1470,29 @@ fn export_sql_tool(target: &DbFileTarget) -> Value {
         "table".into(),
         json!({
             "type": "string",
-            "description": "要导出的表（与 sql 二选一）。可带限定名：MySQL `db.table`、PostgreSQL `schema.table`"
+            "description": "要导出的单张表（与 tables / allTables / sql 四选一）。可带限定名：MySQL `db.table`、PostgreSQL `schema.table`"
+        }),
+    );
+    props.insert(
+        "tables".into(),
+        json!({
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "要导出的多张表数组（与 table / allTables / sql 四选一）：一次性写进同一个 SQL 文件（视图自动排在表后，PG 外键统一在数据后添加）。不支持 where"
+        }),
+    );
+    props.insert(
+        "allTables".into(),
+        json!({
+            "type": "boolean",
+            "description": "设为 true 时导出当前库（或 database 指定库）下的全部表与视图到同一个 SQL 文件（与 table / tables / sql 四选一）。不支持 where"
         }),
     );
     props.insert(
         "sql".into(),
         json!({
             "type": "string",
-            "description": "与 table 二选一：导出一条只读查询的结果，结果行写成 INSERT INTO insertInto"
+            "description": "与 table / tables / allTables 四选一：导出一条只读查询的结果，结果行写成 INSERT INTO insertInto"
         }),
     );
     props.insert(
@@ -1278,14 +1506,21 @@ fn export_sql_tool(target: &DbFileTarget) -> Value {
         "where".into(),
         json!({
             "type": "string",
-            "description": "可选（table 模式）：行过滤条件，如 \"status = 1 AND created_at >= '2026-01-01'\"（带不带 WHERE 关键字都可以）。大表请用它分批导出"
+            "description": "可选（仅 table 单表模式）：行过滤条件，如 \"status = 1 AND created_at >= '2026-01-01'\"（带不带 WHERE 关键字都可以）。大表请用它分批导出"
         }),
     );
     props.insert(
         "withDdl".into(),
         json!({
             "type": "boolean",
-            "description": "table 模式：附带 DROP TABLE IF EXISTS + 建表语句，默认 true"
+            "description": "表模式（table / tables / allTables）：附带建表语句（默认连带 DROP TABLE/VIEW IF EXISTS，可由 dropTable 关闭），默认 true"
+        }),
+    );
+    props.insert(
+        "dropTable".into(),
+        json!({
+            "type": "boolean",
+            "description": "表模式且 withDdl=true 时：是否在建表前写入 DROP TABLE/VIEW IF EXISTS，默认 true；false = 不写 DROP，目标库已有同名表时会报错而不是覆盖"
         }),
     );
     props.insert(
@@ -1304,11 +1539,12 @@ fn export_sql_tool(target: &DbFileTarget) -> Value {
     json!({
         "name": "export_sql",
         "description": format!(
-            "把{}的一张表（建表语句 + 数据）或一条查询的结果导出为 X-Term 所在主机上的本地 SQL 文件，\
-            可再用 source_sql 导入另一个库。table 与 sql 二选一：table 导出整张表（where 可选，用来过滤或分批）；\
-            sql 导出任意只读查询的结果（需要 insertInto 指定 INSERT 的目标表名），适合把加工后的数据搬到另一个库。\
+            "把{}的单张表、多张表、整库或一条查询的结果导出为 X-Term 所在主机上的本地 SQL 文件，\
+            可再用 source_sql 导入另一个库。table / tables / allTables / sql 四选一：table 导出单表（支持 where 过滤或分批）；\
+            tables 一次导出多张表到同一个文件；allTables=true 导出整库全部表与视图；\
+            sql 导出任意只读查询的结果（需配合 insertInto 指定目标表名），适合把加工后的数据搬到另一个库。\
             流式写出，不受 exec_sql 的 1000 行限制；文件方言与来源库一致，跨方言时建表语句需要你改写。\
-            导出本身是只读操作，但会写本机文件：任何运行模式下都需要 X-Term 用户人工确认（卡片显示完整本地路径）。最长 10 分钟。",
+            导出本身是只读操作，但会写本机文件：默认需要 X-Term 用户人工确认（卡片显示完整本地路径）；仅在「完全访问」运行模式下自动执行。最长 10 分钟。",
             target.where_desc
         ),
         "inputSchema": target.schema(props, &["localPath"])
@@ -1338,8 +1574,8 @@ fn source_sql_tool(target: &DbFileTarget) -> Value {
         "description": format!(
             "执行 X-Term 所在主机上的一个本地 SQL 文件（source）：按{}的方言切分语句，\
             在同一条连接上顺序执行（文件里的 SET / 事务在语句之间保持），首条出错的语句即停止并报告行号，\
-            之前执行的语句不会回滚。用于导入 export_sql 导出的文件。\
-            文件里的全部 SQL 都会被执行，且读取的是本机任意路径：任何运行模式下都需要 X-Term 用户人工确认（卡片显示完整本地路径）。",
+            之前执行的语句不会回滚。用于导入 export_sql 导出的文件；多会话模式下被标记为「只读」的连接不允许调用。\
+            文件里的全部 SQL 都会被执行，且读取的是本机任意路径：默认需要 X-Term 用户人工确认（卡片显示完整本地路径与预检摘要）；仅在「完全访问」运行模式下自动执行。",
             target.where_desc
         ),
         "inputSchema": target.schema(props, &["localPath"])
@@ -1440,7 +1676,7 @@ fn tool_defs_file(bound_kind: Option<&str>) -> Vec<Value> {
             "name": "upload_file",
             "description": format!(
                 "把 X-Term 所在主机的一个本地文件上传到当前 File MCP 绑定的{}。\
-        单文件超时 5 分钟。执行前需要 X-Term 用户人工确认。\
+        单文件超时 5 分钟。执行前需要 X-Term 用户人工确认（「完全访问」运行模式除外）。\
         提示：可先用 exec_ssh 配合 shell 命令把内容写入本地文件（如 heredoc），再调用本工具上传。",
                 h.store
             ),
@@ -1463,7 +1699,7 @@ fn tool_defs_file(bound_kind: Option<&str>) -> Vec<Value> {
             "name": "download_file",
             "description": format!(
                 "从当前 File MCP 绑定的{}下载一个{}到 X-Term 所在主机的本地路径，\
-        成功后返回本地路径。单文件超时 5 分钟。执行前需要 X-Term 用户人工确认。",
+        成功后返回本地路径。单文件超时 5 分钟。执行前需要 X-Term 用户人工确认（「完全访问」运行模式除外）。",
                 h.store, h.item
             ),
             "inputSchema": {
@@ -1583,6 +1819,7 @@ mod tests {
                 username: "app".into(),
                 database: Some("order".into()),
                 group: None,
+                read_only: false,
             },
             MultiDatabase {
                 display_name: "用户库".into(),
@@ -1594,6 +1831,7 @@ mod tests {
                 username: "app".into(),
                 database: None,
                 group: Some("生产".into()),
+                read_only: true,
             },
         ]
     }
@@ -1642,14 +1880,14 @@ mod tests {
         assert!(target["description"].as_str().unwrap().contains("重新勾选"));
     }
 
-    /// list_databases 的输出：每个连接一行，带类型 / 地址 / 默认库 / 分组，供模型路由。
+    /// list_databases 的输出：每个连接一行，带类型 / 地址 / 默认库 / 分组 / 只读标记，供模型路由。
     #[test]
     fn format_databases_lists_kind_address_db_and_group() {
         let out = format_databases(&sample_databases());
         assert!(out.contains("当前授权数据库连接共 2 个"));
-        assert!(out.contains("目标名: 订单库 | mysql app@10.0.0.1:3306（默认库: order）"));
-        assert!(out.contains("目标名: 用户库 | postgres app@10.0.0.2:5432"));
-        assert!(out.contains("| 分组: 生产"));
+        assert!(out.contains("标记「只读」的连接仅允许只读查询与 export_sql"));
+        assert!(out.contains("目标名: 订单库 | mysql app@10.0.0.1:3306（默认库: order）\n"));
+        assert!(out.contains("目标名: 用户库 | postgres app@10.0.0.2:5432 | 分组: 生产 | [只读]\n"));
     }
 
     /// SQL 文件工具（export_sql / source_sql）三种模式都提供；「连到哪个库」的参数
@@ -1680,8 +1918,12 @@ mod tests {
                     tool["description"]
                         .as_str()
                         .unwrap()
-                        .contains("任何运行模式下都需要 X-Term 用户人工确认"),
-                    "{mode}/{name} 的描述要说明强制确认"
+                        .contains("默认需要 X-Term 用户人工确认")
+                        && tool["description"]
+                            .as_str()
+                            .unwrap()
+                            .contains("「完全访问」运行模式下自动执行"),
+                    "{mode}/{name} 的描述要说明默认强制确认与完全访问例外"
                 );
             }
         }
@@ -1744,11 +1986,85 @@ mod tests {
             exec_detail_for("source_sql", &args),
             "执行 SQL 文件: D:\\tmp\\orders.sql"
         );
+        // export_sql 暴露 dropTable / tables / allTables 参数；确认卡片带过滤条件 / 多表摘要。
+        assert!(export["inputSchema"]["properties"]["dropTable"].is_object());
+        assert!(export["inputSchema"]["properties"]["tables"].is_object());
+        assert!(export["inputSchema"]["properties"]["allTables"].is_object());
+        let with_where = json!({
+            "table": "orders",
+            "where": "status = 1",
+            "localPath": "D:\\tmp\\orders.sql"
+        });
+        assert_eq!(
+            describe_tool(McpKind::Db, "export_sql", &with_where, "db1"),
+            "[DB MCP · db1] 导出表 orders（过滤: status = 1） → 本地文件 D:\\tmp\\orders.sql"
+        );
+        let multi = json!({
+            "tables": ["users", "orders", "items", "logs"],
+            "localPath": "/tmp/all.sql"
+        });
+        assert_eq!(
+            describe_tool(McpKind::Db, "export_sql", &multi, "db1"),
+            "[DB MCP · db1] 导出 4 张表（users、orders、items 等） → 本地文件 /tmp/all.sql"
+        );
+        let all = json!({
+            "allTables": true,
+            "database": "shop",
+            "localPath": "/tmp/shop.sql"
+        });
+        assert_eq!(
+            describe_tool(McpKind::Db, "export_sql", &all, "db1"),
+            "[DB MCP · db1] 导出库 shop 的全部表 → 本地文件 /tmp/shop.sql"
+        );
         let query =
             json!({ "sql": "SELECT id FROM t", "insertInto": "t2", "localPath": "/tmp/q.sql" });
         assert_eq!(
             describe_tool(McpKind::Db, "export_sql", &query, "db1"),
             "[DB MCP · db1] 导出查询结果 → 表 t2（查询: SELECT id FROM t） → 本地文件 /tmp/q.sql"
         );
+    }
+
+    /// `source_sql` 审批前预检：统计大小与语句数、标出高危语句并设 dangerous；
+    /// 文件缺失 / 非 UTF-8 / 空文件都只给出本地提示文案，不报错短路。
+    #[test]
+    fn precheck_source_sql_summarizes_and_flags_dangers() {
+        let dir = std::env::temp_dir().join(format!("xterm-precheck-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1) 普通文件（无高危语句）
+        let safe_path = dir.join("safe.sql");
+        std::fs::write(&safe_path, "INSERT INTO t VALUES (1);\nINSERT INTO t VALUES (2);\n").unwrap();
+        let p = precheck_source_sql(safe_path.to_str().unwrap(), "mysql");
+        assert!(!p.dangerous);
+        assert!(p.danger_hint.is_none());
+        assert!(p.summary.contains("共 2 条语句"), "{}", p.summary);
+        assert!(p.summary.contains("未检测到"), "{}", p.summary);
+
+        // 2) 含多条高危语句：列前 3 条 + 计数 + dangerous=true
+        let danger_path = dir.join("danger.sql");
+        std::fs::write(
+            &danger_path,
+            "DROP TABLE a;\nTRUNCATE TABLE b;\nDELETE FROM c;\nDROP TABLE d;\n",
+        )
+        .unwrap();
+        let p = precheck_source_sql(danger_path.to_str().unwrap(), "mysql");
+        assert!(p.dangerous);
+        assert!(p.danger_hint.as_deref().unwrap_or("").contains("4 条高危语句"));
+        assert!(p.summary.contains("检测到 4 条高危语句"), "{}", p.summary);
+        assert!(p.summary.contains("另有 1 条高危语句未列出"), "{}", p.summary);
+
+        // 3) 非 UTF-8 与不存在路径：给出预检提示而不是 panic / 错误
+        let bad_utf8 = dir.join("gbk.sql");
+        std::fs::write(&bad_utf8, [0x80u8, 0x81, 0xff]).unwrap();
+        let p = precheck_source_sql(bad_utf8.to_str().unwrap(), "mysql");
+        assert!(!p.dangerous);
+        assert!(p.summary.contains("UTF-8"), "{}", p.summary);
+
+        let missing = dir.join("nope.sql");
+        let p = precheck_source_sql(missing.to_str().unwrap(), "mysql");
+        assert!(!p.dangerous);
+        assert!(p.summary.contains("无法读取"), "{}", p.summary);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

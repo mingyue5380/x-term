@@ -238,6 +238,8 @@ function onTreeCommand(cmd: string, data: TreeNode) {
         deleteDbGroup(g);
         break;
     }
+  } else if (data.type === "database") {
+    if (cmd === "exportSql") void exportDatabaseFromTree(data);
   } else if (data.type === "table") {
     if (cmd === "exportSql") void exportTableFromTree(data);
   }
@@ -1243,6 +1245,51 @@ async function exportTableFromTree(data: TreeNode) {
   exportVisible.value = true;
 }
 
+/**
+ * 库节点菜单「导出 SQL 文件…」：整库 / 多表导出到同一个本地 SQL 文件。
+ * 先确保该库有可用连接并拉取表与视图清单，再交由 ExportSqlDialog 勾选确认。
+ */
+let loadingDbTablesForExport = false;
+async function exportDatabaseFromTree(data: TreeNode) {
+  if (loadingDbTablesForExport) return;
+  const profile = profiles.value.find((p) => p.id === data.profileId);
+  if (!profile) return;
+  const dbName = data.value;
+  loadingDbTablesForExport = true;
+  try {
+    let tab = db.tabs.find(
+      (t) => t.profileId === profile.id && t.connId && (t.database ?? null) === dbName,
+    );
+    if (!tab) {
+      const ok = await openTabForDatabase(profile, dbName);
+      if (!ok) return;
+      tab = db.tabs.find(
+        (t) => t.profileId === profile.id && t.connId && (t.database ?? null) === dbName,
+      );
+    }
+    if (!tab?.connId) return;
+    const tables = await dbListTables(tab.connId, dbName);
+    if (!tables.length) {
+      ElMessage.warning(`库「${dbName}」下没有可导出的表`);
+      return;
+    }
+    const kind = normalizeKind(profile.kind);
+    exportTarget.value = {
+      connId: tab.connId,
+      database: dbName,
+      tables,
+      // MySQL 表名不带库前缀，提交时按该库拼 `db.table`；PG 表名自带 schema，SQLite 单文件。
+      qualifyDb: kind === "mysql" ? dbName : null,
+    };
+    exportVisible.value = true;
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : String(e);
+    ElMessage.error(`获取表列表失败：${msg}`);
+  } finally {
+    loadingDbTablesForExport = false;
+  }
+}
+
 /** 最近一次执行成功的语句（输出流里最后一条已完成的 SQL 回显）。 */
 const lastExecutedSql = computed(() => {
   const entries = activeState.value?.console.entries.value ?? [];
@@ -1292,12 +1339,39 @@ function pushFileOpEntry(command: string, outcome: { info?: string; error?: stri
 }
 
 function onExported(summary: DbExportSqlSummary, path: string) {
-  pushFileOpEntry(`source ${path}`, {
+  pushFileOpEntry(`导出 → ${path}`, {
     info: `已导出${summary.object}：${summary.rows} 行，${formatSize(summary.bytes)}`,
   });
 }
 
+/**
+ * source 执行过语句后刷新左侧表树：建表 / 删表后让新表立即可见，且尽量不折叠其他节点。
+ *
+ * 文件里可能带 `USE other_db;` 跨库建表，因此清掉该连接下全部已缓存的表列表，并对
+ * 已展开的库节点原地重载（同时复位 `isLeaf`，让原本为空的库也能立刻展开出新表）。
+ */
+function refreshDbTreeAfterSource() {
+  const tab = db.activeTab;
+  if (!tab) return;
+  const pid = tab.profileId;
+  treeCache.delete(`dbs:${pid}`);
+  for (const key of [...treeCache.keys()]) {
+    if (key.startsWith(`tables:${pid}:`)) treeCache.delete(key);
+  }
+  const nodesMap = treeRef.value?.store?.nodesMap ?? {};
+  const prefix = `db-${pid}-`;
+  for (const [k, node] of Object.entries<any>(nodesMap)) {
+    if (k.startsWith(prefix) && node?.loaded) {
+      const wasExpanded = !!node.expanded;
+      node.loaded = false;
+      node.isLeaf = false;
+      if (wasExpanded) node.expand();
+    }
+  }
+}
+
 function onSourceFinished(summary: DbSourceSqlSummary, path: string) {
+  if (summary.executed > 0) refreshDbTreeAfterSource();
   const command = `source ${path}`;
   const count = `${summary.executed}/${summary.statementCount} 条语句，影响 ${summary.affected} 行`;
   if (summary.failure) {
@@ -1652,9 +1726,9 @@ onBeforeUnmount(() => {
                 <span v-if="data.type === 'instance' && isPostgres(data.kind)" class="node-kind">PG</span>
                 <span class="node-label">{{ data.label }}</span>
 
-                <!-- 实例/分组/表的悬浮操作菜单 -->
+                <!-- 实例/分组/库/表的悬浮操作菜单 -->
                 <el-dropdown
-                  v-if="data.type === 'instance' || data.type === 'group' || data.type === 'table'"
+                  v-if="data.type === 'instance' || data.type === 'group' || data.type === 'database' || data.type === 'table'"
                   class="node-menu"
                   size="small"
                   trigger="click"

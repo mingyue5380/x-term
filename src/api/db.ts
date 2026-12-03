@@ -159,16 +159,20 @@ export function dbExecuteScript(
 
 /** 导出请求。`table` 与 `sql` 二选一。 */
 export interface DbExportSqlReq {
-  /** 表模式：表名，可带限定名（MySQL `db.table`、PostgreSQL `schema.table`）。 */
+  /** 单表模式：表名（可带限定名）。与 tables / sql 三选一。 */
   table?: string | null;
-  /** 查询模式：一条只读查询，结果行写成 `INSERT INTO insertInto`。 */
+  /** 多表 / 整库模式：多张表名数组（可带限定名）。与 table / sql 三选一。 */
+  tables?: string[] | null;
+  /** 查询模式：一条只读查询。与 table / tables 三选一。 */
   sql?: string | null;
-  /** 查询模式必填：INSERT 的目标表名（不带库前缀）。 */
+  /** 查询模式必填：INSERT 的目标表名。 */
   insertInto?: string | null;
-  /** 表模式可选：行过滤条件（带不带 WHERE 关键字都可以）。 */
+  /** 单表模式可选：行过滤条件（带不带 WHERE 关键字都可以）。 */
   filter?: string | null;
-  /** 表模式：附带 DROP TABLE IF EXISTS + 建表语句。 */
+  /** 表模式：附带建表语句（是否先写 DROP 由 dropTable 控制）。 */
   withDdl: boolean;
+  /** 表模式且 withDdl=true 时：是否在建表前写入 DROP TABLE/VIEW IF EXISTS（默认 true）。 */
+  dropTable?: boolean;
   /** 导出数据行（INSERT）；false = 仅结构。 */
   withData: boolean;
 }

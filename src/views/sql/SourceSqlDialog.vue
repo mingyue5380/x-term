@@ -42,6 +42,8 @@ const checking = ref(false);
 const check = ref<DbSqlFileCheck | null>(null);
 const checkError = ref("");
 const running = ref(false);
+/** 已点「停止」，等后端当前语句收尾。 */
+const stopping = ref(false);
 const progress = ref({ done: 0, total: 0, affected: 0 });
 const result = ref<DbSourceSqlSummary | null>(null);
 const runError = ref("");
@@ -67,6 +69,7 @@ function reset(): void {
   check.value = null;
   checkError.value = "";
   running.value = false;
+  stopping.value = false;
   progress.value = { done: 0, total: 0, affected: 0 };
   result.value = null;
   runError.value = "";
@@ -105,7 +108,7 @@ onBeforeUnmount(() => {
 
 async function pickFile(): Promise<void> {
   const connId = props.connId;
-  if (!connId || running.value) return;
+  if (!connId || running.value || checking.value) return;
   const picked = await open({
     multiple: false,
     title: "选择要执行的 SQL 文件",
@@ -141,6 +144,7 @@ async function execute(): Promise<void> {
     }
   }
   running.value = true;
+  stopping.value = false;
   runError.value = "";
   result.value = null;
   progress.value = { done: 0, total: c.statementCount, affected: 0 };
@@ -165,11 +169,13 @@ async function execute(): Promise<void> {
 }
 
 async function stop(): Promise<void> {
-  if (!props.connId) return;
+  if (!props.connId || stopping.value) return;
+  stopping.value = true;
   try {
     await dbCancelSqlFile(props.connId);
   } catch (e) {
     ElMessage.error("停止失败：" + errorMessage(e));
+    stopping.value = false;
   }
 }
 </script>
@@ -274,7 +280,9 @@ async function stop(): Promise<void> {
 
     <template #footer>
       <template v-if="running">
-        <el-button type="danger" plain :icon="'VideoPause'" @click="stop">停止</el-button>
+        <el-button type="danger" plain :icon="'VideoPause'" :loading="stopping" @click="stop">
+          停止
+        </el-button>
       </template>
       <template v-else-if="result">
         <el-button @click="reset">再执行一个文件</el-button>

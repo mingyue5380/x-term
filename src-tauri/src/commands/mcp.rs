@@ -56,6 +56,10 @@ pub struct McpInstanceConfig {
     /// 会话 id，DB 为 profile id。其它模式下忽略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_ids: Option<Vec<String>>,
+    /// 多会话模式（仅 DB + multi）里标记为「只读保护」的连接 id 集合：
+    /// 仅允许只读 SQL 与 `export_sql`，写语句与 `source_sql` 在后端硬拦截。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_resource_ids: Option<Vec<String>>,
     /// 资源模式："bound"（绑定本地资源，默认）| "client"（客户端直连，免绑定实例）
     /// | "multi"（多机 / 多会话：SSH 绑定一组会话、DB 勾选一组连接，由外部 AI 按
     /// target 自选目标）。
@@ -84,7 +88,9 @@ pub struct McpInstanceConfig {
     /// - `whitelist`：白名单内自动放行，其余人工确认——SSH 为命令白名单
     ///   （复用「设置 → AI」的 SSH 命令白名单）、DB 为只读 SQL（SELECT/
     ///   SHOW/EXPLAIN/DESCRIBE）；
-    /// - `auto`：全部自动执行（例外：文件传输工具仍强制人工确认）。
+    /// - `auto`：全部自动执行（例外：文件传输 / SQL 文件工具仍强制人工确认）；
+    /// - `full`：完全访问，全部自动执行，文件传输与 SQL 文件工具同样不弹确认
+    ///   （放开本机任意路径读写，仅建议在完全可信的环境使用）。
     #[serde(default = "default_run_mode")]
     pub run_mode: String,
     /// 旧字段（仅向后兼容读取，不再写出）：旧 mcp.json 的 `autoApprove: true`
@@ -131,11 +137,11 @@ fn default_run_mode() -> String {
     "manual".into()
 }
 
-/// 规范化运行模式：仅 manual / whitelist / auto 合法，其余一律回退 manual
-/// （防配置文件被手动改坏导致意外自动执行）。
+/// 规范化运行模式：仅 manual / whitelist / auto / full 合法，其余一律回退
+/// manual（防配置文件被手动改坏导致意外自动执行）。
 pub(crate) fn normalize_run_mode(m: &str) -> String {
     match m {
-        "whitelist" | "auto" => m.into(),
+        "whitelist" | "auto" | "full" => m.into(),
         _ => "manual".into(),
     }
 }
@@ -212,6 +218,7 @@ impl McpInstanceConfig {
             token: None,
             resource_id: None,
             resource_ids: None,
+            read_only_resource_ids: None,
             resource_mode: default_resource_mode(),
             bound_source: default_bound_source(),
             bound_database: None,
@@ -428,6 +435,15 @@ pub async fn mcp_start(
     } else {
         Vec::new()
     };
+    let read_only_resource_ids = if kind == McpKind::Db && resource_mode == "multi" {
+        filter_read_only_ids(
+            kind,
+            &bound_resource_ids,
+            cfg.read_only_resource_ids.as_deref(),
+        )
+    } else {
+        Vec::new()
+    };
     let bound_resource_id = if resource_mode == "client" || resource_mode == "multi" {
         None
     } else if bound_source == "terminal" {
@@ -485,6 +501,7 @@ pub async fn mcp_start(
         token,
         bound_resource_id,
         bound_resource_ids,
+        read_only_resource_ids,
         bound_source.to_string(),
         cfg.bound_database,
         resource_mode,
@@ -565,6 +582,13 @@ pub async fn mcp_save_config(
         // run_mode 立即生效（无需重启服务）。
         let mut config = config;
         config.run_mode = normalize_run_mode(&config.run_mode);
+        if kind == McpKind::Db {
+            let allowed = config.resource_ids.as_deref().unwrap_or(&[]);
+            let ro = filter_read_only_ids(kind, allowed, config.read_only_resource_ids.as_deref());
+            config.read_only_resource_ids = if ro.is_empty() { None } else { Some(ro) };
+        } else {
+            config.read_only_resource_ids = None;
+        }
         crate::mcp::server::set_run_mode(kind, &config.run_mode);
         // 本地技能开关同样立即生效（无需重启服务）。
         crate::mcp::skills::set_exposes(kind, config.expose_skills);
@@ -576,8 +600,8 @@ pub async fn mcp_save_config(
                 instance_config(state.inner(), kind).base_idle_minutes,
             );
         }
-        // 审计：运行模式（manual / whitelist / auto）决定外部调用是否免确认，监听地址
-        // 决定谁能连。token 不进审计。
+        // 审计：运行模式（manual / whitelist / auto / full）决定外部调用是否免确认，
+        // 监听地址决定谁能连。token 不进审计。
         if saved.is_ok() {
             let cfg = instance_config(state.inner(), kind);
             crate::audit::security(
@@ -674,11 +698,30 @@ pub async fn mcp_rebind(
     set_instance_config(state.inner(), kind, cfg)
 }
 
+/// 过滤并去重多会话只读连接集合：仅 DB 有效，且只保留在当前已勾选集合里的 id。
+fn filter_read_only_ids(kind: McpKind, allowed: &[String], raw: Option<&[String]>) -> Vec<String> {
+    if kind != McpKind::Db {
+        return Vec::new();
+    }
+    let Some(ids) = raw else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if allowed.contains(id) && !out.contains(id) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
 /// 运行中热切换多机 / 多会话模式的授权目标集合（SSH + multi / DB + multi），
 /// 立即生效无需重启。
 ///
 /// - `resource_ids`：勾选的资源 id 集合（SSH 会话 id / DB profile id；非空；
 ///   去重保留顺序；逐个校验存在）。
+/// - `read_only_resource_ids`：可选，DB 多会话里标记为「只读保护」的连接 id 集合
+///   （自动裁剪到 `resource_ids` 内；省略时保留已保存配置里的交集）。
 ///
 /// 同时把新集合持久化到 mcp.json。返回值：
 /// - `true`：服务正以 multi 模式运行，新集合已热切换即时生效；
@@ -688,6 +731,7 @@ pub async fn mcp_rebind(
 pub async fn mcp_rebind_multi(
     kind: String,
     resource_ids: Vec<String>,
+    read_only_resource_ids: Option<Vec<String>>,
     state: State<'_, AppState>,
 ) -> AppResult<bool> {
     let kind = McpKind::parse(&kind);
@@ -713,9 +757,15 @@ pub async fn mcp_rebind_multi(
     }
     validate_multi_targets(state.inner(), kind, &unique)?;
 
+    let mut cfg = instance_config(state.inner(), kind);
+    let ro_ids = match read_only_resource_ids {
+        Some(ro) => filter_read_only_ids(kind, &unique, Some(&ro)),
+        None => filter_read_only_ids(kind, &unique, cfg.read_only_resource_ids.as_deref()),
+    };
+
     // 热切换运行中的实例：区分"已生效"与"未生效（仅保存）"，前端据此给出
     // 准确提示——避免服务以其它模式运行时误导用户"已即时生效"。
-    let hot_applied = match crate::mcp::server::rebind_mcp_multi(kind, &unique) {
+    let hot_applied = match crate::mcp::server::rebind_mcp_multi(kind, &unique, &ro_ids) {
         Ok(()) => true,
         Err(e) => {
             log::info!(
@@ -729,8 +779,8 @@ pub async fn mcp_rebind_multi(
     };
 
     // 持久化配置。
-    let mut cfg = instance_config(state.inner(), kind);
     cfg.resource_ids = Some(unique);
+    cfg.read_only_resource_ids = if ro_ids.is_empty() { None } else { Some(ro_ids) };
     cfg.resource_mode = "multi".into();
     set_instance_config(state.inner(), kind, cfg)?;
     Ok(hot_applied)

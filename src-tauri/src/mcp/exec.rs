@@ -176,6 +176,13 @@ pub fn profile_name_by_id(state: &AppState, id: &str) -> String {
         .unwrap_or_else(|_| "(未知数据库)".into())
 }
 
+/// 按 profile id 取归一化的数据库方言（`mysql` / `postgres` / `sqlite`）；查不到回退 `mysql`。
+pub fn profile_kind_by_id(state: &AppState, id: &str) -> String {
+    find_profile_by_id(state, id)
+        .map(|p| crate::database::normalize_kind(&p.kind).to_string())
+        .unwrap_or_else(|_| "mysql".into())
+}
+
 // ===========================================================================
 // 多机模式（multi）：绑定一组 SSH 会话，由外部 AI 按 target 参数自选目标
 // ===========================================================================
@@ -354,6 +361,10 @@ pub struct MultiDatabase {
     pub database: Option<String>,
     /// 所属分组名（供 AI 语义路由，如「生产」「测试」）。
     pub group: Option<String>,
+    /// 是否被用户标记为「只读保护」（仅 DB + multi 模式）：只允许只读 SQL 与
+    /// `export_sql`，写语句与 `source_sql` 在后端硬拦截。
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 /// 解析多会话模式的数据库清单（按勾选的 profile id 集合）。
@@ -419,6 +430,7 @@ pub fn multi_databases_lenient(
                 username: p.username,
                 database: p.default_database,
                 group: p.group_id.and_then(|id| group_names.get(&id).cloned()),
+                read_only: false,
             })
             .collect(),
         missing,
@@ -1311,8 +1323,8 @@ impl DbSource {
     }
 }
 
-/// export_sql：把表 / 查询结果导出为 X-Term 所在主机的本地 SQL 文件，返回给模型看的
-/// 摘要。引擎见 [`sqlfile::export_to_file`]。
+/// export_sql：把表（单表 / 多表 / 整库）或查询结果导出为 X-Term 所在主机的本地 SQL 文件，
+/// 返回给模型看的摘要。引擎见 [`sqlfile::export_to_file`]。
 ///
 /// 超时后不直接丢弃 future：先取消再等它自己收尾（删除不完整的文件、读库任务
 /// 停止），避免留下半截文件。
@@ -1320,25 +1332,70 @@ pub async fn export_sql(
     state: &AppState,
     source: &DbSource,
     spec: &sqlfile::ExportSpec,
+    all_tables: bool,
     local_path: &str,
 ) -> AppResult<String> {
+    if all_tables {
+        if spec.table.is_some() || spec.tables.is_some() || spec.sql.is_some() {
+            return Err(AppError::InvalidInput(
+                "allTables 不能与 table / tables / sql 同时使用".into(),
+            ));
+        }
+        if spec.filter.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+            return Err(AppError::InvalidInput(
+                "整库导出（allTables）不支持过滤条件（where），单表导出才支持".into(),
+            ));
+        }
+    }
     let conn = source.connect(state).await?;
-    let cancel = sqlfile::CancelOnDrop::default();
-    let export = sqlfile::export_to_file(&conn, &source.label, spec, local_path, &cancel.0, |_| {});
-    tokio::pin!(export);
-    let summary = match tokio::time::timeout(EXPORT_TIMEOUT, &mut export).await {
-        Ok(r) => r?,
-        Err(_) => {
-            cancel.0.cancel();
-            let _ = tokio::time::timeout(Duration::from_secs(10), &mut export).await;
+    let mut effective_spec = spec.clone();
+    if all_tables {
+        let all = match conn.list_tables(source.database.as_deref()).await {
+            Ok(list) => list,
+            Err(e) => {
+                conn.close().await;
+                return Err(e);
+            }
+        };
+        if all.is_empty() {
             conn.close().await;
+            return Err(AppError::InvalidInput(
+                "当前数据库下没有可导出的表或视图".into(),
+            ));
+        }
+        effective_spec.tables = Some(all);
+    }
+    let cancel = sqlfile::CancelOnDrop::default();
+    let finished = {
+        let export = sqlfile::export_to_file(
+            &conn,
+            &source.label,
+            &effective_spec,
+            local_path,
+            &cancel.0,
+            |_| {},
+        );
+        tokio::pin!(export);
+        match tokio::time::timeout(EXPORT_TIMEOUT, &mut export).await {
+            Ok(r) => Some(r),
+            Err(_) => {
+                cancel.0.cancel();
+                let _ = tokio::time::timeout(Duration::from_secs(10), &mut export).await;
+                None
+            }
+        }
+        // export 在块末被丢弃：之后才轮到 conn.close()。
+    };
+    conn.close().await;
+    let summary = match finished {
+        Some(r) => r?,
+        None => {
             return Err(AppError::Storage(format!(
                 "导出超过 {} 秒已停止，不完整的文件已删除：请用 where 分批导出，或改用 SQL 控制台",
                 EXPORT_TIMEOUT.as_secs()
             )));
         }
     };
-    conn.close().await;
     Ok(format!(
         "已导出{}到 {local_path}：{} 行，{}，耗时 {}。{}",
         summary.object,
@@ -1380,18 +1437,29 @@ pub async fn source_sql(
     let affected = Arc::new(AtomicU64::new(0));
     let cancel = sqlfile::CancelOnDrop::default();
     let (d, a) = (Arc::clone(&done), Arc::clone(&affected));
-    let run = sqlfile::source(&conn, &stmts, &cancel.0, move |x, y| {
-        d.store(x, Ordering::Relaxed);
-        a.store(y, Ordering::Relaxed);
-    });
-    tokio::pin!(run);
-    let outcome = match tokio::time::timeout(limit, &mut run).await {
-        Ok(r) => r?,
-        Err(_) => {
-            // 不直接丢弃：取消后等在途的那条语句结束（后续语句不再执行）。
-            cancel.0.cancel();
-            let _ = tokio::time::timeout(Duration::from_secs(30), &mut run).await;
-            conn.close().await;
+    // run 必须在 conn.close() **之前**丢弃：超时后它可能还攥着那条独占连接（在途的
+    // 长语句一时半会儿结束不了），而 pool.close() 会一直等连接归还——future 不再
+    // 被轮询，连接就永远不会归还，整个工具调用挂死。
+    let finished = {
+        let run = sqlfile::source(&conn, &stmts, &cancel.0, move |x, y| {
+            d.store(x, Ordering::Relaxed);
+            a.store(y, Ordering::Relaxed);
+        });
+        tokio::pin!(run);
+        match tokio::time::timeout(limit, &mut run).await {
+            Ok(r) => Some(r),
+            Err(_) => {
+                // 不直接丢弃：取消后给在途的那条语句最多 30 秒收尾（后续语句不再执行）。
+                cancel.0.cancel();
+                let _ = tokio::time::timeout(Duration::from_secs(30), &mut run).await;
+                None
+            }
+        }
+    };
+    conn.close().await;
+    let outcome = match finished {
+        Some(r) => r?,
+        None => {
             return Err(AppError::Storage(format!(
                 "执行 SQL 文件超过 {} 秒已停止：已执行 {}/{} 条语句，影响 {} 行（未回滚）。\
                  可调大 timeoutSeconds；大文件请改用 SQL 控制台执行",
@@ -1402,7 +1470,6 @@ pub async fn source_sql(
             )));
         }
     };
-    conn.close().await;
     Ok(render_source_outcome(
         &outcome,
         local_path,
@@ -1529,14 +1596,29 @@ pub fn arg_export_spec(args: &Value) -> sqlfile::ExportSpec {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
+    let tables = args.get("tables").and_then(Value::as_array).map(|arr| {
+        arr.iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
     sqlfile::ExportSpec {
         table: text("table"),
+        tables,
         sql: text("sql"),
         insert_into: text("insertInto"),
         filter: text("where"),
         with_ddl: arg_bool(args, "withDdl", true),
+        drop_table: arg_bool(args, "dropTable", true),
         with_data: arg_bool(args, "withData", true),
     }
+}
+
+/// export_sql 的 `allTables` 开关（默认 false；为 true 时导出当前库下全部表与视图）。
+pub fn arg_all_tables(args: &Value) -> bool {
+    arg_bool(args, "allTables", false)
 }
 
 /// 可选布尔参数：缺省取 `default`；兼容模型把布尔写成字符串（`"true"` / `"false"`）。
@@ -1784,8 +1866,9 @@ pub async fn list_files_direct(
 /// 下载到本机前的写入路径安全校验（File MCP 与堡垒机下载共用）。
 ///
 /// MCP 文件传输的 `localPath` **有意不做目录沙箱**（功能刚需：外部客户端要把
-/// 本机任意文件上传到 S3/SFTP，或把远端文件拉到本机任意位置），安全边界由
-/// "强制人工确认"承担。但下载方向额外禁止写入 X-Term 自身的配置/数据目录
+/// 本机任意文件上传到 S3/SFTP，或把远端文件拉到本机任意位置），安全边界默认由
+/// "强制人工确认"承担（「完全访问」运行模式下用户显式放弃该确认）。但下载方向
+/// 额外禁止写入 X-Term 自身的配置/数据目录
 /// （settings.json、master.key、known_hosts 等所在），防止覆盖应用自身文件。
 pub(crate) fn ensure_local_write_allowed(state: &AppState, local: &Path) -> AppResult<()> {
     // 调用方已校验父目录存在；canonicalize 消除相对路径 / `..` 的绕过。
@@ -2346,6 +2429,7 @@ mod tests {
                 username: "app".into(),
                 database: Some("order".into()),
                 group: Some("生产".into()),
+                read_only: false,
             },
             MultiDatabase {
                 display_name: "订单库#2".into(),
@@ -2357,6 +2441,7 @@ mod tests {
                 username: "app".into(),
                 database: None,
                 group: None,
+                read_only: false,
             },
         ];
         assert_eq!(

@@ -179,8 +179,12 @@ impl PgConn {
     }
 
     /// 导出用：在一条独占连接上流式执行 `sql`，把每行转成 SQL 字面量发送到 `tx`
-    /// （见 [`crate::database::sqlfile`]）。不带参数的 `query` 走简单查询协议，值
-    /// 恒为服务器渲染的文本格式，直接取原始文本即可。
+    /// （见 [`crate::database::sqlfile`]）。
+    ///
+    /// 必须用 [`sqlx::raw_sql`]：它不带参数，才走简单查询协议，值恒为服务器渲染的
+    /// **文本**格式。`sqlx::query(sql)` 即使一个参数都不绑，内部也带着一份空参数，
+    /// 走的是扩展协议 + 二进制结果——整数 1 会变成 4 个原始字节，写进文件就是乱码
+    /// （2026-12 真实库集成测试发现）。首行再校验一次格式，二进制直接报错。
     /// 接收端先关闭时静默返回 `Ok`。
     pub async fn dump_rows(&self, sql: &str, tx: mpsc::Sender<DumpMsg>) -> AppResult<()> {
         use futures::TryStreamExt;
@@ -188,12 +192,22 @@ impl PgConn {
         let pool = self.pool.read().await.clone();
         let mut conn = pool.acquire().await?;
         conn.close_on_drop();
-        let mut stream = sqlx::query(sql).fetch(&mut *conn);
+        let mut stream = sqlx::Executor::fetch(&mut *conn, sqlx::raw_sql(sql));
         let mut kinds: Vec<ColKind> = Vec::new();
         while let Some(row) = stream.try_next().await? {
             let columns = row.columns();
             if kinds.is_empty() {
+                use sqlx::postgres::PgValueFormat;
                 use sqlx::TypeInfo;
+                if let Ok(raw) = row.try_get_raw(0usize) {
+                    if raw.format() == PgValueFormat::Binary {
+                        return Err(AppError::Storage(
+                            "导出查询返回了二进制格式的值（内部错误：应走简单查询协议），已中止，\
+                             未写出任何数据"
+                                .into(),
+                        ));
+                    }
+                }
                 kinds = columns
                     .iter()
                     .map(|c| sqlfile::pg_col_kind(c.type_info().name()))
@@ -202,6 +216,12 @@ impl PgConn {
                 if tx.send(DumpMsg::Columns(names)).await.is_err() {
                     return Ok(());
                 }
+            } else if columns.len() != kinds.len() {
+                // 简单查询协议允许一次返回多个结果集；列数与首行不一致就是这种情况
+                //（按列类型写字面量会张冠李戴）。引擎层已限制单条语句，这里兜底。
+                return Err(AppError::InvalidInput(
+                    "导出的查询返回了多个结果集，只能导出单条查询的结果".into(),
+                ));
             }
             let mut literals = Vec::with_capacity(row.len());
             for idx in 0..row.len() {

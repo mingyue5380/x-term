@@ -311,6 +311,11 @@ impl MySqlConn {
                 if tx.send(DumpMsg::Columns(names)).await.is_err() {
                     return Ok(());
                 }
+            } else if columns.len() != kinds.len() {
+                // 列数中途变化 = 查询返回了多个结果集（按列类型写字面量会张冠李戴）。
+                return Err(AppError::InvalidInput(
+                    "导出的查询返回了多个结果集，只能导出单条查询的结果".into(),
+                ));
             }
             let mut literals = Vec::with_capacity(row.len());
             for idx in 0..row.len() {

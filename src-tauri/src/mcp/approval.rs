@@ -97,6 +97,13 @@ pub struct ApprovalRequest {
     /// 该 MCP 当前绑定的资源名（SSH 会话名 / DB profile 名），供前端浮层标注来源。
     #[serde(default)]
     pub resource_name: String,
+    /// 后端判定的高危标记（如 `source_sql` 预检出含 DROP / TRUNCATE / 无 WHERE DELETE）：
+    /// 为 true 时前端浮层红色高亮并显示危险确认按钮。
+    #[serde(default)]
+    pub dangerous: bool,
+    /// 后端给出的高危原因提示（可选；非空时优先于前端的静态文案）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub danger_hint: Option<String>,
 }
 
 /// 全局确认注册表。

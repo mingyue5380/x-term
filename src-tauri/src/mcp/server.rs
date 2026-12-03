@@ -15,7 +15,7 @@
 //!   暴露风险由用户自行承担。
 //! - exec_* 工具调用必须经人工确认（见 [`crate::mcp::approval`]）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -105,14 +105,14 @@ struct ServerHandle {
 static SERVERS: Lazy<Mutex<HashMap<McpKind, ServerHandle>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
-/// 运行时运行模式（per-kind，"manual"/"whitelist"/"auto"）。`mcp_save_config`
+/// 运行时运行模式（per-kind，"manual"/"whitelist"/"auto"/"full"）。`mcp_save_config`
 /// 更新此值，改后立即生效无需重启。
 static RUN_MODES: Lazy<Mutex<HashMap<McpKind, String>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
 /// 设置指定 kind 的运行模式（由 commands::mcp 的启动/保存配置调用）。
 pub fn set_run_mode(kind: McpKind, mode: &str) {
     let m = match mode {
-        "whitelist" | "auto" => mode.to_string(),
+        "whitelist" | "auto" | "full" => mode.to_string(),
         _ => "manual".to_string(),
     };
     RUN_MODES.lock().insert(kind, m);
@@ -132,6 +132,7 @@ fn run_mode_label(mode: &str) -> &'static str {
     match mode {
         "whitelist" => "白名单运行",
         "auto" => "自动运行",
+        "full" => "完全访问",
         _ => "手动运行",
     }
 }
@@ -237,6 +238,7 @@ pub async fn start_mcp_server(
     token: String,
     bound_resource_id: Option<String>,
     bound_resource_ids: Vec<String>,
+    read_only_resource_ids: Vec<String>,
     bound_source: String,
     bound_database: Option<String>,
     resource_mode: String,
@@ -269,6 +271,15 @@ pub async fn start_mcp_server(
             multi_target_noun(kind)
         )));
     }
+    // 单连接只读集合（仅 DB + multi 有效，限定为已勾选集合的子集）。
+    let read_only_set: HashSet<String> = if kind == McpKind::Db && resource_mode == "multi" {
+        read_only_resource_ids
+            .into_iter()
+            .filter(|id| bound_resource_ids.contains(id))
+            .collect()
+    } else {
+        HashSet::new()
+    };
     // 绑定来源规范化：仅 "terminal" 视为终端标签页绑定，其余一律按 "config"。
     // （commands 层已校验合法性，这里双保险。）
     let bound_source = if bound_source == "terminal" {
@@ -318,7 +329,13 @@ pub async fn start_mcp_server(
                             "(多会话 {} 个) {}",
                             ds.len(),
                             ds.iter()
-                                .map(|d| d.display_name.as_str())
+                                .map(|d| {
+                                    if read_only_set.contains(&d.id) {
+                                        format!("{}[只读]", d.display_name)
+                                    } else {
+                                        d.display_name.clone()
+                                    }
+                                })
                                 .collect::<Vec<_>>()
                                 .join("、")
                         )
@@ -375,6 +392,7 @@ pub async fn start_mcp_server(
         bound_source: Mutex::new(bound_source.to_string()),
         bound_resource_id: Mutex::new(bound_resource_id),
         bound_resource_ids: Mutex::new(bound_resource_ids),
+        read_only_resource_ids: Mutex::new(read_only_set),
         bound_database,
         token: Mutex::new(token),
         clients: Arc::new(Mutex::new(HashMap::new())),
@@ -598,7 +616,11 @@ pub fn rotate_token(kind: McpKind, token: &str) -> bool {
 /// id 集合，DB 传 profile id 集合。热切换后 tools/list 会按新集合生成 target
 /// 枚举；已建立的客户端会话可能缓存旧 schema，其旧 target 会执行失败并收到
 /// 可用目标清单，模型可自行纠正。服务未运行或非 multi 模式时返回错误。
-pub fn rebind_mcp_multi(kind: McpKind, resource_ids: &[String]) -> AppResult<()> {
+pub fn rebind_mcp_multi(
+    kind: McpKind,
+    resource_ids: &[String],
+    read_only_ids: &[String],
+) -> AppResult<()> {
     let guard = SERVERS.lock();
     match guard.get(&kind) {
         Some(h) => {
@@ -610,6 +632,17 @@ pub fn rebind_mcp_multi(kind: McpKind, resource_ids: &[String]) -> AppResult<()>
                 )));
             }
             *h.shared.bound_resource_ids.lock() = resource_ids.to_vec();
+            let ro_set: HashSet<String> = if kind == McpKind::Db {
+                read_only_ids
+                    .iter()
+                    .filter(|id| resource_ids.contains(id))
+                    .cloned()
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+            let ro_count = ro_set.len();
+            *h.shared.read_only_resource_ids.lock() = ro_set;
             // 移出授权集合的机器：缓存连接立即移出（在途调用结束后才真正断开，
             // 不掐断正在执行的命令）。**仅 SSH**：连接缓存按会话配置 id 归属
             // SSH MCP，DB 的 profile id 与之无关——拿 DB 的 id 集合去 retain 会把
@@ -618,11 +651,16 @@ pub fn rebind_mcp_multi(kind: McpKind, resource_ids: &[String]) -> AppResult<()>
                 conn::retain_only(resource_ids);
             }
             log::info!(
-                "[mcp] {} {}模式热切换：{} 个{}",
+                "[mcp] {} {}模式热切换：{} 个{}{}",
                 kind.label(),
                 multi_mode_label(kind),
                 resource_ids.len(),
-                multi_target_noun(kind)
+                multi_target_noun(kind),
+                if kind == McpKind::Db && ro_count > 0 {
+                    format!("（其中只读 {} 个）", ro_count)
+                } else {
+                    String::new()
+                }
             );
             Ok(())
         }
@@ -666,6 +704,9 @@ struct SharedState {
     /// 为空）。用 Mutex 包裹支持运行中热切换（`mcp_rebind_multi`）；执行时按
     /// target 展示名在其中路由。
     bound_resource_ids: Mutex<Vec<String>>,
+    /// DB + multi 模式下标记为「只读」的 profile id 集合（支持 `mcp_rebind_multi`
+    /// 热切换）：只放行只读 SQL 与 `export_sql`，写语句与 `source_sql` 硬拦截。
+    read_only_resource_ids: Mutex<HashSet<String>>,
     /// 绑定的具体数据库名（仅 kind=Db 的 bound 模式有效）。设置后 exec_sql 只
     /// 针对该库；multi 模式下各连接用自身的默认库（或调用方传的 database 参数）。
     bound_database: Option<String>,
@@ -1355,13 +1396,7 @@ async fn dispatch_request(
                 Vec::new()
             };
             let databases = if shared.kind == McpKind::Db && multi_mode {
-                exec::multi_databases_lenient(
-                    &shared.state,
-                    &shared.bound_resource_ids.lock(),
-                    false,
-                )
-                .map(|(ds, _)| ds)
-                .unwrap_or_default()
+                load_multi_databases(shared).unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -1573,7 +1608,8 @@ where
 ///   确认请求中的参数副本会剔除 password（防明文出现在前端浮层/事件）。
 /// - multi 模式：按 arguments 的 target 在授权集合内路由（SSH / DB）。
 ///
-/// 写操作仍经人工确认；`client_name` 用于确认卡片与日志标注来源客户端。
+/// 写操作在手动 / 白名单 / 自动模式下经人工确认，「完全访问」下自动执行；
+/// `client_name` 用于确认卡片与日志标注来源客户端。
 async fn handle_tool_call(
     shared: &Arc<SharedState>,
     name: &str,
@@ -1663,20 +1699,14 @@ async fn handle_tool_call(
             );
             return tool_text_result(res);
         }
-        // list_databases（多会话模式专用）：同理，返回授权数据库连接清单。
+        // list_databases（多会话模式专用）：同理，返回授权数据库连接清单（含只读标记）。
         if name == "list_databases" {
             if shared.kind != McpKind::Db || shared.resource_mode != "multi" {
                 return tool_text_result(Err(AppError::InvalidInput(
                     "list_databases 仅在多会话模式下可用".into(),
                 )));
             }
-            let databases = exec::multi_databases_lenient(
-                &shared.state,
-                &shared.bound_resource_ids.lock(),
-                false,
-            )
-            .map(|(ds, _)| ds);
-            let res = databases.map(|ds| tools::format_databases(&ds));
+            let res = load_multi_databases(shared).map(|ds| tools::format_databases(&ds));
             log_execution(
                 shared,
                 client_name,
@@ -1752,18 +1782,49 @@ async fn handle_tool_call(
     let exec_detail =
         crate::mcp::exec::truncate_log(&tools::exec_detail_for(name, arguments), 200);
 
+    // 多会话单连接只读守卫（硬拦截，优先级高于所有运行模式——manual / whitelist / auto
+    // / full
+    // 均不可绕过，且拦截在弹窗前，不打扰用户确认必然失败的写请求）。
+    let block_readonly = |reason: String| {
+        append_log(
+            &shared.log_path,
+            &format!(
+                "[{}] {} | [只读拦截] {} | {} | BLOCKED: {}",
+                chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+                name,
+                resource_name,
+                exec_detail,
+                reason,
+            ),
+        );
+        audit_mcp_not_executed(
+            shared,
+            client_name,
+            name,
+            &resource_name,
+            &format!("[只读拦截] {name} | {resource_name} | {reason}"),
+            arguments,
+            crate::audit::approval::BLOCKED,
+        );
+        tool_text_result(Err(AppError::Auth(reason)))
+    };
+    if let Some(reason) = enforce_db_readonly(shared, name, &target, arguments) {
+        return block_readonly(reason);
+    }
+
     // 运行模式判定（与 AI 助手的执行模式语义一致）：
     // - manual：人工确认（默认）；
     // - auto：全部自动执行；
-    // - whitelist：白名单内自动放行（SSH=命令白名单、DB=只读 SQL），其余确认。
+    // - whitelist：白名单内自动放行（SSH=命令白名单、DB=只读 SQL），其余确认；
+    // - full：完全访问，全部自动执行（含下面的文件工具）。
     // 例外：文件工具（upload_file / download_file / bastion_upload_file /
     // bastion_download_file）读写**本机任意路径**（localPath 不设沙箱是功能刚需
-    // ——外部客户端要把本机任意文件上传到 S3/SFTP/目标主机），无论何种模式都
-    // 必须人工确认；确认卡片会展示完整的本地/远端路径与目标，用户可见可控。
+    // ——外部客户端要把本机任意文件上传到 S3/SFTP/目标主机），manual / whitelist /
+    // auto 下必须人工确认；full 模式按用户显式选择放行（风险由用户承担）。
     // DB 的 SQL 文件工具（export_sql / source_sql）同理：一个写本机文件、一个读
-    // 本机文件并执行其中的全部 SQL，同样强制确认。
+    // 本机文件并执行其中的全部 SQL，同样只在 full 模式下自动执行。
     let mode = run_mode_of(shared.kind);
-    let is_file_tool = matches!(
+    let is_local_file_tool = matches!(
         name,
         "upload_file"
             | "download_file"
@@ -1773,11 +1834,19 @@ async fn handle_tool_call(
             | "source_sql"
     );
     let whitelist_hit = mode == "whitelist"
-        && !is_file_tool
+        && !is_local_file_tool
         && tools::is_whitelist_auto(&shared.state, name, arguments);
-    let auto_run = (mode == "auto" || whitelist_hit) && !is_file_tool;
+    let auto_run = match mode.as_str() {
+        "full" => true,
+        "auto" => !is_local_file_tool,
+        _ => whitelist_hit,
+    };
     if auto_run {
-        let tag = if whitelist_hit { "白名单放行" } else { "自动放行" };
+        let tag = match mode.as_str() {
+            "full" => "完全访问放行",
+            "whitelist" if whitelist_hit => "白名单放行",
+            _ => "自动放行",
+        };
         log::info!(
             "[mcp] {} {}，直接执行（目标: {}）",
             shared.kind.label(),
@@ -1802,7 +1871,35 @@ async fn handle_tool_call(
     }
 
     // 人工确认流程（默认路径）。
-    let description = tools::describe_tool(shared.kind, name, arguments, &resource_name);
+    let mut description = tools::describe_tool(shared.kind, name, arguments, &resource_name);
+    let mut dangerous = false;
+    let mut danger_hint: Option<String> = None;
+    // DB MCP `source_sql` 审批前本地预检：把文件大小、语句数、高危语句预览放进
+    // 用户看到的确认弹窗里（绝不在审批前提前把读文件报错返给外部 AI）。
+    if shared.kind == McpKind::Db && name == "source_sql" {
+        let local_path = arguments
+            .get("localPath")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let db_kind = match &target {
+            ResolvedTarget::Bound { resource_id, .. } => {
+                exec::profile_kind_by_id(&shared.state, resource_id)
+            }
+            ResolvedTarget::Direct { .. } => exec::arg_db_kind(arguments),
+            ResolvedTarget::Terminal { .. } => "mysql".to_string(),
+        };
+        if let Ok(precheck) = tokio::task::spawn_blocking(move || {
+            tools::precheck_source_sql(&local_path, &db_kind)
+        })
+        .await
+        {
+            description.push('\n');
+            description.push_str(&precheck.summary);
+            dangerous = precheck.dangerous;
+            danger_hint = precheck.danger_hint;
+        }
+    }
     // client 模式：确认请求的参数副本剔除 password，避免明文密码出现在前端浮层/事件。
     let approval_args = redact_arguments(shared, arguments);
     let approval = ApprovalRequest {
@@ -1813,6 +1910,8 @@ async fn handle_tool_call(
         description,
         client_name: client_name.to_string(),
         resource_name: resource_name.clone(),
+        dangerous,
+        danger_hint,
     };
 
     match shared
@@ -1821,6 +1920,10 @@ async fn handle_tool_call(
         .await
     {
         Ok(true) => {
+            // 执行前复检只读标记：防止审批等待期间用户把该连接切换成了只读。
+            if let Some(reason) = enforce_db_readonly(shared, name, &target, arguments) {
+                return block_readonly(reason);
+            }
             let started = std::time::Instant::now();
             let res = run_target(shared, name, &target, arguments).await;
             let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -2100,6 +2203,69 @@ fn resolve_target(shared: &SharedState, arguments: &Value) -> Result<ResolvedTar
         }
     }
 }
+/// 读取 DB + multi 当前授权连接清单，并按 `read_only_resource_ids` 标注只读标记。
+fn load_multi_databases(shared: &SharedState) -> AppResult<Vec<exec::MultiDatabase>> {
+    let ids = shared.bound_resource_ids.lock().clone();
+    let ro = shared.read_only_resource_ids.lock().clone();
+    let (mut ds, _) = exec::multi_databases_lenient(&shared.state, &ids, false)?;
+    for d in &mut ds {
+        d.read_only = ro.contains(&d.id);
+    }
+    Ok(ds)
+}
+
+/// 纯函数：目标数据库标记为只读时，判定本次工具调用是否越权。返回 `Some(原因)` 即拦截。
+///
+/// - `source_sql`：始终拒绝（SQL 文件用于导入/变更，且无法保证无副作用）；
+/// - `exec_sql`：按方言切分后逐条检查只读性（防 `SELECT 1; DROP TABLE t` 绕过）；
+/// - `export_sql`：只读查询 + 写本地文件（引擎内部另做只读与单语句校验），放行。
+fn check_db_readonly_violation(
+    tool_name: &str,
+    resource_name: &str,
+    db_kind: &str,
+    arguments: &Value,
+) -> Option<String> {
+    match tool_name {
+        "source_sql" => Some(format!(
+            "目标数据库连接「{resource_name}」已标记为只读，不允许执行 SQL 文件（source_sql）。\
+             如需写入请先在 X-Term 的 MCP 页面取消该连接的只读保护"
+        )),
+        "exec_sql" => {
+            let sql = arguments.get("sql").and_then(Value::as_str).unwrap_or("");
+            crate::database::sqlfile::sql_readonly_violation(sql, db_kind).map(|reason| {
+                format!(
+                    "目标数据库连接「{resource_name}」已标记为只读，已拦截写入操作：{reason}"
+                )
+            })
+        }
+        _ => None,
+    }
+}
+
+/// DB + multi 单连接只读守卫：目标连接在 `read_only_resource_ids` 内且操作越权时返回拒绝原因。
+fn enforce_db_readonly(
+    shared: &SharedState,
+    tool_name: &str,
+    target: &ResolvedTarget,
+    arguments: &Value,
+) -> Option<String> {
+    if shared.kind != McpKind::Db || shared.resource_mode != "multi" {
+        return None;
+    }
+    let ResolvedTarget::Bound {
+        resource_id,
+        display,
+    } = target
+    else {
+        return None;
+    };
+    if !shared.read_only_resource_ids.lock().contains(resource_id) {
+        return None;
+    }
+    let db_kind = exec::profile_kind_by_id(&shared.state, resource_id);
+    check_db_readonly_violation(tool_name, display, &db_kind, arguments)
+}
+
 /// 按已解析的目标执行工具：按 kind 路由到对应的子分派函数。
 ///
 /// - [`run_ssh_tool`]：exec_ssh / 文件三件套（bound/terminal/multi/client 四模式）
@@ -2404,13 +2570,14 @@ async fn run_db_tool(
                 }
             }
         }
-        // SQL 文件导出 / 执行：与文件传输工具一样任何模式都强制确认（见
-        // handle_tool_call 的 is_file_tool），这里只管执行。
+        // SQL 文件导出 / 执行：与文件传输工具一样默认强制确认（full 完全访问
+        // 模式除外，见 handle_tool_call 的 is_local_file_tool），这里只管执行。
         "export_sql" => {
             let local_path = exec::arg_local_path(arguments)?;
             let spec = exec::arg_export_spec(arguments);
+            let all_tables = exec::arg_all_tables(arguments);
             let source = db_source(shared, target, arguments)?;
-            exec::export_sql(&shared.state, &source, &spec, &local_path).await
+            exec::export_sql(&shared.state, &source, &spec, all_tables, &local_path).await
         }
         "source_sql" => {
             let local_path = exec::arg_local_path(arguments)?;
@@ -2573,7 +2740,7 @@ fn kind_key(kind: &McpKind) -> &'static str {
 /// 记录一次工具执行到日志，并写入审计。
 ///
 /// 执行日志文件可以关（`enableLog`），审计不受影响、只受设置里的分类开关控制。
-/// `approval`：`manual`（人工确认后执行）| `auto`（自动 / 白名单放行 / 只读工具）。
+/// `approval`：`manual`（人工确认后执行）| `auto`（自动 / 白名单 / 完全访问放行 / 只读工具）。
 /// `arguments` 会经 [`redact_arguments`] 去掉密码后再进审计。
 #[allow(clippy::too_many_arguments)]
 fn log_execution(
@@ -2853,5 +3020,31 @@ mod tests {
         assert_eq!(resolve_resource_mode(McpKind::Db, "client"), "client");
         assert_eq!(resolve_resource_mode(McpKind::Db, "nonsense"), "bound");
         assert_eq!(resolve_resource_mode(McpKind::Db, "bound"), "bound");
+    }
+
+    /// 多会话单连接只读守卫：放行只读 exec_sql 与 export_sql，硬拦截写语句、
+    /// 多语句夹带写操作与 source_sql。
+    #[test]
+    fn multi_db_readonly_guard_blocks_writes_and_source_sql() {
+        let sel = json!({ "sql": "SELECT id, name FROM users LIMIT 10" });
+        assert!(check_db_readonly_violation("exec_sql", "生产库", "mysql", &sel).is_none());
+        let exp = json!({ "table": "users", "localPath": "/tmp/u.sql" });
+        assert!(check_db_readonly_violation("export_sql", "生产库", "mysql", &exp).is_none());
+
+        // 写 SQL（单语句与多语句拼接）均拦截
+        let upd = json!({ "sql": "UPDATE users SET active = 0 WHERE id = 1" });
+        let err = check_db_readonly_violation("exec_sql", "生产库", "mysql", &upd).unwrap();
+        assert!(err.contains("生产库") && err.contains("只读"), "{err}");
+
+        let multi = json!({ "sql": "SELECT 1; DROP TABLE users;" });
+        assert!(
+            check_db_readonly_violation("exec_sql", "生产库", "postgres", &multi).is_some(),
+            "多语句里夹带 DROP 必须拦截"
+        );
+
+        // source_sql 一律拦截
+        let src = json!({ "localPath": "/tmp/init.sql" });
+        let err = check_db_readonly_violation("source_sql", "生产库", "mysql", &src).unwrap();
+        assert!(err.contains("source_sql") && err.contains("只读"), "{err}");
     }
 }

@@ -337,8 +337,10 @@ impl DbConnHandle {
             _ => {
                 let sql = match self {
                     Self::MySql(_) => "SHOW DATABASES",
-                    Self::Postgres(_) => "SELECT datname FROM pg_database \
-                                          WHERE datallowconn AND NOT datistemplate ORDER BY 1",
+                    Self::Postgres(_) => {
+                        "SELECT datname FROM pg_database \
+                                          WHERE datallowconn AND NOT datistemplate ORDER BY 1"
+                    }
                     Self::Sqlite(_) => unreachable!(),
                 };
                 let qr = self.execute(sql, 1_000).await?;
@@ -395,13 +397,74 @@ impl DbConnHandle {
         }
     }
 
-    /// 获取建表 DDL（AI 拖表附加表结构上下文）。
-    ///
-    /// MySQL `SHOW CREATE TABLE`；PG 无对应语句，按 pg_catalog 生成近似
-    /// DDL（列定义 + 主键，不含索引/外键/注释）；SQLite 读 sqlite_master 原文。
-    pub async fn table_ddl(&self, database: Option<&str>, table: &str) -> AppResult<String> {
+    /// 列出视图（含 PG 物化视图）：供多表「仅数据」导出自动跳过视图，避免生成
+    /// `INSERT INTO <视图>`。
+    pub(crate) async fn list_views(&self, database: Option<&str>) -> AppResult<Vec<String>> {
         match self {
-            Self::Sqlite(c) => c.table_ddl(table).await,
+            Self::MySql(_) => {
+                let sql = match database {
+                    Some(db) => {
+                        mysql::validate_database_identifier(db)?;
+                        format!(
+                            "SELECT TABLE_NAME FROM information_schema.VIEWS \
+                             WHERE TABLE_SCHEMA = '{}' ORDER BY 1",
+                            db.replace('\'', "''")
+                        )
+                    }
+                    None => "SELECT TABLE_NAME FROM information_schema.VIEWS \
+                             WHERE TABLE_SCHEMA = DATABASE() ORDER BY 1"
+                        .into(),
+                };
+                let qr = self.execute(&sql, 10_000).await?;
+                Ok(qr.rows.into_iter().filter_map(|mut r| r.pop()).collect())
+            }
+            Self::Postgres(_) => {
+                let _ = database; // PG 的连接本身绑定单个库。
+                let sql = "SELECT table_schema || '.' || table_name \
+                           FROM information_schema.views \
+                           WHERE table_schema NOT IN ('pg_catalog', 'information_schema') \
+                           UNION \
+                           SELECT schemaname || '.' || matviewname \
+                           FROM pg_matviews \
+                           WHERE schemaname NOT IN ('pg_catalog', 'information_schema') \
+                           ORDER BY 1";
+                let qr = self.execute(sql, 10_000).await?;
+                Ok(qr.rows.into_iter().filter_map(|mut r| r.pop()).collect())
+            }
+            Self::Sqlite(_) => {
+                let qr = self
+                    .execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'view' ORDER BY name",
+                        10_000,
+                    )
+                    .await?;
+                Ok(qr.rows.into_iter().filter_map(|mut r| r.pop()).collect())
+            }
+        }
+    }
+
+    /// 获取建表 DDL（控制台表结构展示与 AI 拖表上下文）。
+    ///
+    /// MySQL `SHOW CREATE TABLE`；PG 按 pg_catalog 生成完整 DDL（列定义、序列默认值、
+    /// 主键 / UNIQUE / CHECK / EXCLUDE / 外键约束、索引与表/列注释）；SQLite 读
+    /// sqlite_master 原文。
+    pub async fn table_ddl(&self, database: Option<&str>, table: &str) -> AppResult<String> {
+        Ok(self.table_ddl_parts(database, table).await?.full_ddl())
+    }
+
+    /// 获取建表 DDL 及导出时要一并处理的附属对象（见 [`DdlParts`]）。[`Self::table_ddl`]
+    /// 返回拼接后的完整 DDL；SQL 文件导出（[`crate::database::sqlfile`]）会按阶段写出：
+    /// 序列在建表前、数据之后拨序列并建索引/注释、多表数据全部导完后统一加外键。
+    pub(crate) async fn table_ddl_parts(
+        &self,
+        database: Option<&str>,
+        table: &str,
+    ) -> AppResult<DdlParts> {
+        match self {
+            Self::Sqlite(c) => Ok(DdlParts {
+                ddl: c.table_ddl(table).await?,
+                ..DdlParts::default()
+            }),
             Self::MySql(_) => {
                 // 严格的标识符白名单校验（与旧 db_show_create_table 一致）。
                 let ident_ok = |s: &str| {
@@ -424,9 +487,15 @@ impl DbConnHandle {
                 let sql = format!("SHOW CREATE TABLE {qualified}");
                 let qr = self.execute(&sql, 1).await?;
                 if qr.rows.is_empty() || qr.rows[0].len() < 2 {
-                    return Ok(format!("-- 无法获取 {qualified} 的建表语句"));
+                    return Ok(DdlParts {
+                        ddl: format!("-- 无法获取 {qualified} 的建表语句"),
+                        ..DdlParts::default()
+                    });
                 }
-                Ok(qr.rows[0][1].clone())
+                Ok(DdlParts {
+                    ddl: qr.rows[0][1].clone(),
+                    ..DdlParts::default()
+                })
             }
             Self::Postgres(_) => {
                 let (schema_sql, table_lit) = pg_split_qualified(table)?;
@@ -434,60 +503,6 @@ impl DbConnHandle {
                 // schema_sql 里的 table_schema 列只存在于 information_schema，
                 // pg_catalog 侧需改用 pg_namespace.nspname 等价限定。
                 let ns_sql = schema_sql.replace("table_schema", "n.nspname");
-                // 列定义（format_type 带长度，如 varchar(255)）。
-                let col_sql = format!(
-                    "SELECT a.attname, format_type(a.atttypid, a.atttypmod) AS typ, \
-                     a.attnotnull, pg_get_expr(ad.adbin, ad.adrelid) AS dflt \
-                     FROM pg_attribute a \
-                     LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum \
-                     WHERE a.attrelid = ( \
-                          SELECT c.oid FROM pg_class c \
-                          JOIN pg_namespace n ON n.oid = c.relnamespace \
-                          WHERE lower(c.relname) = lower('{table_lit}'){ns_sql} \
-                          LIMIT 1) \
-                       AND a.attnum > 0 AND NOT a.attisdropped \
-                     ORDER BY a.attnum"
-                );
-                // 主键列（按键内顺序）。
-                let pk_sql = format!(
-                    "SELECT kcu.column_name \
-                     FROM information_schema.table_constraints tc \
-                     JOIN information_schema.key_column_usage kcu \
-                       ON tc.constraint_name = kcu.constraint_name \
-                      AND tc.table_schema = kcu.table_schema \
-                     WHERE tc.constraint_type = 'PRIMARY KEY' \
-                       AND lower(tc.table_name) = lower('{table_lit}'){schema_sql} \
-                     ORDER BY kcu.ordinal_position"
-                );
-                let cols = self.execute(&col_sql, 1000).await?;
-                if cols.rows.is_empty() {
-                    return Ok(format!("-- 无法获取 {table_lit} 的建表语句（表不存在）"));
-                }
-                let pks = self.execute(&pk_sql, 100).await?;
-                let mut lines: Vec<String> = Vec::with_capacity(cols.rows.len() + 1);
-                for r in &cols.rows {
-                    // r = [列名, 类型, notnull("t"/"f"), 默认值(可能空)]。
-                    let name = r.first().cloned().unwrap_or_default();
-                    let typ = r.get(1).cloned().unwrap_or_default();
-                    let not_null = r.get(2).map(|v| v == "t").unwrap_or(false);
-                    let dflt = r.get(3).cloned().unwrap_or_default();
-                    let mut line = format!("  {} {}", quote_pg_ident(&name), typ);
-                    if not_null {
-                        line.push_str(" NOT NULL");
-                    }
-                    if !dflt.is_empty() {
-                        line.push_str(&format!(" DEFAULT {dflt}"));
-                    }
-                    lines.push(line);
-                }
-                if !pks.rows.is_empty() {
-                    let cols_txt: Vec<String> = pks
-                        .rows
-                        .iter()
-                        .map(|r| quote_pg_ident(r.first().map(String::as_str).unwrap_or("")))
-                        .collect();
-                    lines.push(format!("  PRIMARY KEY ({})", cols_txt.join(", ")));
-                }
                 // 限定名（schema.table）必须**分段引用**：整体包进一对双引号会被当成
                 // 当前 schema 下一张叫 "schema.table" 的表（控制台的 PG 表节点就是
                 // 限定名形式）。
@@ -496,13 +511,438 @@ impl DbConnHandle {
                     .map(quote_pg_ident)
                     .collect::<Vec<_>>()
                     .join(".");
-                Ok(format!(
-                    "CREATE TABLE {} (\n{}\n);\n-- 由 pg_catalog 生成，不含索引/外键/注释",
-                    table_sql,
-                    lines.join(",\n")
-                ))
+                // 一次拿到对象 OID、真实 schema/表名、类型与视图定义：后续所有 catalog 查询
+                // 直接按 OID 过滤，既快又不会因同名表跨 schema 或入参大小写不同匹配错对象。
+                // relkind / attidentity 是 PG 内部的单字节 "char" 类型，必须 ::text 转文本。
+                let kind_sql = format!(
+                    "SELECT c.oid::text, n.nspname, c.relname, c.relkind::text, \
+                            CASE WHEN c.relkind IN ('v', 'm') \
+                                 THEN pg_get_viewdef(c.oid, true) ELSE NULL END AS viewdef \
+                     FROM pg_class c \
+                     JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE lower(c.relname) = lower('{table_lit}'){ns_sql} \
+                     LIMIT 1"
+                );
+                let kinds_q = self.execute(&kind_sql, 1).await?;
+                let (oid, real_schema, real_name, relkind, viewdef) = match kinds_q.rows.first() {
+                    Some(r) => (
+                        r.first().cloned().unwrap_or_default(),
+                        r.get(1).cloned().unwrap_or_default(),
+                        r.get(2).cloned().unwrap_or_default(),
+                        r.get(3).cloned().unwrap_or_default(),
+                        r.get(4).cloned().unwrap_or_default(),
+                    ),
+                    None => {
+                        return Ok(DdlParts {
+                            ddl: format!("-- 无法获取 {table_lit} 的建表语句（对象不存在）"),
+                            ..DdlParts::default()
+                        });
+                    }
+                };
+                if oid.is_empty() || !oid.bytes().all(|b| b.is_ascii_digit()) {
+                    return Ok(DdlParts {
+                        ddl: format!("-- 无法获取 {table_lit} 的建表语句（对象 OID 无效）"),
+                        ..DdlParts::default()
+                    });
+                }
+                // 按数据库里的真实大小写重构 table_sql（与 pg_get_indexdef 等保持完全一致）：
+                // 调用方带 schema 前缀时保留真实 schema，未带时用真实表名。
+                let table_sql = if table.contains('.') && !real_schema.is_empty() {
+                    format!(
+                        "{}.{}",
+                        quote_pg_ident(&real_schema),
+                        quote_pg_ident(&real_name)
+                    )
+                } else if !real_name.is_empty() {
+                    quote_pg_ident(&real_name)
+                } else {
+                    table_sql
+                };
+
+                // 独立索引（排除无效索引及主键 / UNIQUE / EXCLUDE 约束自带的底层索引，
+                // 否则重建时会报索引重名或失败）与表/列注释：普通表、分区表、物化视图都复用。
+                let fetch_indexes = |oid: &str| {
+                    format!(
+                        "SELECT pg_get_indexdef(i.indexrelid) \
+                         FROM pg_index i \
+                         LEFT JOIN pg_constraint con \
+                           ON con.conindid = i.indexrelid AND con.conrelid = i.indrelid \
+                         WHERE i.indrelid = {oid} \
+                           AND i.indisvalid \
+                           AND NOT i.indisprimary \
+                           AND con.oid IS NULL \
+                         ORDER BY i.indexrelid"
+                    )
+                };
+                let fetch_obj_comment = |oid: &str| {
+                    format!(
+                        "SELECT d.description \
+                         FROM pg_description d \
+                         WHERE d.objoid = {oid} \
+                           AND d.objsubid = 0 \
+                           AND d.classoid = 'pg_class'::regclass \
+                         LIMIT 1"
+                    )
+                };
+                let fetch_col_comments = |oid: &str| {
+                    format!(
+                        "SELECT a.attname, d.description \
+                         FROM pg_attribute a \
+                         JOIN pg_description d \
+                           ON d.objoid = a.attrelid \
+                          AND d.objsubid = a.attnum \
+                          AND d.classoid = 'pg_class'::regclass \
+                         WHERE a.attrelid = {oid} \
+                           AND a.attnum > 0 AND NOT a.attisdropped \
+                         ORDER BY a.attnum"
+                    )
+                };
+
+                if relkind == "v" || relkind == "m" {
+                    let kw = if relkind == "m" {
+                        "MATERIALIZED VIEW"
+                    } else {
+                        "VIEW"
+                    };
+                    let mut post_ddl = Vec::new();
+                    if relkind == "m" {
+                        let idxs = self.execute(&fetch_indexes(&oid), 1000).await?;
+                        for r in &idxs.rows {
+                            if let Some(def) = r.first().map(|s| s.trim()).filter(|s| !s.is_empty())
+                            {
+                                post_ddl.push(ensure_semicolon(def));
+                            }
+                        }
+                    }
+                    let obj_c = self.execute(&fetch_obj_comment(&oid), 1).await?;
+                    if let Some(desc) = obj_c.rows.first().and_then(|r| r.first()) {
+                        post_ddl.push(format!(
+                            "COMMENT ON {kw} {table_sql} IS {};",
+                            pg_quote_literal(desc)
+                        ));
+                    }
+                    let col_c = self.execute(&fetch_col_comments(&oid), 1000).await?;
+                    for r in &col_c.rows {
+                        let col = r.first().map(String::as_str).unwrap_or("");
+                        let desc = r.get(1).map(String::as_str).unwrap_or("");
+                        if !col.is_empty() {
+                            post_ddl.push(format!(
+                                "COMMENT ON COLUMN {table_sql}.{} IS {};",
+                                quote_pg_ident(col),
+                                pg_quote_literal(desc)
+                            ));
+                        }
+                    }
+                    return Ok(DdlParts {
+                        ddl: format!("CREATE {kw} {table_sql} AS\n{viewdef}"),
+                        sequences: Vec::new(),
+                        post_ddl,
+                        foreign_keys: Vec::new(),
+                        footer_note: None,
+                    });
+                }
+                // r = 普通表，p = 分区表，u = 不日志表：按列结构生成。
+                if !matches!(relkind.as_str(), "r" | "p" | "u") {
+                    return Ok(DdlParts {
+                        ddl: format!(
+                            "-- 不支持导出 {table_lit} 的结构（对象类型为 `{relkind}`：\
+                             外部表 / 序列 / 索引等没有可导出的建表语句，请用数据库自带工具）"
+                        ),
+                        ..DdlParts::default()
+                    });
+                }
+
+                // 列定义（format_type 带长度，如 varchar(255)）。attidentity：自增列
+                // （'a' = GENERATED ALWAYS / 'b' = BY DEFAULT），它们没有 pg_attrdef 行。
+                let col_sql = format!(
+                    "SELECT a.attname, format_type(a.atttypid, a.atttypmod) AS typ, \
+                     a.attnotnull, pg_get_expr(ad.adbin, ad.adrelid) AS dflt, a.attidentity::text \
+                     FROM pg_attribute a \
+                     LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum \
+                     WHERE a.attrelid = {oid} \
+                       AND a.attnum > 0 AND NOT a.attisdropped \
+                     ORDER BY a.attnum"
+                );
+                let cols = self.execute(&col_sql, 1000).await?;
+                if cols.rows.is_empty() {
+                    return Ok(DdlParts {
+                        ddl: format!("-- 无法获取 {table_lit} 的建表语句（表不存在）"),
+                        ..DdlParts::default()
+                    });
+                }
+
+                // 约束：PRIMARY KEY / UNIQUE / CHECK / EXCLUDE 写进 CREATE TABLE 内部；
+                // FOREIGN KEY 单独收集到 foreign_keys（导出时在所有表的数据导入后统一添加，
+                // 避免自引用与多表循环外键依赖冲突）。
+                let con_sql = format!(
+                    "SELECT conname, contype::text, pg_get_constraintdef(oid, true) \
+                     FROM pg_constraint \
+                     WHERE conrelid = {oid} \
+                       AND contype IN ('p', 'u', 'c', 'f', 'x') \
+                     ORDER BY CASE contype::text \
+                                WHEN 'p' THEN 1 \
+                                WHEN 'u' THEN 2 \
+                                WHEN 'c' THEN 3 \
+                                WHEN 'x' THEN 4 \
+                                ELSE 5 \
+                              END, \
+                              conname"
+                );
+                let cons = self.execute(&con_sql, 1000).await?;
+
+                let mut lines: Vec<String> = Vec::with_capacity(cols.rows.len() + cons.rows.len());
+                // 列默认值引用的序列（serial 列几乎必有）：导出时要 CREATE SEQUENCE，
+                // 并在数据导入后把计数器拨到最大值之后，否则导入报序列不存在 /
+                // 之后插入主键冲突。
+                let mut sequences: Vec<DdlSequence> = Vec::new();
+                for r in &cols.rows {
+                    // r = [列名, 类型, notnull("true"/"false"), 默认值(可能空), attidentity]。
+                    // postgres.rs::cell_to_string 把 BOOL 解码为 "true"/"false"（不是 psql 的
+                    // "t"/"f"），此前只判 == "t" 导致所有 PG 表的 NOT NULL 约束全部丢失
+                    // （2026-12 真实 PG 17 实测发现）。
+                    let name = r.first().cloned().unwrap_or_default();
+                    let typ = r.get(1).cloned().unwrap_or_default();
+                    let not_null = matches!(r.get(2).map(String::as_str), Some("t" | "true"));
+                    let dflt = r.get(3).cloned().unwrap_or_default();
+                    let identity = matches!(r.get(4).map(String::as_str), Some("a" | "b"));
+                    let mut line = format!("  {} {}", quote_pg_ident(&name), typ);
+                    if identity {
+                        // 自增列统一按 BY DEFAULT 重建：GENERATED ALWAYS 会让导出文件里
+                        // 带显式 id 的 INSERT 失败。自增列隐含 NOT NULL，不能再写。
+                        line.push_str(" GENERATED BY DEFAULT AS IDENTITY");
+                    } else {
+                        if not_null {
+                            line.push_str(" NOT NULL");
+                        }
+                        if !dflt.is_empty() {
+                            line.push_str(&format!(" DEFAULT {dflt}"));
+                            if let Some(name_sql) = pg_default_sequence(&dflt) {
+                                match sequences.iter_mut().find(|s| s.name_sql == name_sql) {
+                                    Some(seq) => seq.columns.push(quote_pg_ident(&name)),
+                                    None => sequences.push(DdlSequence {
+                                        name_sql,
+                                        columns: vec![quote_pg_ident(&name)],
+                                        create: true,
+                                    }),
+                                }
+                            }
+                        }
+                    }
+                    lines.push(line);
+                }
+                // 自增列（IDENTITY）的隐式序列：目标库里随建表语句自动创建，文件里
+                // 不能再 CREATE（会与建表语句冲突）；但数据导入后同样要拨计数器，
+                // 否则导入的显式 id 之后的第一次自动编号会撞主键。
+                let ident_sql = format!(
+                    "SELECT a.attname, \
+                            pg_get_serial_sequence(format('%I.%I', n.nspname, c.relname), a.attname) \
+                     FROM pg_attribute a \
+                     JOIN pg_class c ON c.oid = a.attrelid \
+                     JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE a.attrelid = {oid} \
+                       AND a.attnum > 0 AND NOT a.attisdropped AND a.attidentity IN ('a', 'b')"
+                );
+                let idents = self.execute(&ident_sql, 1000).await?;
+                for r in &idents.rows {
+                    let (col, seq) = (
+                        r.first().cloned().unwrap_or_default(),
+                        r.get(1).cloned().unwrap_or_default(),
+                    );
+                    if col.is_empty() || seq.is_empty() {
+                        continue;
+                    }
+                    let name_sql = pg_quote_qualified(&seq);
+                    if !sequences.iter().any(|s| s.name_sql == name_sql) {
+                        sequences.push(DdlSequence {
+                            name_sql,
+                            columns: vec![quote_pg_ident(&col)],
+                            create: false,
+                        });
+                    }
+                }
+
+                let mut foreign_keys: Vec<DdlForeignKey> = Vec::new();
+                for r in &cons.rows {
+                    let conname = r.first().map(String::as_str).unwrap_or("");
+                    let contype = r.get(1).map(String::as_str).unwrap_or("");
+                    let def = r.get(2).map(String::as_str).unwrap_or("").trim();
+                    if conname.is_empty() || def.is_empty() {
+                        continue;
+                    }
+                    let con_sql_ident = quote_pg_ident(conname);
+                    if contype == "f" {
+                        foreign_keys.push(DdlForeignKey {
+                            table_sql: table_sql.clone(),
+                            constraint_sql: con_sql_ident.clone(),
+                            add_sql: format!(
+                                "ALTER TABLE {table_sql} ADD CONSTRAINT {con_sql_ident} {def};"
+                            ),
+                        });
+                    } else {
+                        lines.push(format!("  CONSTRAINT {con_sql_ident} {def}"));
+                    }
+                }
+
+                // 独立索引 + 表/列注释：放进 post_ddl（仅结构紧跟建表语句，含数据时放在数据导入后）。
+                let mut post_ddl: Vec<String> = Vec::new();
+                let idxs = self.execute(&fetch_indexes(&oid), 1000).await?;
+                for r in &idxs.rows {
+                    if let Some(def) = r.first().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                        post_ddl.push(ensure_semicolon(def));
+                    }
+                }
+                let obj_c = self.execute(&fetch_obj_comment(&oid), 1).await?;
+                if let Some(desc) = obj_c.rows.first().and_then(|r| r.first()) {
+                    post_ddl.push(format!(
+                        "COMMENT ON TABLE {table_sql} IS {};",
+                        pg_quote_literal(desc)
+                    ));
+                }
+                let col_c = self.execute(&fetch_col_comments(&oid), 1000).await?;
+                for r in &col_c.rows {
+                    let col = r.first().map(String::as_str).unwrap_or("");
+                    let desc = r.get(1).map(String::as_str).unwrap_or("");
+                    if !col.is_empty() {
+                        post_ddl.push(format!(
+                            "COMMENT ON COLUMN {table_sql}.{} IS {};",
+                            quote_pg_ident(col),
+                            pg_quote_literal(desc)
+                        ));
+                    }
+                }
+
+                Ok(DdlParts {
+                    ddl: format!("CREATE TABLE {} (\n{}\n);", table_sql, lines.join(",\n")),
+                    sequences,
+                    post_ddl,
+                    foreign_keys,
+                    footer_note: Some(
+                        "-- 由 pg_catalog 生成（含约束/索引/外键/注释，不含触发器与权限）",
+                    ),
+                })
             }
         }
+    }
+}
+
+/// 建表语句及导出时要一并处理的附属对象（见 [`DbConnHandle::table_ddl_parts`]）。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DdlParts {
+    /// 建表主体语句（`CREATE TABLE` / `CREATE [MATERIALIZED] VIEW`）。
+    pub ddl: String,
+    /// 列默认值或自增列引用的序列（只有 PostgreSQL 会非空）。
+    pub sequences: Vec<DdlSequence>,
+    /// 建表（或数据导入）后附加的独立语句（PG：独立索引、表/列注释；每条已含分号）。
+    pub post_ddl: Vec<String>,
+    /// 外键约束（PG：导出时放在所有表的数据导入之后统一添加，避免跨表 / 自引用依赖报错）。
+    pub foreign_keys: Vec<DdlForeignKey>,
+    /// 仅用于「查看表结构」展示的尾部说明注释（导出 SQL 文件时不附带）。
+    pub footer_note: Option<&'static str>,
+}
+
+impl DdlParts {
+    /// 拼出用于展示 / AI 上下文的完整 DDL（主体 + 索引与注释 + 外键 + 尾部说明）。
+    pub fn full_ddl(&self) -> String {
+        let mut out = self.ddl.trim_end().to_string();
+        if !self.post_ddl.is_empty() {
+            out.push('\n');
+            for stmt in &self.post_ddl {
+                out.push('\n');
+                out.push_str(stmt);
+            }
+        }
+        if !self.foreign_keys.is_empty() {
+            out.push('\n');
+            for fk in &self.foreign_keys {
+                out.push('\n');
+                out.push_str(&fk.add_sql);
+            }
+        }
+        if let Some(note) = self.footer_note {
+            out.push('\n');
+            out.push_str(note);
+        }
+        out
+    }
+}
+
+/// PostgreSQL 外键约束（导出时延后添加；多表 DROP 时可提前用 `ALTER TABLE IF EXISTS … DROP CONSTRAINT IF EXISTS …` 解绑）。
+#[derive(Debug, Clone)]
+pub(crate) struct DdlForeignKey {
+    /// 外键所在表（已引用）。
+    pub table_sql: String,
+    /// 约束名（已引用）。
+    pub constraint_sql: String,
+    /// 完整 `ALTER TABLE … ADD CONSTRAINT … FOREIGN KEY …;` 语句。
+    pub add_sql: String,
+}
+
+impl DdlForeignKey {
+    /// 安全解绑语句（目标库表或约束不存在时静默跳过，不会级联删无关对象）。
+    pub fn drop_if_exists_sql(&self) -> String {
+        format!(
+            "ALTER TABLE IF EXISTS {} DROP CONSTRAINT IF EXISTS {};",
+            self.table_sql, self.constraint_sql
+        )
+    }
+}
+
+/// 确保单条 SQL 结尾带分号。
+fn ensure_semicolon(sql: &str) -> String {
+    let t = sql.trim_end();
+    if t.ends_with(';') {
+        t.to_string()
+    } else {
+        format!("{t};")
+    }
+}
+
+/// PostgreSQL 标准字符串字面量（单引号加倍；配合 `standard_conforming_strings = on`）。
+fn pg_quote_literal(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// PostgreSQL 列默认值里引用的序列（`DEFAULT nextval('seq'::regclass)`）。
+#[derive(Debug, Clone)]
+pub(crate) struct DdlSequence {
+    /// 序列名，已规范化为 SQL 引用形式：不带 schema 的小写名加双引号（`"t_id_seq"`），
+    /// 带 schema 的分段引用（`"s"."seq"`），原名里本就带引号的保持原样。
+    pub name_sql: String,
+    /// 本表里使用它的列（已引用），用来在数据导入后把序列拨到最大值之后。
+    pub columns: Vec<String>,
+    /// 导出文件里要不要显式 `CREATE SEQUENCE IF NOT EXISTS`：列默认值引用的序列
+    /// 要（true）；自增列的隐式序列随建表语句创建，不要（false）。
+    pub create: bool,
+}
+
+/// 从 PG 列默认值表达式里取出 `nextval('…'::regclass)` 引用的序列名（引用形式）。
+///
+/// 表达式文本来自 `pg_get_expr`：regclass 字面量不带引号时名字已折叠成小写，带引号
+/// 或带 schema 时原样保留（`'"Mixed"'`、`'public.t_id_seq'`）。非 nextval 默认值
+/// 返回 `None`。
+fn pg_default_sequence(expr: &str) -> Option<String> {
+    let marker = "nextval('";
+    let start = expr.to_ascii_lowercase().find(marker)? + marker.len();
+    let rest = expr.get(start..)?;
+    let end = rest.find('\'')?;
+    let raw = rest.get(..end)?;
+    if raw.is_empty() {
+        return None;
+    }
+    Some(pg_quote_qualified(raw))
+}
+
+/// 把 `pg_get_expr` / `pg_get_serial_sequence` 给出的对象名规范化为 SQL 引用形式：
+/// 原名里带引号（`public."Mixed"`）的保持原样；否则各段折叠为小写后分别加双引号
+/// （`kinds_id_seq` → `"kinds_id_seq"`，`public.kinds_id_seq` → `"public"."kinds_id_seq"`）。
+fn pg_quote_qualified(raw: &str) -> String {
+    if raw.contains('"') {
+        raw.to_string()
+    } else {
+        raw.split('.')
+            .map(quote_pg_ident)
+            .collect::<Vec<_>>()
+            .join(".")
     }
 }
 
@@ -712,4 +1152,64 @@ pub(crate) fn url_encode_component(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ensure_semicolon, pg_default_sequence, pg_quote_literal, DdlForeignKey, DdlParts};
+
+    /// 从 PG 列默认值里取 nextval 引用的序列名：不带引号的名字折叠成小写并加引号；
+    /// 带引号 / 带 schema 的原样分段引用；非 nextval 的默认值不处理。
+    #[test]
+    fn pg_default_sequence_extracts_regclass_literal() {
+        assert_eq!(
+            pg_default_sequence("nextval('kinds_id_seq'::regclass)").as_deref(),
+            Some("\"kinds_id_seq\"")
+        );
+        assert_eq!(
+            pg_default_sequence("nextval('public.kinds_id_seq'::regclass)").as_deref(),
+            Some("\"public\".\"kinds_id_seq\"")
+        );
+        // pg_get_expr 对需要引号的名字输出 '"MixedSeq"'::regclass，保持原样。
+        assert_eq!(
+            pg_default_sequence("NEXTVAL('\"MixedSeq\"'::regclass)").as_deref(),
+            Some("\"MixedSeq\"")
+        );
+        assert_eq!(pg_default_sequence("'now'::text::timestamp"), None);
+        assert_eq!(pg_default_sequence("NULL"), None);
+    }
+
+    /// PG 完整 DDL 拼接：主体 + 索引与注释 + 外键 + 尾部说明；外键安全解绑语句不带 CASCADE。
+    #[test]
+    fn ddl_parts_full_ddl_and_fk_drop() {
+        assert_eq!(pg_quote_literal("a'b\\c"), "'a''b\\c'");
+        assert_eq!(ensure_semicolon("CREATE INDEX i ON t (a)"), "CREATE INDEX i ON t (a);");
+        assert_eq!(ensure_semicolon("CREATE INDEX i ON t (a); "), "CREATE INDEX i ON t (a);");
+
+        let fk = DdlForeignKey {
+            table_sql: "\"public\".\"orders\"".into(),
+            constraint_sql: "\"orders_uid_fkey\"".into(),
+            add_sql: "ALTER TABLE \"public\".\"orders\" ADD CONSTRAINT \"orders_uid_fkey\" FOREIGN KEY (uid) REFERENCES users(id);".into(),
+        };
+        assert_eq!(
+            fk.drop_if_exists_sql(),
+            "ALTER TABLE IF EXISTS \"public\".\"orders\" DROP CONSTRAINT IF EXISTS \"orders_uid_fkey\";"
+        );
+        let parts = DdlParts {
+            ddl: "CREATE TABLE \"public\".\"orders\" (\n  \"id\" integer\n);".into(),
+            sequences: Vec::new(),
+            post_ddl: vec![
+                "CREATE INDEX idx_orders_uid ON public.orders USING btree (uid);".into(),
+                "COMMENT ON TABLE \"public\".\"orders\" IS '订单表';".into(),
+            ],
+            foreign_keys: vec![fk],
+            footer_note: Some("-- 说明"),
+        };
+        let full = parts.full_ddl();
+        assert!(full.contains("CREATE TABLE \"public\".\"orders\""));
+        assert!(full.contains("CREATE INDEX idx_orders_uid"));
+        assert!(full.contains("COMMENT ON TABLE \"public\".\"orders\" IS '订单表';"));
+        assert!(full.contains("ALTER TABLE \"public\".\"orders\" ADD CONSTRAINT"));
+        assert!(full.ends_with("-- 说明"));
+    }
 }

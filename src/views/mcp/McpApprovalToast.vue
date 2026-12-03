@@ -45,10 +45,20 @@ function argEntries(args: Record<string, unknown>): Array<[string, string]> {
   ]);
 }
 
-/** 简单的危险标识文案。 */
-function dangerHint(toolName: string): string {
-  if (toolName === "exec_ssh") return "该命令可能造成不可逆破坏，请谨慎确认。";
-  if (toolName === "exec_sql") return "该 SQL 会修改数据库结构或数据，请谨慎确认。";
+/** 卡片整体是否按高危样式高亮（后端预检标记或前端粗判任一命中即可）。 */
+function cardDangerous(req: {
+  toolName: string;
+  arguments: Record<string, unknown>;
+  dangerous?: boolean;
+}): boolean {
+  return Boolean(req.dangerous) || isDangerous(req.toolName, req.arguments);
+}
+
+/** 简单的危险标识文案（优先展示后端预检给出的具体原因）。 */
+function dangerHint(req: { toolName: string; dangerHint?: string }): string {
+  if (req.dangerHint) return req.dangerHint;
+  if (req.toolName === "exec_ssh") return "该命令可能造成不可逆破坏，请谨慎确认。";
+  if (req.toolName === "exec_sql") return "该 SQL 会修改数据库结构或数据，请谨慎确认。";
   return "";
 }
 
@@ -129,10 +139,10 @@ function kindLabel(kind: string): string {
       v-for="req in mcp.pendingApprovals"
       :key="req.requestId"
       class="mcp-card"
-      :class="{ dangerous: isDangerous(req.toolName, req.arguments) }"
+      :class="{ dangerous: cardDangerous(req) }"
     >
       <div class="card-head">
-        <el-tag :type="isDangerous(req.toolName, req.arguments) ? 'danger' : 'warning'" size="small" effect="dark">
+        <el-tag :type="cardDangerous(req) ? 'danger' : 'warning'" size="small" effect="dark">
           {{ kindLabel(req.kind) }} 请求
         </el-tag>
         <span class="tool-name">{{ toolLabel(req.toolName) }}</span>
@@ -149,8 +159,8 @@ function kindLabel(kind: string): string {
         </div>
       </div>
 
-      <div v-if="isDangerous(req.toolName, req.arguments)" class="danger-hint">
-        ⚠ {{ dangerHint(req.toolName) }}
+      <div v-if="cardDangerous(req)" class="danger-hint">
+        ⚠ {{ dangerHint(req) }}
       </div>
 
       <div class="card-actions">
@@ -168,12 +178,12 @@ function kindLabel(kind: string): string {
         </el-button>
         <el-button
           size="small"
-          :type="isDangerous(req.toolName, req.arguments) ? 'danger' : 'primary'"
+          :type="cardDangerous(req) ? 'danger' : 'primary'"
           :icon="'Check'"
           :disabled="mcp.respondingIds.has(req.requestId)"
           @click="approve(req.requestId)"
         >
-          {{ isDangerous(req.toolName, req.arguments) ? "确认执行危险操作" : "允许" }}
+          {{ cardDangerous(req) ? "确认执行危险操作" : "允许" }}
         </el-button>
         <el-button
           size="small"
@@ -244,8 +254,12 @@ function kindLabel(kind: string): string {
 
 .card-desc {
   font-size: 13px;
+  line-height: 1.55;
   color: var(--el-text-color-regular);
+  white-space: pre-wrap;
   word-break: break-all;
+  max-height: 180px;
+  overflow-y: auto;
 }
 
 .card-args {

@@ -42,6 +42,11 @@ export interface McpInstanceConfig {
    */
   resourceIds?: string[];
   /**
+   * 多会话模式（仅 DB + multi）里标记为「只读保护」的连接 id 集合：
+   * 仅允许只读 SQL 与 export_sql，写语句与 source_sql 在后端硬拦截。
+   */
+  readOnlyResourceIds?: string[];
+  /**
    * 资源模式："bound"（绑定本地资源，默认）| "client"（客户端直连，免绑定实例）
    * | "multi"（多机 / 多会话：SSH 勾选一组机器、DB 勾选一组数据库连接，由外部 AI 按
    * 工具参数 target 自选目标；DB 另有只读 list_databases 供 AI 路由）
@@ -64,9 +69,10 @@ export interface McpInstanceConfig {
    * 运行模式（与 AI 助手的执行模式语义一致）：
    * - "manual"（默认）：所有写/执行类调用人工确认；
    * - "whitelist"：白名单内自动放行（SSH=命令白名单、DB=只读 SQL），其余确认；
-   * - "auto"：全部自动执行（文件传输工具仍强制人工确认）。
+   * - "auto"：全部自动执行（文件传输与 SQL 文件工具仍强制人工确认）；
+   * - "full"：完全访问，全部自动执行，文件传输与 SQL 文件工具同样不弹确认。
    */
-  runMode: "manual" | "whitelist" | "auto";
+  runMode: "manual" | "whitelist" | "auto" | "full";
   /** 是否记录执行日志到文本文件（每次启动生成一个日志文件）。默认 true。 */
   enableLog: boolean;
   /** 堡垒机目标主机会话空闲自动回收时长（分钟，仅 ssh + bastion 模式）。0 = 不回收。默认 15。 */
@@ -149,11 +155,20 @@ export function mcpRebind(
 /**
  * 运行中热切换多机 / 多会话模式的授权目标集合（ssh / db kind + multi 模式）。
  * resourceIds：SSH 为会话 id，DB 为数据库连接 id。
+ * readOnlyResourceIds：可选，DB 多会话里标记为只读的连接 id 集合。
  * 返回 true = 已热切换即时生效；false = 未热切换（服务未运行或以其它模式
  * 运行），配置已保存、（重）启动时生效。同时持久化到 mcp.json。
  */
-export function mcpRebindMulti(kind: McpKind, resourceIds: string[]): Promise<boolean> {
-  return invoke<boolean>("mcp_rebind_multi", { kind, resourceIds });
+export function mcpRebindMulti(
+  kind: McpKind,
+  resourceIds: string[],
+  readOnlyResourceIds?: string[],
+): Promise<boolean> {
+  return invoke<boolean>("mcp_rebind_multi", {
+    kind,
+    resourceIds,
+    readOnlyResourceIds,
+  });
 }
 
 /** 为指定 kind 生成随机 token（写入 mcp.json）并返回。 */
@@ -175,6 +190,10 @@ export interface McpApprovalRequest {
   clientName: string;
   /** 该 MCP 当前绑定的资源名（SSH 会话名 / DB profile 名）。 */
   resourceName: string;
+  /** 后端判定的高危标记（如 source_sql 预检含 DROP / TRUNCATE / 无条件 DELETE）。 */
+  dangerous?: boolean;
+  /** 后端给出的高危提示（优先于前端静态文案）。 */
+  dangerHint?: string;
 }
 
 /** 响应 MCP 确认请求（前端浮层后用户点允许/拒绝）。

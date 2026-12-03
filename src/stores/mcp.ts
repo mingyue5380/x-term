@@ -118,12 +118,20 @@ export const useMcpStore = defineStore("mcp", () => {
   /**
    * 运行中热切换多机 / 多会话模式的授权目标集合（ssh / db + multi）。
    * resourceIds：SSH 为会话 id，DB 为数据库连接 id。
+   * readOnlyResourceIds：可选，DB 多会话里标记为只读的连接 id 集合。
    * 返回 true = 已即时生效；false = 仅保存（服务未运行或以其它模式运行）。
    */
-  async function rebindMulti(kind: McpKind, resourceIds: string[]): Promise<boolean> {
-    const applied = await mcpApi.mcpRebindMulti(kind, resourceIds);
+  async function rebindMulti(
+    kind: McpKind,
+    resourceIds: string[],
+    readOnlyResourceIds?: string[],
+  ): Promise<boolean> {
+    const applied = await mcpApi.mcpRebindMulti(kind, resourceIds, readOnlyResourceIds);
     const c = configOf(kind).value;
     c.resourceIds = [...resourceIds];
+    if (readOnlyResourceIds !== undefined) {
+      c.readOnlyResourceIds = readOnlyResourceIds.length ? [...readOnlyResourceIds] : undefined;
+    }
     c.resourceMode = "multi";
     return applied;
   }

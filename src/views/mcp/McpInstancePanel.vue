@@ -74,7 +74,7 @@ const toolHint = computed(() => {
     return isSsh.value
       ? "对外暴露 exec_ssh(host/port/username/password/command)：目标服务器由调用方在参数中指定，免绑定本地实例。"
       : "对外暴露 exec_sql(host/port/username/password/database/sql)，以及 export_sql / source_sql\
-（把表或查询结果导出为本地 SQL 文件 / 执行本地 SQL 文件，任何运行模式下都需人工确认）：\
+（把表或查询结果导出为本地 SQL 文件 / 执行本地 SQL 文件，默认需人工确认，「完全访问」运行模式除外）：\
 目标数据库由调用方在参数中指定，免绑定本地实例。";
   }
   if (bastionMode.value) {
@@ -91,7 +91,7 @@ AI 经下方绑定的堡垒机（SSH 会话配置）按需进出资产主机：�
 与只读 list_machines()（机器清单）。target 由外部 AI 从下方勾选的机器中自行选择，\
 越权 target 会被拒绝并回显可用清单。"
       : "对外暴露 exec_sql(target, sql[, database])、export_sql / source_sql（把表或查询结果导出为本地 SQL 文件 /\
-执行本地 SQL 文件，任何运行模式下都需人工确认）与只读 list_databases()（连接清单）。\
+执行本地 SQL 文件，默认需人工确认，「完全访问」运行模式除外）与只读 list_databases()（连接清单）。\
 target 由外部 AI 从下方勾选的连接中自行选择，越权 target 会被拒绝并回显可用清单。\
 跨库联查 / 搬运数据时由 AI 分别对各个 target 调用（单次调用只落在一个连接上）；\
 数据量大时用 export_sql 从源库导出、再用 source_sql 导入目标库。";
@@ -105,7 +105,7 @@ upload_file / download_file：经 ZMODEM（rz / sz）在该终端当前所在的
   return isSsh.value
     ? "对外暴露 exec_ssh(command)，目标服务器即下方绑定的 SSH 会话。"
     : "对外暴露 exec_sql(sql) 与 export_sql / source_sql（把表或查询结果导出为本地 SQL 文件 / 执行本地 SQL 文件，\
-任何运行模式下都需人工确认），目标数据库即下方绑定的连接。";
+默认需人工确认，「完全访问」运行模式除外），目标数据库即下方绑定的连接。";
 });
 
 const config = computed(() => {
@@ -153,6 +153,29 @@ const selectedIds = computed<string[]>({
   set: (v) => {
     config.value.resourceIds = v;
   },
+});
+
+/** 多会话（DB）标记为只读保护的连接 id 集合。 */
+const readOnlyIdSet = computed(() => new Set(config.value.readOnlyResourceIds ?? []));
+
+/** 多会话（DB）已勾选连接清单（含去重展示名、地址与只读状态，供逐项开关只读保护）。 */
+const selectedDbItems = computed(() => {
+  if (!multiMode.value || !isDb.value) return [];
+  const ids = selectedIds.value;
+  if (!ids.length) return [];
+  const selected = ids
+    .map((id) => dbProfiles.value.find((p) => p.id === id))
+    .filter((p): p is DbProfile => !!p);
+  const names = displayNamesOf(selected);
+  return ids.map((id) => {
+    const p = dbProfiles.value.find((x) => x.id === id);
+    return {
+      id,
+      displayName: names.get(id) ?? "(连接已删除)",
+      meta: p ? `${p.kind} · ${p.host}:${p.port}${p.defaultDatabase ? "/" + p.defaultDatabase : ""}` : "",
+      readOnly: readOnlyIdSet.value.has(id),
+    };
+  });
 });
 
 /** 绑定来源（兼容旧配置无该字段的情况）。 */
@@ -249,7 +272,7 @@ AI 只能在勾选的连接里选择目标，越权 target 会被拒绝；SQLite
 
 /** 运行模式选项（与 AI 助手的执行模式语义一致）。 */
 const RUN_MODE_OPTIONS: {
-  value: "manual" | "whitelist" | "auto";
+  value: "manual" | "whitelist" | "auto" | "full";
   label: string;
   desc: string;
 }[] = [
@@ -267,6 +290,11 @@ const RUN_MODE_OPTIONS: {
     value: "auto",
     label: "自动运行",
     desc: "全部自动执行（文件传输仍需确认）",
+  },
+  {
+    value: "full",
+    label: "完全访问",
+    desc: "全部自动执行，文件传输与 SQL 文件导入导出也不弹确认",
   },
 ];
 
@@ -290,9 +318,11 @@ const runModeOptions = computed(() =>
 const runModeHint =
   "与 AI 助手的执行模式语义一致：手动运行 = 所有调用人工确认；\
 白名单运行 = 白名单内自动放行（SSH 为「设置 → AI」的命令白名单、DB 为只读 SQL、\
-文件为读操作），其余人工确认；自动运行 = 全部自动执行。\
-例外：upload_file / download_file 读写本机任意路径，任何模式下都强制人工确认；\
-DB 的 export_sql / source_sql（写 / 读本机 SQL 文件并执行其中的 SQL）同理。";
+文件为读操作），其余人工确认；自动运行 = 全部自动执行，但文件传输（upload_file / \
+download_file 等）与 DB 的 export_sql / source_sql 仍强制人工确认；\
+完全访问 = 连文件传输与 SQL 文件工具也不弹确认，外部 AI 可直接读写本机任意路径\
+（下载仍禁止写入 X-Term 数据目录），仅在完全可信的环境使用。\
+DB 多会话模式的「只读保护」不受运行模式影响，仍在后端硬拦截。";
 
 /** 记录执行日志开关的说明（悬浮帮助）。 */
 const logHint =
@@ -382,9 +412,10 @@ const boundResourceName = computed(() => {
       .map((id) => pool.find((r) => r.id === id))
       .filter((r): r is { id: string; name: string } => !!r);
     const names = displayNamesOf(selected);
-    const labels = ids.map((id) =>
-      names.get(id) ?? (isSsh.value ? "(会话已删除)" : "(连接已删除)"),
-    );
+    const labels = ids.map((id) => {
+      const base = names.get(id) ?? (isSsh.value ? "(会话已删除)" : "(连接已删除)");
+      return isDb.value && readOnlyIdSet.value.has(id) ? `${base}[只读]` : base;
+    });
     return isSsh.value
       ? `多机模式 · 已授权 ${ids.length} 台：${labels.join("、")}`
       : `多会话模式 · 已授权 ${ids.length} 个连接：${labels.join("、")}`;
@@ -546,9 +577,40 @@ async function onModeChange(value: string | number | boolean) {
   }
 }
 
+/** 多会话勾选/只读热切换进行中，防快速连点引发并发乱序回写。 */
+const multiSaving = ref(false);
+
 /** 多机 / 多会话模式勾选变更：保存配置；运行中热切换（mcp_rebind_multi）即时生效。 */
 async function onMachinesChange() {
-  await saveConfigAndMaybeWarn({ hotRebindMulti: true });
+  if (multiSaving.value) return;
+  multiSaving.value = true;
+  try {
+    if (isDb.value) {
+      const allowed = new Set(config.value.resourceIds ?? []);
+      const nextRo = (config.value.readOnlyResourceIds ?? []).filter((id) => allowed.has(id));
+      config.value.readOnlyResourceIds = nextRo.length ? nextRo : undefined;
+    }
+    await saveConfigAndMaybeWarn({ hotRebindMulti: true });
+  } finally {
+    multiSaving.value = false;
+  }
+}
+
+/** 切换多会话单个数据库连接的只读保护：保存配置并热切换即时生效。 */
+async function toggleDbReadOnly(id: string, readOnly: boolean) {
+  if (multiSaving.value) return;
+  multiSaving.value = true;
+  try {
+    const cur = new Set(config.value.readOnlyResourceIds ?? []);
+    if (readOnly) cur.add(id);
+    else cur.delete(id);
+    const allowed = new Set(config.value.resourceIds ?? []);
+    const next = [...cur].filter((x) => allowed.has(x));
+    config.value.readOnlyResourceIds = next.length ? next : undefined;
+    await saveConfigAndMaybeWarn({ hotRebindMulti: true });
+  } finally {
+    multiSaving.value = false;
+  }
 }
 
 /** 绑定资源变更处理。 */
@@ -588,11 +650,12 @@ async function saveConfigAndMaybeWarn(opts?: {
         return true;
       }
       try {
-        const applied = await mcp.rebindMulti(props.kind, ids);
+        const roIds = isDb.value ? (config.value.readOnlyResourceIds ?? []) : undefined;
+        const applied = await mcp.rebindMulti(props.kind, ids, roIds);
         // 区分"已即时生效"与"仅保存"（服务未运行或以其它模式运行），
         // 避免在 bound/client 模式运行中调整勾选时误导用户。
         if (applied) {
-          ElMessage.success(`${isSsh.value ? "机器" : "连接"}集合已即时生效`);
+          ElMessage.success(`${isSsh.value ? "机器" : "连接"}配置已即时生效`);
         } else ElMessage.info("配置已保存，服务（重）启动后生效");
       } catch (e) {
         ElMessage.warning("热切换失败，重启服务后生效：" + String(e));
@@ -844,7 +907,7 @@ onMounted(async () => {
           filterable
           placeholder="勾选授权给外部 AI 的数据库连接（至少一个，仅 MySQL / PostgreSQL）"
           class="field-control"
-          :disabled="!hasResources"
+          :disabled="!hasResources || multiSaving"
           @change="onMachinesChange"
         >
           <el-option
@@ -854,6 +917,31 @@ onMounted(async () => {
             :value="p.id"
           />
         </el-select>
+      </div>
+
+      <!-- 多会话模式（DB）：逐连接开关只读保护（如生产库只读 + 测试库可写） -->
+      <div v-if="multiMode && isDb && selectedDbItems.length" class="field-row ro-row">
+        <label class="field-label">
+          单连接只读保护
+          <HelpTip content="开启只读后，对该连接仅允许只读 SQL 查询与 export_sql；任何写语句与 source_sql 都会在后端直接拦截（任何运行模式均不可绕过）。调整后即时生效。" />
+        </label>
+        <div class="ro-list">
+          <div v-for="item in selectedDbItems" :key="item.id" class="ro-item">
+            <div class="ro-meta">
+              <span class="ro-name">{{ item.displayName }}</span>
+              <span v-if="item.meta" class="ro-sub">{{ item.meta }}</span>
+            </div>
+            <div class="ro-ctrl">
+              <el-tag v-if="item.readOnly" type="info" size="small" effect="plain">只读</el-tag>
+              <el-switch
+                :model-value="item.readOnly"
+                size="small"
+                :disabled="multiSaving"
+                @change="(v: string | number | boolean) => toggleDbReadOnly(item.id, Boolean(v))"
+              />
+            </div>
+          </div>
+        </div>
       </div>
 
       <!-- 直连模式安全提示（单行细提示，详细说明见「模式 / 绑定方式」旁的帮助） -->
@@ -1093,7 +1181,7 @@ onMounted(async () => {
         </el-tooltip>
       </div>
 
-      <!-- 运行模式（与 AI 助手执行模式一致：手动 / 白名单 / 自动；
+      <!-- 运行模式（与 AI 助手执行模式一致：手动 / 白名单 / 自动 / 完全访问；
            各模式的说明放在下拉选项内，行内只留标题，保持界面简洁） -->
       <div class="switch-row">
         <div class="switch-info">
@@ -1109,7 +1197,7 @@ onMounted(async () => {
           popper-class="runmode-pop"
           style="width: 118px"
           @change="
-            (v: 'manual' | 'whitelist' | 'auto') => {
+            (v: 'manual' | 'whitelist' | 'auto' | 'full') => {
               config.runMode = v;
               saveRunMode();
             }
@@ -1534,5 +1622,61 @@ onMounted(async () => {
 .config-json::-webkit-scrollbar-thumb {
   background: var(--app-console-scrollbar);
   border-radius: var(--app-radius-xs);
+}
+
+/* --- 多会话单连接只读保护列表 --- */
+.ro-row {
+  align-items: flex-start;
+}
+.ro-list {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: var(--app-radius-sm);
+  background: var(--el-fill-color-blank);
+  max-height: 180px;
+  overflow-y: auto;
+}
+.ro-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 4px;
+  border-radius: var(--app-radius-xs);
+}
+.ro-item:hover {
+  background: var(--el-fill-color-light);
+}
+.ro-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+.ro-name {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--el-text-color-primary);
+  white-space: nowrap;
+}
+.ro-sub {
+  font-size: 11px;
+  font-family: var(--app-font-mono);
+  color: var(--el-text-color-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ro-ctrl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 </style>

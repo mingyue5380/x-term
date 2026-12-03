@@ -1011,7 +1011,11 @@ fn register_file_op(conn_id: &str, op: &'static str) -> AppResult<FileOpGuard> {
     })
 }
 
-/// 进行中文件操作的守卫：drop 时从 [`FILE_OPS`] 移除。
+/// 进行中文件操作的守卫：drop 时取消令牌并从 [`FILE_OPS`] 移除。
+///
+/// 正常返回时操作已经结束，取消是空操作；命令 future 被丢弃（窗口关闭 / 重载）
+/// 时才会起作用——SQLite 的脚本跑在阻塞线程池里，光丢掉 future 拦不住它继续
+/// 执行后面的语句。
 struct FileOpGuard {
     conn_id: String,
     token: CancellationToken,
@@ -1019,6 +1023,7 @@ struct FileOpGuard {
 
 impl Drop for FileOpGuard {
     fn drop(&mut self) {
+        self.token.cancel();
         FILE_OPS.lock().remove(&self.conn_id);
     }
 }
@@ -1082,16 +1087,21 @@ fn load_script(path: &str, kind: &str) -> AppResult<(u64, Vec<ScriptStatement>)>
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportSqlReq {
-    /// 表模式：表名（可带限定名）。与 `sql` 二选一。
+    /// 单表模式：表名（可带限定名）。与 `tables` / `sql` 三选一。
     pub table: Option<String>,
-    /// 查询模式：一条只读查询。与 `table` 二选一。
+    /// 多表 / 整库模式：多张表名数组（可带限定名）。与 `table` / `sql` 三选一。
+    pub tables: Option<Vec<String>>,
+    /// 查询模式：一条只读查询。与 `table` / `tables` 三选一。
     pub sql: Option<String>,
     /// 查询模式必填：INSERT 的目标表名。
     pub insert_into: Option<String>,
-    /// 表模式可选：行过滤条件。
+    /// 单表模式可选：行过滤条件。
     pub filter: Option<String>,
     #[serde(default = "default_true")]
     pub with_ddl: bool,
+    /// 表模式 + 含结构时：建表前是否写入 `DROP TABLE/VIEW IF EXISTS`。默认 true。
+    #[serde(default = "default_true")]
+    pub drop_table: bool,
     #[serde(default = "default_true")]
     pub with_data: bool,
 }
@@ -1125,10 +1135,12 @@ pub async fn db_export_sql_file(
     let guard = register_file_op(&conn_id, "export")?;
     let spec = sqlfile::ExportSpec {
         table: req.table,
+        tables: req.tables,
         sql: req.sql,
         insert_into: req.insert_into,
         filter: req.filter,
         with_ddl: req.with_ddl,
+        drop_table: req.drop_table,
         with_data: req.with_data,
     };
     let source = format!(
@@ -1159,9 +1171,10 @@ fn audit_sql_file_export(
     result: &AppResult<sqlfile::ExportSummary>,
 ) {
     use crate::audit::{self, category, Event};
-    let what = match (&spec.table, &spec.sql) {
-        (Some(t), _) => format!("表 {t}"),
-        (_, Some(_)) => "查询结果".to_string(),
+    let what = match (&spec.table, &spec.tables, &spec.sql) {
+        (Some(t), _, _) => format!("表 {t}"),
+        (_, Some(ts), _) => format!("{} 张表", ts.len()),
+        (_, _, Some(_)) => "查询结果".to_string(),
         _ => "（未指定对象）".to_string(),
     };
     let summary = match result {
@@ -1183,9 +1196,11 @@ fn audit_sql_file_export(
             detail: serde_json::json!({
                 "path": path,
                 "table": spec.table,
+                "tableCount": spec.tables.as_ref().map(Vec::len),
                 "isQuery": spec.sql.is_some(),
                 "filter": spec.filter,
                 "withDdl": spec.with_ddl,
+                "dropTable": spec.drop_table,
                 "withData": spec.with_data,
                 "rows": result.as_ref().ok().map(|s| s.rows),
                 "bytes": result.as_ref().ok().map(|s| s.bytes),

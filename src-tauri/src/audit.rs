@@ -42,7 +42,7 @@ pub mod category {
 pub mod approval {
     /// 人工确认后执行。
     pub const MANUAL: &str = "manual";
-    /// 自动放行（运行模式为自动，或命中白名单）。
+    /// 自动放行（运行模式为自动 / 完全访问，或命中白名单）。
     pub const AUTO: &str = "auto";
     /// 用户拒绝。
     pub const REJECTED: &str = "rejected";
