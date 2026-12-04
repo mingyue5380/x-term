@@ -150,7 +150,7 @@ const SSH_PROMPTS: Record<SshMode, string> = {
     "2. 不确定当前终端状态时，先调用 terminal_snapshot 查看最近输出。\n" +
     "3. 每一步都先告诉用户你要做什么，再调用工具。\n" +
     "4. 拿到结果后用中文简洁总结，必要时继续下一步。\n" +
-    "5. 危险操作（删除、重启、修改系统文件等）必须明确告知风险后再调用，用户会再次确认。\n" +
+    "5. 危险操作（删除、重启、修改系统文件等）必须明确告知风险后再调用。\n" +
     "6. 默认只查询不修改；如需修改，明确说明并调用工具。\n" +
     "工具的 sessionId 是终端实例 id（前端会提供）。",
 };
@@ -174,7 +174,7 @@ const DB_PROMPTS: Record<DbMode, string> = {
     "2. 不了解库结构时，先调用 list_db_tables 查看有哪些表，再用 describe_table 看字段。\n" +
     "3. 每一步都先告诉用户你要做什么，再调用工具。\n" +
     "4. 拿到结果后用中文简洁总结，必要时继续下一步。\n" +
-    "5. 写操作（INSERT/UPDATE/DELETE/DDL）必须明确告知影响后再调用，用户会再次确认。\n" +
+    "5. 写操作（INSERT/UPDATE/DELETE/DDL）必须明确告知影响后再调用。\n" +
     "6. 默认只查询不修改；如需修改，明确说明并调用工具。\n" +
     "工具的 dbConnId 是数据库连接 id（前端会提供）。",
 };
@@ -201,6 +201,30 @@ const DESKTOP_PROMPTS: Record<DesktopMode, string> = {
 const SYSTEM_PROMPTS = (
   props.domain === "ssh" ? SSH_PROMPTS : props.domain === "db" ? DB_PROMPTS : DESKTOP_PROMPTS
 ) as Record<Mode, string>;
+
+/** 智能体提示词的规则 7：受运行模式约束的调用（SSH = 执行命令，DB = 执行 SQL）是否
+ *  经用户确认。手动 / 白名单会弹确认卡片；「自动运行」（默认）不弹——必须如实告诉
+ *  模型，避免它把不存在的确认当成安全网。桌面域的点击 / 输入恒经确认，写在
+ *  DESKTOP_PROMPTS 里。发送时按当前运行模式拼接。 */
+function buildRunModeRule(): string {
+  if (props.domain !== "ssh" && props.domain !== "db") return "";
+  const call = props.domain === "ssh" ? "执行命令" : "执行 SQL";
+  const risky =
+    props.domain === "ssh"
+      ? "危险操作（删除、重启、修改系统文件等）"
+      : "写操作（INSERT/UPDATE/DELETE/DDL）";
+  if (runMode.value === "auto") {
+    return (
+      `\n7. 当前为「自动运行」模式：${call}不经确认直接执行，没有确认环节兜底。` +
+      `${risky}只有在用户明确要求时才执行。`
+    );
+  }
+  if (runMode.value === "whitelist") {
+    const free = props.domain === "ssh" ? "白名单内的只读命令" : "只读查询";
+    return `\n7. ${free}自动执行，其余${call}（尤其${risky}）会弹出确认卡片，等用户批准。`;
+  }
+  return `\n7. 每次${call}前都会弹出确认卡片，等用户批准。`;
+}
 
 const SSH_MODES: { label: string; value: SshMode }[] = [
   { label: "智能体", value: "agent" },
@@ -700,7 +724,7 @@ const runModeTarget =
   props.domain === "ssh" ? settings.sshAgent : props.domain === "db" ? settings.sqlAgent : null;
 const showRunMode = computed(() => runModeTarget !== null);
 const runMode = computed({
-  get: () => runModeTarget?.runMode ?? "manual",
+  get: () => runModeTarget?.runMode ?? "auto",
   set: async (v: ToolRunMode) => {
     if (!runModeTarget) return;
     runModeTarget.runMode = v;
@@ -1268,7 +1292,7 @@ function buildSendContext(agent: boolean): {
   // 按域裁剪：SSH 面板只传 terminalId（后端就只暴露 SSH 工具），
   // DB 面板只传 dbConnId（后端就只暴露 SQL 工具），
   // desktop 面板只传 desktopId（后端就只暴露桌面工具），实现工具集硬隔离。
-  let prompt = SYSTEM_PROMPTS.agent;
+  let prompt = SYSTEM_PROMPTS.agent + buildRunModeRule();
   const ctxParts: string[] = [];
   // 当前时间上下文（借鉴 dsh time-context）：日志时间对比、证书过期、
   // 定时任务等场景依赖"现在是什么时候"。

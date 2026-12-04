@@ -118,7 +118,9 @@ pub fn set_run_mode(kind: McpKind, mode: &str) {
     RUN_MODES.lock().insert(kind, m);
 }
 
-/// 查询指定 kind 的运行模式（默认 "manual"，全部人工确认）。
+/// 查询指定 kind 的运行模式。还没写入过（服务未启动、也没保存过配置）时回退
+/// `"manual"`——这是运行时映射的兜底，不是配置默认值（后者见
+/// `commands::mcp` 的 `default_run_mode`，启动 / 保存配置时会写入这里）。
 pub fn run_mode_of(kind: McpKind) -> String {
     RUN_MODES
         .lock()
@@ -1813,8 +1815,8 @@ async fn handle_tool_call(
     }
 
     // 运行模式判定（与 AI 助手的执行模式语义一致）：
-    // - manual：人工确认（默认）；
-    // - auto：全部自动执行；
+    // - manual：人工确认；
+    // - auto：全部自动执行（配置默认值）；
     // - whitelist：白名单内自动放行（SSH=命令白名单、DB=只读 SQL），其余确认；
     // - full：完全访问，全部自动执行（含下面的文件工具）。
     // 例外：文件工具（upload_file / download_file / bastion_upload_file /

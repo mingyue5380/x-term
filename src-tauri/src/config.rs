@@ -307,10 +307,10 @@ pub struct AiSettings {
     #[serde(default)]
     pub active: Option<String>,
     /// SSH 智能体配置（exec_ssh 工具）。
-    #[serde(default)]
+    #[serde(default = "pristine_ssh_agent")]
     pub ssh_agent: SshAgentSettings,
     /// SQL 智能体配置（exec_sql 工具）。
-    #[serde(default)]
+    #[serde(default = "pristine_sql_agent")]
     pub sql_agent: SqlAgentSettings,
     /// 本地文件读写配置（read_file / write_file / list_files 工具）。
     #[serde(default)]
@@ -364,13 +364,25 @@ impl Default for AiSettings {
 /// - `"whitelist"`：白名单内（SSH 命令白名单 / SQL 只读查询）且非危险自动执行，
 ///   其余弹确认（危险操作仍强制确认）。
 ///
-/// 未知字符串按 `"manual"` 处理（配置容错）。
+/// 默认 `"auto"`。未知字符串按 `"manual"` 处理（配置容错）；字段缺失见
+/// [`absent_run_mode`]。
 pub const RUN_MODE_MANUAL: &str = "manual";
 pub const RUN_MODE_AUTO: &str = "auto";
 pub const RUN_MODE_WHITELIST: &str = "whitelist";
 
+/// 默认运行模式：`"auto"`（命令 / SQL 免确认自动执行）。
 fn default_run_mode() -> String {
-    RUN_MODE_MANUAL.into()
+    RUN_MODE_AUTO.into()
+}
+
+/// `run_mode` 字段在配置里**缺失**时的占位值：空串。
+///
+/// 反序列化不直接落默认值，而是先落空串——旧版「自动放行」开关的迁移
+/// （[`migrate_legacy_run_modes`]）必须区分「字段缺失」与「用户显式选了默认值」，
+/// 否则默认值一变，迁移结果就跟着漂移。空串只在迁移返回前短暂存在，之后恒为
+/// 具体模式。
+fn absent_run_mode() -> String {
+    String::new()
 }
 
 /// SSH 智能体配置（exec_ssh 工具专用）。
@@ -383,11 +395,12 @@ pub struct SshAgentSettings {
     /// 详见 [`crate::ai::tools::check_command_whitelist`]。
     #[serde(default = "default_command_whitelist")]
     pub command_whitelist: Vec<String>,
-    /// 运行模式：`"manual"` 手动 / `"auto"` 自动 / `"whitelist"` 白名单运行。
+    /// 运行模式：`"manual"` 手动 / `"auto"` 自动（默认）/ `"whitelist"` 白名单运行。
     ///
     /// `whitelist` 模式下白名单内且非危险的命令自动执行，其余弹确认；
     /// `auto` 模式全部自动执行（含危险命令，用户需自行承担风险）。
-    #[serde(default = "default_run_mode")]
+    /// 字段缺失时先落空串，见 [`absent_run_mode`]。
+    #[serde(default = "absent_run_mode")]
     pub run_mode: String,
     /// 旧字段（v0.1 时代的"白名单内自动放行"开关）。仅用于读取旧配置并迁移到
     /// [`Self::run_mode`]，序列化时跳过写出。
@@ -422,11 +435,12 @@ pub struct SqlAgentSettings {
     /// - `full`：允许一切（危险操作仍走 `is_dangerous` + 人工确认）。
     #[serde(default = "default_sql_mode")]
     pub sql_mode: String,
-    /// 运行模式：`"manual"` 手动 / `"auto"` 自动 / `"whitelist"` 白名单运行。
+    /// 运行模式：`"manual"` 手动 / `"auto"` 自动（默认）/ `"whitelist"` 白名单运行。
     ///
     /// `whitelist` 模式下只读查询自动执行，其余弹确认；`auto` 模式全部自动执行
     /// （含危险 SQL，但 `sql_mode` 边界校验始终生效，不允许的语句仍被拒绝）。
-    #[serde(default = "default_run_mode")]
+    /// 字段缺失时先落空串，见 [`absent_run_mode`]。
+    #[serde(default = "absent_run_mode")]
     pub run_mode: String,
     /// 旧字段（v0.1 时代的"只读查询自动放行"开关）。仅用于读取旧配置并迁移到
     /// [`Self::run_mode`]，序列化时跳过写出。
@@ -448,6 +462,23 @@ impl Default for SqlAgentSettings {
             auto_approve_safe: default_sql_auto_approve_safe(),
             terminal_visualization: true,
         }
+    }
+}
+
+/// 配置里没有 `sshAgent` 对象（v0.1 形态的旧文件）时使用：其余字段取默认值，
+/// 但 `run_mode` 留空（= 缺失），交给 [`migrate_legacy_run_modes`] 按旧开关迁移。
+fn pristine_ssh_agent() -> SshAgentSettings {
+    SshAgentSettings {
+        run_mode: absent_run_mode(),
+        ..SshAgentSettings::default()
+    }
+}
+
+/// 配置里没有 `sqlAgent` 对象时使用，语义同 [`pristine_ssh_agent`]。
+fn pristine_sql_agent() -> SqlAgentSettings {
+    SqlAgentSettings {
+        run_mode: absent_run_mode(),
+        ..SqlAgentSettings::default()
     }
 }
 
@@ -489,8 +520,9 @@ fn default_sql_auto_approve_safe() -> bool {
 /// 配置迁移到 [`AiSettings::ssh_agent`]。
 ///
 /// 在 [`settings_load_inner`] 反序列化完成后调用一次。判定逻辑：仅当 `ssh_agent`
-/// 对应字段仍是默认值、而旧字段有非默认值时执行迁移；迁移后清空旧字段，避免下次
-/// 重复迁移（旧字段 `skip_serializing`，不会写出，但内存里清空以保持一致语义）。
+/// 对应字段仍缺失（`run_mode`）或仍是默认值（`command_whitelist`）、而旧字段有
+/// 非默认值时执行迁移；迁移后清空旧字段，避免下次重复迁移（旧字段
+/// `skip_serializing`，不会写出，但内存里清空以保持一致语义）。
 pub fn migrate_legacy_ai(ai: &mut AiSettings) {
     // command_whitelist：旧字段非空、且 ssh_agent 仍是默认白名单时迁移。
     if !ai.command_whitelist.is_empty()
@@ -498,20 +530,7 @@ pub fn migrate_legacy_ai(ai: &mut AiSettings) {
     {
         ai.ssh_agent.command_whitelist = ai.command_whitelist.clone();
     }
-    // 旧版"自动放行"开关 → 白名单运行模式：
-    // - 顶层 legacy 字段 auto_approve_whitelist（v0.1，SSH）；
-    // - ssh_agent.auto_approve_safe / sql_agent.auto_approve_safe（v0.2 字段）。
-    // 新配置不会写出这些旧字段（skip_serializing），因此只在旧文件加载时生效一次；
-    // 加 run_mode 仍是默认值（manual）的判定，避免覆盖用户手改的 run_mode。
-    if ai.auto_approve_whitelist && ai.ssh_agent.run_mode == default_run_mode() {
-        ai.ssh_agent.run_mode = RUN_MODE_WHITELIST.into();
-    }
-    if ai.ssh_agent.auto_approve_safe && ai.ssh_agent.run_mode == default_run_mode() {
-        ai.ssh_agent.run_mode = RUN_MODE_WHITELIST.into();
-    }
-    if ai.sql_agent.auto_approve_safe && ai.sql_agent.run_mode == default_run_mode() {
-        ai.sql_agent.run_mode = RUN_MODE_WHITELIST.into();
-    }
+    migrate_legacy_run_modes(ai);
     if ai.terminal_visualization && !ai.ssh_agent.terminal_visualization {
         ai.ssh_agent.terminal_visualization = true;
     }
@@ -519,6 +538,41 @@ pub fn migrate_legacy_ai(ai: &mut AiSettings) {
     ai.command_whitelist = Vec::new();
     ai.auto_approve_whitelist = false;
     ai.terminal_visualization = false;
+}
+
+/// 旧版「自动放行」开关 → 白名单运行模式，并把仍缺失的 `run_mode` 补成默认值。
+///
+/// 旧开关：
+/// - 顶层 legacy 字段 auto_approve_whitelist（v0.1，SSH）；
+/// - ssh_agent.auto_approve_safe / sql_agent.auto_approve_safe（v0.2 字段）。
+///
+/// 只在 `run_mode` **缺失**（空串，见 [`absent_run_mode`]）时迁移。旧开关只存在于
+/// 还没被新版保存过的旧文件里（写盘走结构体序列化，`skip_serializing` 字段不落盘），
+/// 文件保存一次之前每次加载都会重新迁移。用户显式选过的模式（含 manual / auto）
+/// 必须原样保留，不能用「等于默认值」当"没改过"的判据——否则默认值一变，迁移
+/// 结果就跟着漂移。
+///
+/// [`merge_settings_on_save`] 的合并结果也走这里：旧文件没有 `runMode` 键、且本实例
+/// 没改过它时，合并会沿用磁盘（无此键）。写盘的就是这个结构体，这里落下什么值
+/// 磁盘上就是什么值、旧开关随之清除——不迁移的话，旧用户的「白名单运行」会在
+/// 第一次保存时被改写成默认的 auto。
+fn migrate_legacy_run_modes(ai: &mut AiSettings) {
+    if ai.auto_approve_whitelist && ai.ssh_agent.run_mode.is_empty() {
+        ai.ssh_agent.run_mode = RUN_MODE_WHITELIST.into();
+    }
+    if ai.ssh_agent.auto_approve_safe && ai.ssh_agent.run_mode.is_empty() {
+        ai.ssh_agent.run_mode = RUN_MODE_WHITELIST.into();
+    }
+    if ai.sql_agent.auto_approve_safe && ai.sql_agent.run_mode.is_empty() {
+        ai.sql_agent.run_mode = RUN_MODE_WHITELIST.into();
+    }
+    // 迁移判定完成后，仍缺失的补成默认值：之后消费方拿到的恒为具体模式。
+    if ai.ssh_agent.run_mode.is_empty() {
+        ai.ssh_agent.run_mode = default_run_mode();
+    }
+    if ai.sql_agent.run_mode.is_empty() {
+        ai.sql_agent.run_mode = default_run_mode();
+    }
 }
 
 /// `exec_ssh` 的内置默认命令白名单。
@@ -962,7 +1016,14 @@ pub fn merge_settings_on_save(
     };
     let merged = json_store::merge_three_way(&base, &mine, &disk);
     match serde_json::from_value::<Settings>(merged) {
-        Ok(s) => s,
+        Ok(mut s) => {
+            // 合并结果可能缺 runMode：旧文件从没写过该项、且本实例没改过它时，
+            // 合并沿用磁盘（无此键）。写盘的就是这个结构体，缺失不能直接漏出去——
+            // 旧开关要先迁移成白名单，否则旧用户保存一次后就被改写成默认的 auto。
+            // 只收敛运行模式，其余字段保持合并原样。
+            migrate_legacy_run_modes(&mut s.ai);
+            s
+        }
         Err(e) => {
             log::warn!("[settings] 三方合并结果解析失败，按提交内容保存: {e}");
             submitted.clone()
@@ -1016,4 +1077,135 @@ pub fn app_config_load_inner(path: &std::path::Path) -> AppResult<AppConfig> {
 /// 写入应用级配置。
 pub fn app_config_save_inner(path: &std::path::Path, config: &AppConfig) -> AppResult<()> {
     json_store::write_json(path, config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 按「反序列化 → 迁移」的真实加载口径解析一份 `ai` 配置。
+    fn load(v: serde_json::Value) -> AiSettings {
+        let mut ai: AiSettings = serde_json::from_value(v).unwrap();
+        migrate_legacy_ai(&mut ai);
+        ai
+    }
+
+    #[test]
+    fn run_mode_defaults_to_auto() {
+        assert_eq!(SshAgentSettings::default().run_mode, RUN_MODE_AUTO);
+        assert_eq!(SqlAgentSettings::default().run_mode, RUN_MODE_AUTO);
+        // `ai` 段为空对象 / 两个智能体对象都没有：都落到默认值。
+        for v in [serde_json::json!({}), serde_json::json!({ "sshAgent": {}, "sqlAgent": {} })] {
+            let ai = load(v);
+            assert_eq!(ai.ssh_agent.run_mode, RUN_MODE_AUTO);
+            assert_eq!(ai.sql_agent.run_mode, RUN_MODE_AUTO);
+        }
+        let ai = AiSettings::default();
+        assert_eq!(ai.ssh_agent.run_mode, RUN_MODE_AUTO);
+        assert_eq!(ai.sql_agent.run_mode, RUN_MODE_AUTO);
+    }
+
+    /// 旧文件只写了白名单 / SQL 模式、没有 runMode：补默认值，其余字段原样保留。
+    #[test]
+    fn missing_run_mode_field_fills_default() {
+        let ai = load(serde_json::json!({
+            "sshAgent": { "commandWhitelist": ["df"] },
+            "sqlAgent": { "sqlMode": "full" },
+        }));
+        assert_eq!(ai.ssh_agent.run_mode, RUN_MODE_AUTO);
+        assert_eq!(ai.ssh_agent.command_whitelist, vec!["df".to_string()]);
+        assert_eq!(ai.sql_agent.run_mode, RUN_MODE_AUTO);
+        assert_eq!(ai.sql_agent.sql_mode, "full");
+    }
+
+    /// 旧版「自动放行」开关 → 白名单运行：v0.1 顶层开关（没有 sshAgent 对象）与
+    /// v0.2 的 autoApproveSafe（有对象、没有 runMode）两种形态。迁移结果不能随默认值
+    /// 变化而漂移。
+    #[test]
+    fn legacy_auto_approve_migrates_to_whitelist() {
+        let ai = load(serde_json::json!({ "autoApproveWhitelist": true }));
+        assert_eq!(ai.ssh_agent.run_mode, RUN_MODE_WHITELIST);
+        assert_eq!(ai.sql_agent.run_mode, RUN_MODE_AUTO);
+
+        let ai = load(serde_json::json!({
+            "sshAgent": { "autoApproveSafe": true },
+            "sqlAgent": { "autoApproveSafe": true },
+        }));
+        assert_eq!(ai.ssh_agent.run_mode, RUN_MODE_WHITELIST);
+        assert_eq!(ai.sql_agent.run_mode, RUN_MODE_WHITELIST);
+    }
+
+    /// 迁移只认「字段缺失」：手改配置让旧开关与显式 runMode 共存时，显式值必须
+    /// 原样保留，不能被迁移改写。
+    #[test]
+    fn legacy_flag_never_overrides_explicit_run_mode() {
+        for mode in [RUN_MODE_MANUAL, RUN_MODE_AUTO, RUN_MODE_WHITELIST] {
+            let ai = load(serde_json::json!({
+                "autoApproveWhitelist": true,
+                "sshAgent": { "autoApproveSafe": true, "runMode": mode },
+                "sqlAgent": { "autoApproveSafe": true, "runMode": mode },
+            }));
+            assert_eq!(ai.ssh_agent.run_mode, mode);
+            assert_eq!(ai.sql_agent.run_mode, mode);
+        }
+    }
+
+    /// 显式保存的运行模式（含手动）不会被默认值覆盖；未知字符串原样保留，由执行
+    /// 侧按 manual 处理。
+    #[test]
+    fn explicit_run_mode_is_preserved() {
+        let ai = load(serde_json::json!({
+            "sshAgent": { "runMode": "manual" },
+            "sqlAgent": { "runMode": "bogus" },
+        }));
+        assert_eq!(ai.ssh_agent.run_mode, RUN_MODE_MANUAL);
+        assert_eq!(ai.sql_agent.run_mode, "bogus");
+    }
+
+    /// 迁移之后 runMode 恒为具体模式，写盘不会出现空串。
+    #[test]
+    fn migrated_run_mode_is_never_empty() {
+        for v in [
+            serde_json::json!({}),
+            serde_json::json!({ "autoApproveWhitelist": true }),
+            serde_json::json!({ "sshAgent": { "runMode": "manual" } }),
+        ] {
+            let out = serde_json::to_value(load(v)).unwrap();
+            for agent in ["sshAgent", "sqlAgent"] {
+                let mode = out[agent]["runMode"].as_str().unwrap();
+                assert!(!mode.is_empty(), "{agent}.runMode 不应为空");
+            }
+        }
+    }
+
+    /// 旧用户升级后第一次保存：三方合并会沿用磁盘（没有 runMode 键），合并结果
+    /// 必须再走一次迁移，否则旧开关会在这一步被放宽成默认的 auto。
+    #[test]
+    fn merged_result_without_run_mode_keeps_legacy_migration() {
+        let disk_ai = serde_json::json!({
+            "autoApproveWhitelist": true,
+            "sshAgent": { "autoApproveSafe": true },
+            "sqlAgent": { "autoApproveSafe": true },
+        });
+        // 基线 = 前端副本 = 加载时迁移后的结果。
+        let st = Settings {
+            ai: load(disk_ai.clone()),
+            ..Settings::default()
+        };
+        let base = serde_json::to_value(&st).unwrap();
+        assert_eq!(base["ai"]["sshAgent"]["runMode"], RUN_MODE_WHITELIST);
+        // 用户改了别的设置。
+        let mut mine = base.clone();
+        mine["ai"]["active"] = serde_json::json!("openai:gpt-4o");
+        let disk = serde_json::json!({ "ai": disk_ai });
+        let merged = json_store::merge_three_way(&base, &mine, &disk);
+        assert!(
+            merged["ai"]["sshAgent"].get("runMode").is_none(),
+            "合并应沿用磁盘：没有 runMode 键"
+        );
+        let mut s: Settings = serde_json::from_value(merged).unwrap();
+        migrate_legacy_run_modes(&mut s.ai);
+        assert_eq!(s.ai.ssh_agent.run_mode, RUN_MODE_WHITELIST);
+        assert_eq!(s.ai.sql_agent.run_mode, RUN_MODE_WHITELIST);
+    }
 }

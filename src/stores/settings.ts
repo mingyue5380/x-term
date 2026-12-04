@@ -27,12 +27,12 @@ import { errorMessage } from "@/utils/error";
 // 兜底为空 = 一条都不免确认（fail-safe）。
 const defaultSshAgent: SshAgentSettings = {
   commandWhitelist: [],
-  runMode: "manual",
+  runMode: "auto",
   terminalVisualization: true,
 };
 const defaultSqlAgent: SqlAgentSettings = {
   sqlMode: "readonly",
-  runMode: "manual",
+  runMode: "auto",
   terminalVisualization: true,
 };
 const defaultFileAccess: FileAccessSettings = {

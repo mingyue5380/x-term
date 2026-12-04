@@ -84,11 +84,11 @@ pub struct McpInstanceConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound_database: Option<String>,
     /// 运行模式（与 AI 助手的执行模式语义一致）：
-    /// - `manual`：所有写/执行类调用人工确认（默认）；
+    /// - `manual`：所有写/执行类调用人工确认；
     /// - `whitelist`：白名单内自动放行，其余人工确认——SSH 为命令白名单
     ///   （复用「设置 → AI」的 SSH 命令白名单）、DB 为只读 SQL（SELECT/
     ///   SHOW/EXPLAIN/DESCRIBE）；
-    /// - `auto`：全部自动执行（例外：文件传输 / SQL 文件工具仍强制人工确认）；
+    /// - `auto`：全部自动执行（默认；例外：文件传输 / SQL 文件工具仍强制人工确认）；
     /// - `full`：完全访问，全部自动执行，文件传输与 SQL 文件工具同样不弹确认
     ///   （放开本机任意路径读写，仅建议在完全可信的环境使用）。
     #[serde(default = "default_run_mode")]
@@ -132,9 +132,9 @@ fn default_expose_skills() -> bool {
     true
 }
 
-/// 默认运行模式：全部人工确认（最安全）。
+/// 默认运行模式：`"auto"`（与设置页默认一致，调用免确认自动执行）。
 fn default_run_mode() -> String {
-    "manual".into()
+    "auto".into()
 }
 
 /// 规范化运行模式：仅 manual / whitelist / auto / full 合法，其余一律回退
@@ -234,15 +234,40 @@ impl McpInstanceConfig {
 }
 
 /// `mcp.json` 根结构：三个 kind 各一份配置。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct McpConfigFile {
-    #[serde(default)]
+    #[serde(default = "default_ssh_instance")]
     ssh: McpInstanceConfig,
-    #[serde(default)]
+    #[serde(default = "default_db_instance")]
     db: McpInstanceConfig,
-    #[serde(default)]
+    #[serde(default = "default_file_instance")]
     file: McpInstanceConfig,
+}
+
+impl Default for McpConfigFile {
+    /// 首次启动（`mcp.json` 不存在）或某个 kind 缺失时，按该 kind 的默认配置
+    /// 初始化（端口、运行模式、日志、技能开关等）。不能直接用
+    /// `McpInstanceConfig::default()`（derive 出来的全零值，端口为 0）。
+    fn default() -> Self {
+        Self {
+            ssh: default_ssh_instance(),
+            db: default_db_instance(),
+            file: default_file_instance(),
+        }
+    }
+}
+
+fn default_ssh_instance() -> McpInstanceConfig {
+    McpInstanceConfig::default_for(McpKind::Ssh)
+}
+
+fn default_db_instance() -> McpInstanceConfig {
+    McpInstanceConfig::default_for(McpKind::Db)
+}
+
+fn default_file_instance() -> McpInstanceConfig {
+    McpInstanceConfig::default_for(McpKind::File)
 }
 
 // ===========================================================================
@@ -960,4 +985,65 @@ fn tail_read_lines(path: &std::path::Path, max_lines: usize) -> std::io::Result<
     } else {
         lines.join("\n")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_kind_defaults(cfg: &McpInstanceConfig, port: u16) {
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.host, "127.0.0.1");
+        assert_eq!(cfg.port, port);
+        assert_eq!(cfg.resource_mode, "bound");
+        assert_eq!(cfg.bound_source, "config");
+        assert_eq!(cfg.run_mode, "auto");
+        assert!(cfg.enable_log);
+        assert_eq!(cfg.idle_timeout_minutes, 15);
+        assert_eq!(cfg.base_idle_minutes, 30);
+        assert!(cfg.expose_skills);
+    }
+
+    /// 首次启动（没有 mcp.json）：三个 kind 都按各自默认值初始化。不能是
+    /// `McpInstanceConfig::default()`（derive 出来的全零值：端口 0、日志与技能开关全关）。
+    #[test]
+    fn config_file_default_uses_per_kind_defaults() {
+        let file = McpConfigFile::default();
+        assert_kind_defaults(&file.ssh, 8765);
+        assert_kind_defaults(&file.db, 8766);
+        assert_kind_defaults(&file.file, 8767);
+    }
+
+    /// 旧版 mcp.json 只写了部分 kind：缺失的按该 kind 的默认值补齐。
+    #[test]
+    fn missing_kind_in_file_gets_kind_defaults() {
+        let file: McpConfigFile =
+            serde_json::from_str(r#"{"ssh":{"port":9000,"runMode":"manual"}}"#).unwrap();
+        assert_eq!(file.ssh.port, 9000);
+        assert_eq!(file.ssh.run_mode, "manual");
+        assert_eq!(file.ssh.host, "127.0.0.1");
+        assert!(file.ssh.enable_log);
+        assert!(file.ssh.expose_skills);
+        assert_kind_defaults(&file.db, 8766);
+        assert_kind_defaults(&file.file, 8767);
+    }
+
+    /// kind 在文件里但没有 runMode（旧版本还没这个字段）：落默认值 auto。
+    #[test]
+    fn missing_run_mode_defaults_to_auto() {
+        let file: McpConfigFile = serde_json::from_str(r#"{"db":{"token":"t"}}"#).unwrap();
+        assert_eq!(file.db.run_mode, "auto");
+        assert_eq!(file.db.token.as_deref(), Some("t"));
+    }
+
+    /// 已保存的运行模式原样保留；非法值回退 manual（不随默认值放宽而放宽）。
+    #[test]
+    fn normalize_run_mode_falls_back_to_manual() {
+        assert_eq!(normalize_run_mode("manual"), "manual");
+        assert_eq!(normalize_run_mode("whitelist"), "whitelist");
+        assert_eq!(normalize_run_mode("auto"), "auto");
+        assert_eq!(normalize_run_mode("full"), "full");
+        assert_eq!(normalize_run_mode(""), "manual");
+        assert_eq!(normalize_run_mode("bogus"), "manual");
+    }
 }

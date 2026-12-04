@@ -7812,7 +7812,7 @@ dependencies = [
 
 [[package]]
 name = "x-term"
-version = "0.1.81"
+version = "0.1.83"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",

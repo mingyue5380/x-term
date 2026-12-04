@@ -285,7 +285,7 @@ cat 配置文件等）。单命令超时 30 秒，输出截断 16KB（超出会�
 
 /// MySQL 上下文工具集（有活动数据库连接时启用）。
 ///
-/// - `exec_sql`：执行 SQL（默认只读，写操作需额外确认）。
+/// - `exec_sql`：执行 SQL（能否写由 SQL 执行模式决定，是否确认由运行模式决定）。
 /// - `list_db_tables`：列出当前库的表。
 /// - `describe_table`：查看表结构。
 pub fn sql_tools() -> Vec<ToolDef> {
@@ -294,7 +294,7 @@ pub fn sql_tools() -> Vec<ToolDef> {
             name: "exec_sql".into(),
             description: "在指定的数据库连接上执行 SQL（支持 MySQL 与 PostgreSQL，\
 按用户当前打开的连接方言书写 SQL）。默认只读（SELECT/SHOW/EXPLAIN/DESCRIBE）；\
-写操作（INSERT/UPDATE/DELETE/DDL）需要用户在确认时额外批准。返回列名和行（最多 100 行）。".into(),
+写操作（INSERT/UPDATE/DELETE/DDL）能否执行取决于用户的 SQL 执行模式，是否需要用户批准取决于运行模式。返回列名和行（最多 100 行）。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

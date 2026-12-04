@@ -67,9 +67,9 @@ export interface McpInstanceConfig {
   boundDatabase?: string;
   /**
    * 运行模式（与 AI 助手的执行模式语义一致）：
-   * - "manual"（默认）：所有写/执行类调用人工确认；
+   * - "manual"：所有写/执行类调用人工确认；
    * - "whitelist"：白名单内自动放行（SSH=命令白名单、DB=只读 SQL），其余确认；
-   * - "auto"：全部自动执行（文件传输与 SQL 文件工具仍强制人工确认）；
+   * - "auto"（默认）：全部自动执行（文件传输与 SQL 文件工具仍强制人工确认）；
    * - "full"：完全访问，全部自动执行，文件传输与 SQL 文件工具同样不弹确认。
    */
   runMode: "manual" | "whitelist" | "auto" | "full";
